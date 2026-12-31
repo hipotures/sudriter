@@ -1,8 +1,8 @@
 //! Dataset declarations double as a type contract for the dashboard.
 use super::*;
 const KPI: &[(&str, &str)] = &[
-    ("best", "Best"),
-    ("lower", "Lower"),
+    ("best", "Found ≤"),
+    ("lower", "Proof ≥"),
     ("gap", "Gap"),
     ("target", "Target"),
     ("verdict", "Verdict"),
@@ -19,7 +19,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "time" => "time",
                 "shape" | "basis" | "phase" | "gpu" | "check" | "event" | "kind" | "rule"
                 | "verdict" | "stage" | "residual_rank" | "engine" | "flips" | "total_flips"
-                | "this_run" | "all_runs" => "string",
+                | "this_run" | "all_runs" | "result" => "string",
                 "wall" | "solve_ms" | "verify_ms" | "time_ms" | "raw" | "zstd" | "share"
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
                 | "cpu" | "cuda" => "number",
@@ -35,7 +35,11 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 d["domain"] = json!("temporal")
             }
             if ty == "number" {
-                d["precision"] = json!(4);
+                d["precision"] = json!(if id.starts_with("rule_") && name == "wall" {
+                    9
+                } else {
+                    4
+                });
                 d["domain"] = json!("continuous")
             }
             if ty == "integer" {
@@ -46,6 +50,11 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             if matches!(
                 name,
                 "warmup_end"
+                    | "exact_end"
+                    | "limit_end"
+                    | "decision_end"
+                    | "open_bound"
+                    | "other_end"
                     | "gap"
                     | "cpu"
                     | "cuda"
@@ -121,8 +130,14 @@ fn chart(
         if id == "frontier" {
             s["stack"] = json!("cells")
         }
-        if id == "bounds" && !marker {
-            s["step"] = json!("end")
+        if id == "bounds" {
+            s["step"] = json!("end");
+            s["name"] = json!(if y == "best" {
+                "Upper · found"
+            } else {
+                "Lower · proved"
+            });
+            s["lineStyle"] = json!({"width":3});
         }
         if !right.is_empty() && i + 1 == ys.len() {
             s["yAxisIndex"] = json!(1)
@@ -143,7 +158,47 @@ fn chart(
     };
     json!({"id":id,"title":title,"kind":"chart","datasets":[data],"option":{"xAxis":axis,"yAxis":axes,"series":series}})
 }
+fn bounds() -> Value {
+    let mut w = chart(
+        "bounds",
+        "Exact rank is proved when the two lines meet",
+        "history",
+        "wall",
+        "Rank",
+        "",
+        &["best", "lower"],
+    );
+    w["datasets"] = json!(["history", "milestones"]);
+    let series = w["option"]["series"].as_array_mut().unwrap();
+    for (field, name, symbol, size) in [
+        ("warmup_end", "Warmup ended", "circle", 9),
+        ("open_bound", "CPU rules done", "triangle", 12),
+        ("exact_end", "Exact", "diamond", 21),
+        ("decision_end", "Decided", "rect", 14),
+        ("limit_end", "Time limit", "pin", 26),
+        ("other_end", "Stopped", "roundRect", 12),
+    ] {
+        series.push(json!({"type":"scatter","name":name,"symbol":symbol,"symbolSize":size,
+            "clip":false,"datasetIndex":1,"encode":{"x":"wall","y":field,"tooltip":["wall",field]}}));
+    }
+    w
+}
+fn timeline() -> Value {
+    json!({"id":"timeline","title":"Reducer calls and exclusions by elapsed time · hover for count and time span",
+    "kind":"chart","datasets":["rule_calls","rule_cuts"],"option":{
+    "xAxis":{"type":"value","name":"s","min":0},
+    "yAxis":{"type":"category","axisLabel":{"interval":0}},
+    "series":[
+       {"type":"scatter","name":"Started","symbol":"circle","symbolSize":14,"datasetIndex":0,
+        "encode":{"x":"wall","y":"rule","tooltip":["rule","wall","count","span_us"]}},
+       {"type":"scatter","name":"Excluded","symbol":"diamond","symbolSize":10,"datasetIndex":1,
+        "encode":{"x":"wall","y":"rule","tooltip":["rule","wall","count","span_us"]}}
+    ]}})
+}
 pub fn definition(cadence: u64, seconds: u64) -> Value {
+    definition_for(cadence, seconds, true)
+}
+pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
     let mut widgets: Vec<_> = KPI.iter().map(|&(field,title)| {
         let data = match field {
             "gap" | "verdict" | "stage" => "decision",
@@ -155,9 +210,11 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     let mut fields = vec!["open"];
     fields.extend(CUTS);
     widgets.extend([
- chart("bounds","Best verified decomposition and proven lower bound","history","wall","Rank","",&["best","lower","warmup_end","sat_hit","unsat_proven"]),
+ json!({"id":"result","kind":"kpi","title":"Result","datasets":["outcome"],"field":"result","reduce":"last"}),
+ bounds(),
+ timeline(),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),
- chart("cost","Inclusive rule time and yield","rule_totals","rule","Share %","Cuts/s",&["share","yield_sec"]),
+ chart("cost","Inclusive rule time and yield","rule_cost","rule","Share %","Cuts/s",&["share","yield_sec"]),
  chart("walk","Flip rate and cumulative lifts","walks","wall","M flips/s","Lifts",&["cpu","cuda","lifts"]),
  chart("hist","Best residual rank per lift","histogram","residual_rank","Lifts","",&["hits"]),
  chart("sizes","Certificate transport","progress","wall","kB","",&["raw","zstd"]),
@@ -171,20 +228,37 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     if seconds > 0 {
         run["budget_s"] = json!(seconds)
     }
-    json!({"run":run,"description":"Best is the length of the shortest verified decomposition. Lower is the proven rank bound. Gap is their difference. EXACT means the bounds meet. SAT and UNSAT decide only the requested target. A timeout leaves the target unresolved. Engine identifies the flip backend. Flips shows the count and average per second for this run. Σ Flips includes all previous runs in this chain. K, M, B and T denote thousands, millions, billions and trillions. The exact counts table separates CPU and GPU work. The rate chart uses intervals between samples. Rule totals add calls, exclusions and inclusive time across budgets and runs. Shares use the sum of measured rule times. Open includes pending cells. Lean coverage counts rule files with checked theorems.",
+    let mut definition = json!({"run":run,"description":"The shortest verified decomposition gives an upper bound. The lower bound is the number of terms proved necessary. Gap is their difference. EXACT means both agree. SAT and UNSAT decide the requested target. A timeout leaves it unresolved. The CPU may exhaust its rules before the flip engine stops. Markers group events by rule in 100 ms intervals. The time is the first event and the span covers the first to last event, in microseconds. Engine identifies the flip backend. Flips shows the count and average per second for this run. Σ Flips includes all previous runs in this chain. K, M, B and T denote thousands, millions, billions and trillions. Rule totals add calls, exclusions and inclusive time across budgets and runs. Shares use the sum of measured rule times. Lean coverage counts rule files with checked theorems.",
  "datasets":[dataset("progress","append",&format!("time shape nnz basis phase event target best lower wall threads gpu raw zstd check solve_ms verify_ms flip_rate lifts warmup_end sat_hit unsat_proven {}",fields.join(" "))),
  dataset("history","append","wall best lower warmup_end sat_hit unsat_proven"),
+ dataset("milestones","append","wall warmup_end open_bound exact_end decision_end limit_end other_end"),
+ dataset("rule_calls","append","wall rule count span_us"),dataset("rule_cuts","append","wall rule count span_us"),
+ dataset("outcome","snapshot","result"),
+ dataset("rule_cost","snapshot","rule calls hits time_ms share yield_sec"),
  dataset("decision","snapshot","gap verdict stage"),
  dataset("walks","append","wall cpu cuda lifts"),
  dataset("flip_summary","snapshot","engine flips total_flips"),
  dataset("flip_counts","snapshot","engine this_run all_runs"),
  dataset("rule_totals","snapshot","rule calls hits time_ms share yield_sec"),dataset("histogram","snapshot","residual_rank hits"),
  dataset("proof","snapshot","ratio emit_rate verify_rate lean"),dataset("targets","snapshot","kind attempts")],
- "widgets":widgets,"layout":[{"title":"Sudriter","panels":[
+ "widgets":widgets,"layout":[{"title":"Sudriter","panels":[{"title":"Result","columns":1,"widgets":["result"]}]},
+ {"title":"Search","panels":[
  {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
  {"title":"Convergence","columns":1,"widgets":["bounds"]},
+ {"title":"CPU reductions","columns":1,"widgets":["timeline"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},
  {"title":"Rule efficiency","columns":2,"widgets":["cost","breakdown"]},
  {"title":"Construction and lifting","columns":2,"widgets":["walk","hist","counts","jobs"]},
- {"title":"Evidence","columns":2,"widgets":["timing","sizes","score"]}]}]})
+ {"title":"Evidence","columns":2,"widgets":["timing","sizes","score"]}]}]});
+    if !grid {
+        definition["widgets"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|w| w["id"] != "frontier");
+        definition["layout"][1]["panels"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| p["widgets"][0] != "frontier");
+    }
+    definition
 }

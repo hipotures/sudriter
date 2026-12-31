@@ -196,7 +196,8 @@ impl History {
                 history.dir.display()
             ),
             Err(e) => {
-                return Err(e).with_context(|| format!("cannot read checkpoint {}", path.display()));
+                return Err(e)
+                    .with_context(|| format!("cannot read checkpoint {}", path.display()));
             }
         };
         let mut saved: Checkpoint = serde_json::from_slice(&bytes)?;

@@ -339,6 +339,9 @@ impl Race<'_> {
                     .root_lower
                     .fetch_max(lower as u64, Relaxed);
             }
+            if matches!(p, RuleOutcome::Open) && !self.budget.expired() {
+                let _ = self.budget.stats.reduction_open.set(Instant::now());
+            }
             accept(p)
         };
         // The selected backend owns every walk in this race. Open ends the

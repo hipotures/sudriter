@@ -1,18 +1,20 @@
 use super::*;
 use rayon::prelude::*;
 pub struct MixedGrid;
+impl MixedGrid {
+    pub fn eligible([a, b, c]: [usize; 3], cap: Option<usize>) -> bool {
+        (2..=9).contains(&a)
+            && (2..=9).contains(&b)
+            && a + b <= 16
+            && cap.is_none_or(|r| (2..=c + 7).contains(&r))
+    }
+}
 impl Rule for MixedGrid {
     fn id(&self) -> RuleId {
         RuleId::MixedGrid
     }
     fn probe(&self, s: &NodeState, e: EventMask) -> Applicability {
-        let [a, b, c] = s.tensor.dims;
-        app(e.has(EventMask::ROOT)
-            && s.cap >= 2
-            && (2..=9).contains(&a)
-            && (2..=9).contains(&b)
-            && a + b <= 16
-            && s.cap <= c + 7)
+        app(e.has(EventMask::ROOT) && Self::eligible(s.tensor.dims, Some(s.cap)))
     }
     fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
         let t = &s.tensor;

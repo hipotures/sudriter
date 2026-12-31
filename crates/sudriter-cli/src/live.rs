@@ -62,6 +62,7 @@ fn flips_with_rate(count: u64, wall: f64) -> String {
 }
 
 pub struct Live {
+    pub problem: String,
     pub id: String,
     pub view: Option<View>,
     pub checkpoint: Option<Vec<Term>>,
@@ -75,6 +76,7 @@ pub struct Live {
     pub upper: Option<usize>,
     pub lower: usize,
     previous_lower: usize,
+    proof_reported: bool,
     pub raw: Option<usize>,
     pub bytes: Option<usize>,
     pub solve: Option<f64>,
@@ -92,28 +94,47 @@ pub struct Live {
     reported: usize,
     prev: Instant,
 }
+pub struct Display<'a> {
+    pub title: &'a str,
+    pub problem: String,
+    pub cap: Option<usize>,
+}
+
+fn milestone(wall: f64, field: &str, value: usize) -> Value {
+    let mut m = json!({"wall":wall,"warmup_end":null,"open_bound":null,"exact_end":null,"decision_end":null,"limit_end":null,"other_end":null});
+    m[field] = json!(value);
+    m
+}
 impl Live {
     pub fn new(
         t: &TensorF2,
         basis: String,
         threads: usize,
-        title: &str,
+        display: Display<'_>,
         secs: u64,
         history: Option<&resume::History>,
         cuda: bool,
     ) -> Result<Self> {
         let view = if std::env::var_os("VISUALIS_SPOOL").is_some() {
-            let mut def = sudriter_telemetry::definition(5, secs);
+            let mut dims = t.dims;
+            dims.sort_unstable();
+            let mut def = sudriter_telemetry::definition_for(
+                5,
+                secs,
+                rules::mixed_grid::MixedGrid::eligible(dims, display.cap),
+            );
             if let Some(h) = history {
                 h.annotate(&mut def);
             }
-            Some(View::open(title, def)?)
+            Some(View::open(display.title, def)?)
         } else {
             None
         };
         let [a, b, c] = t.dims;
         let lower = t.ranks().into_iter().max().unwrap();
         let mut live = Self {
+            problem: display.problem,
+            proof_reported: false,
             id: match &view {
                 Some(v) => v.id.clone(),
                 None => sudriter_telemetry::uid()?,
@@ -153,6 +174,10 @@ impl Live {
             reported: 0,
             prev: Instant::now(),
         };
+        live.activity = Arc::new(Activity::with_walk_salt(u64::from_str_radix(
+            &live.id[..16],
+            16,
+        )?));
         if let Some(h) = history {
             h.restore(&mut live)?;
             live.previous_lower = live.lower;
@@ -162,6 +187,12 @@ impl Live {
     pub(super) fn begin_budget(&mut self, active: Arc<Counters>) {
         self.lower = self.current_lower();
         self.finished.include(&self.stats);
+        if self.view.is_some() {
+            active
+                .timeline
+                .get_or_init(|| RuleTimeline::new(self.started, self.threads));
+        }
+        self.proof_reported = false;
         self.stats = active;
     }
 
@@ -213,12 +244,47 @@ impl Live {
         };
         json!({"gap":best.and_then(|r| r.checked_sub(lower)), "verdict":verdict, "stage":stage})
     }
+    fn result_line(&self, best: Option<usize>, lower: usize) -> String {
+        let range = match best {
+            Some(b) if b == lower => format!("Rank {b}"),
+            Some(b) => format!("Rank {lower}–{b}"),
+            None => format!("Rank ≥ {lower}"),
+        };
+        let target = self
+            .target
+            .map_or_else(|| "rank".to_string(), |r| format!("rank ≤ {r}"));
+        let detail = match self.phase {
+            "EXACT" => "Optimal rank proved".to_string(),
+            "SAT" => format!("Verified decomposition meets {target}"),
+            "UNSAT" | "VERIFIED" => format!("Certified · {target} impossible"),
+            "TIME LIMIT" => format!("Time limit · {target} unresolved"),
+            "UNKNOWN" => format!("Search ended · {target} unresolved"),
+            "STOPPED" => format!("Stopped · {target} unresolved"),
+            "FAILED" => "Run failed".to_string(),
+            "WARMUP" => format!("{} searching for a shorter decomposition", self.engine),
+            "BOUNDARY_RACE" if self.stats.reduction_open.get().is_some() => format!(
+                "CPU rules exhausted · {} still searching for {target}",
+                self.engine
+            ),
+            "BOUNDARY_RACE" if self.engine == "—" => "Measuring CPU reductions".to_string(),
+            "BOUNDARY_RACE" => format!("CPU reductions and {} search for {target}", self.engine),
+            "EMIT_CERT" => "Writing proof".to_string(),
+            "VERIFY" => "Checking proof".to_string(),
+            _ => "Finished".to_string(),
+        };
+        format!("{} · {range} · {detail}", self.problem)
+    }
     pub fn publish(&mut self, status: &str, event: &str) -> Result<()> {
         let Some(v) = &self.view else { return Ok(()) };
         let c = &self.stats;
         let a = &self.activity;
         let run = self.flips();
         let cumulative = self.inherited.plus(run);
+        let marks = c
+            .timeline
+            .get()
+            .map(RuleTimeline::drain)
+            .unwrap_or_default();
         let now = Instant::now();
         let seconds = (now - self.prev).as_secs_f64().max(1e-8);
         let cpu_delta = run.cpu.saturating_sub(self.previous.cpu);
@@ -234,9 +300,48 @@ impl Live {
         self.reported = descent.len();
         let best = self.best();
         let lower = self.current_lower();
+        let mut milestones = Vec::new();
+        if !self.proof_reported
+            && let Some(&when) = c.reduction_open.get()
+        {
+            let time = when.saturating_duration_since(self.started).as_secs_f64();
+            milestones.push(milestone(time, "open_bound", lower));
+            if lower > self.previous_lower {
+                let index = history.partition_point(|p| p["wall"].as_f64().unwrap() <= time);
+                let at_bound = history
+                    .get(index.wrapping_sub(1))
+                    .map(|row| row["best"].clone())
+                    .or_else(|| self.upper.map(|b| json!(b)))
+                    .unwrap_or(Value::Null);
+                for row in &mut history[index..] {
+                    row["lower"] = json!(lower);
+                }
+                history.insert(index,json!({"wall":time,"best":at_bound,"lower":lower,"warmup_end":null,"sat_hit":null,"unsat_proven":null}));
+            }
+            self.proof_reported = true;
+        }
         self.previous_lower = lower;
         let wall = self.started.elapsed().as_secs_f64();
         drop(descent);
+        if event == "warmup_end"
+            && let Some(r) = best
+        {
+            milestones.push(milestone(wall, "warmup_end", r));
+        }
+        if event == "end" {
+            let field = match self.phase {
+                "EXACT" => "exact_end",
+                "TIME LIMIT" => "limit_end",
+                "SAT" | "UNSAT" | "VERIFIED" => "decision_end",
+                _ => "other_end",
+            };
+            let y = if matches!(self.phase, "VERIFIED" | "UNSAT") {
+                lower
+            } else {
+                best.unwrap_or(lower)
+            };
+            milestones.push(milestone(wall, field, y));
+        }
         let mut row = json!({"time":timestamp(),"shape":self.shape,"basis":self.basis,"nnz":self.nnz,"phase":self.phase,"target":self.target,
  "best":best,"lower":lower,"wall":wall,"threads":self.threads,"gpu":if a.gpu_batches.load(Relaxed)>0{"on"}else{"off"},
  "check":if self.verified{"OK"}else if status=="running"{"pending"}else{"unproved"},
@@ -283,9 +388,21 @@ impl Live {
             "cuda":(run.gpu > 0).then(||gpu_delta as f64/1e6/seconds)});
         let flips = json!({"engine":self.engine, "flips":flips_with_rate(run.total(), wall),
             "total_flips":compact_flips(cumulative.total())});
+        let totals = self.all_rules().dashboard();
+        let costs = totals
+            .iter()
+            .filter(|w| w["calls"] != 0)
+            .collect::<Vec<_>>();
+        let mut calls = Vec::new();
+        let mut cuts = Vec::new();
+        for m in marks {
+            let rows = if m.cut { &mut cuts } else { &mut calls };
+            rows.push(json!({"wall":m.first_ns as f64/1e9,"rule":NAMES[m.rule],"count":m.count,"span_us":(m.last_ns-m.first_ns)/1000}));
+        }
         v.sample(
             status,
-            json!({"history":history,"progress":[row],"rule_totals":self.all_rules().dashboard(),"targets":targets,
+            json!({"history":history,"progress":[row],"rule_totals":totals,"targets":targets,
+            "outcome":[{"result":self.result_line(best,lower)}],"rule_calls":calls,"rule_cuts":cuts,"rule_cost":costs,"milestones":milestones,
             "flip_summary":[flips],"flip_counts":run.rows(cumulative),
             "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]}),
         )

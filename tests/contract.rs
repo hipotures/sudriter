@@ -107,9 +107,9 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
     let def = read(&path);
     assert_eq!(def["experiment_id"], id);
     assert_eq!(def["session"]["id"], "sudriter-contract");
-    assert_eq!(def["layout"][0]["panels"].as_array().unwrap().len(), 6);
+    assert_eq!(def["layout"][1]["panels"].as_array().unwrap().len(), 7);
     assert_eq!(
-        def["layout"][0]["panels"][0]["widgets"],
+        def["layout"][1]["panels"][0]["widgets"],
         serde_json::json!([
             "best",
             "lower",
@@ -123,7 +123,7 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         ])
     );
     let widgets = def["widgets"].as_array().unwrap();
-    assert_eq!(widgets.iter().filter(|w| w["kind"] == "kpi").count(), 9);
+    assert_eq!(widgets.iter().filter(|w| w["kind"] == "kpi").count(), 10);
     for kpi in widgets.iter().filter(|w| w["kind"] == "kpi") {
         assert!(kpi["title"].as_str().unwrap().chars().count() <= 7);
     }
@@ -160,6 +160,20 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
                 assert_eq!(decision["verdict"], "EXACT");
                 assert_eq!(decision["stage"], "CHECKED");
                 assert_eq!(decision["gap"], 0);
+                assert_eq!(
+                    sample["datasets"]["milestones"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap()["exact_end"],
+                    progress["best"]
+                );
+                assert!(
+                    sample["datasets"]["outcome"][0]["result"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Optimal rank proved")
+                );
             } else if status == "interrupted" {
                 assert_eq!(decision["verdict"], "UNKNOWN");
                 assert_eq!(decision["stage"], "STOPPED");
@@ -398,14 +412,37 @@ fn rule_totals_are_cumulative_sorted_and_independent_of_sample_count() {
             .collect();
         paths.sort();
         let mut totals = Vec::new();
+        let def = read(&batch.join("definitions/00000001.json"));
+        assert!(
+            def["widgets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w["id"] != "frontier")
+        );
+        let mut observed = 0;
         for file in paths {
             let sample = read(&file);
+            assert!(
+                sample["datasets"]["outcome"][0]["result"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("MM 6×2×2")
+            );
+            for event in sample["datasets"]["rule_calls"].as_array().unwrap() {
+                observed += event["count"].as_u64().unwrap();
+                assert!(
+                    event["wall"].as_f64().unwrap()
+                        <= sample["datasets"]["progress"][0]["wall"].as_f64().unwrap()
+                );
+            }
             let rows = sample["datasets"]["rule_totals"].as_array().unwrap();
             let values: Vec<_> = rows.iter().map(|r| r["calls"].as_u64().unwrap()).collect();
             assert!(values.windows(2).all(|p| p[0] >= p[1]));
             totals.push(values.iter().sum::<u64>());
         }
         assert_eq!(totals.first(), Some(&previous));
+        assert_eq!(observed, calls);
         previous += calls;
         assert_eq!(totals.last(), Some(&previous));
         assert_eq!(out["cumulative"]["rules"]["partial"], false);

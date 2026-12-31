@@ -38,6 +38,28 @@ enum Source {
         file: PathBuf,
     },
 }
+// A shape is not an identity. Compare every coefficient before naming a product.
+pub(super) fn label(t: &TensorF2) -> String {
+    let [a, b, c] = t.dims;
+    for n in 1..=a.min(b) {
+        let (m, p) = (a / n, b / n);
+        if m * n == a && p * n == b && m * p == c && generate::mm(m, n, p).is_ok_and(|v| v == *t) {
+            return format!("MM {m}×{n}×{p}");
+        }
+        if n * (n + 1) / 2 == a && a == b {
+            for (name, model) in [
+                ("SS", generate::ss(n)),
+                ("US", generate::us(n)),
+                ("UU", generate::uu(n)),
+            ] {
+                if model.is_ok_and(|v| v == *t) {
+                    return format!("{name} {n}×{n}");
+                }
+            }
+        }
+    }
+    format!("Tensor {a}×{b}×{c}")
+}
 fn mask(s: &str) -> Result<Vec<bool>> {
     s.bytes()
         .map(|b| match b {

@@ -214,20 +214,24 @@ fn pool(n: usize, ids: Arc<Vec<usize>>) -> Result<rayon::ThreadPool> {
         })
         .build()?)
 }
+fn canonical_basis(t: &TensorF2, value: &Value) -> Result<(TensorF2, generate::Maps)> {
+    let maps: [Vec<u32>; 3] = serde_json::from_value(value.clone())?;
+    let mut canonical = t.clone();
+    for (a, m) in maps.iter().enumerate() {
+        ensure!(
+            m.len() == t.dims[a]
+                && m.iter().all(|&x| valid(x, m.len()))
+                && rank(m.iter().copied()) == m.len(),
+            "invalid inverse map"
+        );
+        canonical = canonical.map(a, m)
+    }
+    Ok((canonical, maps))
+}
 fn validate_witness(t: &TensorF2, meta: &Value, v: &[Term]) -> Result<()> {
     ensure!(check_entries(t, v), "invalid model");
     if let Some(value) = meta.get("inverse_rows") {
-        let maps: [Vec<u32>; 3] = serde_json::from_value(value.clone())?;
-        let mut canonical = t.clone();
-        for (a, m) in maps.iter().enumerate() {
-            ensure!(
-                m.len() == t.dims[a]
-                    && m.iter().all(|&x| valid(x, m.len()))
-                    && rank(m.iter().copied()) == m.len(),
-                "invalid inverse map"
-            );
-            canonical = canonical.map(a, m)
-        }
+        let (canonical, maps) = canonical_basis(t, value)?;
         let mapped: Vec<_> = v
             .iter()
             .map(|w| std::array::from_fn(|i| sudriter_cert::image(&maps[i], w[i])))
@@ -588,9 +592,13 @@ fn main() -> Result<()> {
         .filter(|x| x.is_ascii_alphanumeric() || *x == '-')
         .take(24)
         .collect::<String>();
+    let canonical = meta
+        .get("inverse_rows")
+        .map(|v| canonical_basis(&t, v))
+        .transpose()?;
+    let problem = generator::label(canonical.as_ref().map_or(&t, |x| &x.0));
     let title = format!(
-        "{} · {task} · {basis} {}",
-        t.dims.map(|n| n.to_string()).join("×"),
+        "{problem} · {task} · {basis} {}",
         cap.map_or("free".into(), |v| format!("≤ {v}"))
     );
     let history = experiment
@@ -641,7 +649,11 @@ fn main() -> Result<()> {
         &t,
         basis,
         n,
-        title,
+        live::Display {
+            title,
+            problem,
+            cap,
+        },
         o.time_limit,
         history.as_ref(),
         backend.device().is_some(),

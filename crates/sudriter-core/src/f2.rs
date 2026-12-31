@@ -6,6 +6,8 @@ pub mod bitops;
 pub mod generate;
 #[path = "rules.rs"]
 pub mod rules;
+#[path = "timeline.rs"]
+mod timeline;
 use std::{
     cell::OnceCell,
     sync::{
@@ -14,6 +16,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub use timeline::RuleTimeline;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
 pub enum RuleId {
@@ -84,6 +87,8 @@ pub trait Rule: Sync {
 }
 #[derive(Default)]
 pub struct Counters {
+    pub timeline: std::sync::OnceLock<RuleTimeline>,
+    pub reduction_open: std::sync::OnceLock<Instant>,
     /// Checked only on the original input, never on a projected child.
     pub root_lower: AtomicU64,
     pub calls: [AtomicU64; N],
@@ -226,12 +231,33 @@ pub fn dispatch(rule: &dyn Rule, state: &mut NodeState, ev: EventMask, b: &Budge
     if b.expired() || rule.probe(state, ev) == Applicability::Skip {
         return RuleOutcome::Open;
     }
-    let i = rule.id() as usize;
+    measured(
+        b,
+        rule.id(),
+        || rule.apply(state, b.clone()),
+        |ans| matches!(ans, RuleOutcome::Excluded(_)),
+    )
+}
+pub fn measured<T>(
+    b: &Budget,
+    rule: RuleId,
+    work: impl FnOnce() -> T,
+    cut: impl FnOnce(&T) -> bool,
+) -> T {
+    let i = rule as usize;
+    let trace = b.stats.timeline.get();
+    if let Some(trace) = trace {
+        trace.record(i, false, Instant::now());
+    }
     let start = Instant::now();
-    let ans = rule.apply(state, b.clone());
+    let ans = work();
+    let finish = Instant::now();
     b.stats.calls[i].fetch_add(1, Relaxed);
-    b.stats.ns[i].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
-    if matches!(ans, RuleOutcome::Excluded(_)) {
+    b.stats.ns[i].fetch_add((finish - start).as_nanos() as u64, Relaxed);
+    if cut(&ans) {
+        if let Some(trace) = trace {
+            trace.record(i, true, finish);
+        }
         b.stats.wins[i].fetch_add(1, Relaxed);
     }
     ans
