@@ -398,6 +398,61 @@ fn indexed_seed_supplies_only_a_verified_upper_bound() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("seed does not reproduce"));
 }
 
+#[test]
+fn large_root_reports_real_skips_and_rechecks_packing_on_resume() {
+    let dir = sandbox();
+    let mut input = sudriter_core::TensorF2::zero([10, 10, 16]);
+    let mut seed = 0x519048991acea1u64;
+    for word in &mut input.bits {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *word = seed as u32 & 0xffff;
+    }
+    fs::write(dir.join("random.json"), serde_json::to_vec(&input).unwrap()).unwrap();
+    for resume in [false, true] {
+        let mut args = vec!["solve", "random.json", "--cap", "32"];
+        if resume {
+            args.push("--resume");
+        }
+        let out = success(&mut segment(&dir, &args));
+        assert_eq!(out["verdict"], "UNKNOWN");
+        assert_eq!(out["lower"], 24);
+        let rows = out["root_pass"].as_array().unwrap();
+        let called = rows
+            .iter()
+            .filter(|row| row["action"] == "Called")
+            .map(|r| r["rule"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(called, ["Concision", "Capacity", "Packing"]);
+        for row in rows {
+            assert_eq!(row["shape"], "10×10×16");
+            assert_eq!(row["target"], 32);
+            if row["action"] == "Skipped" {
+                assert!(!row["reason"].as_str().unwrap().is_empty());
+                let metric = out["metrics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["rule"] == row["rule"])
+                    .unwrap();
+                assert_eq!(metric["calls"], 0);
+            }
+        }
+        let batch = dir
+            .join("spool")
+            .join(out["experiment_id"].as_str().unwrap());
+        validate_spool(&batch);
+        let end = fs::read_dir(batch.join("pending"))
+            .unwrap()
+            .map(|f| read(&f.unwrap().path()))
+            .find(|m| m["status"] == "completed")
+            .unwrap();
+        assert_eq!(end["datasets"]["root_pass"], out["root_pass"]);
+        assert_eq!(end["datasets"]["decision"][0]["stage"], "TIMEOUT");
+    }
+}
+
 fn check_flip_counts(batch: &Path, out: &Value, engine: &str) {
     let end = fs::read_dir(batch.join("pending"))
         .unwrap()

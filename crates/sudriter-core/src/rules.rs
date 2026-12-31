@@ -47,6 +47,56 @@ pub mod tight_cover;
 #[path = "rules/weights_1c.rs"]
 pub mod weights_1c;
 
+const ROOTS: [&dyn Rule; 13] = [
+    &concision::Concision,
+    &contraction::Contraction,
+    &capacity::Capacity,
+    &span_cut::SpanCut,
+    &multiplicity::Multiplicity,
+    &tight_cover::TightCover,
+    &mixed_grid::MixedGrid,
+    &weights_1c::Weights1C,
+    &q4::Q4,
+    &labels_2a::Labels2A,
+    &quotient::Quotient,
+    &restricted_rq::RestrictedRQ,
+    &packing::Packing,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RootAction {
+    Entered,
+    Filtered,
+    CoveredByQ4,
+    WideUnsupported,
+}
+
+/// One observation per root rule and target. Child dispatches and previous
+/// budgets must never turn a skipped root probe into a successful call.
+pub struct RootPass {
+    pub dims: [usize; 3],
+    pub cap: usize,
+    actions: [std::sync::OnceLock<RootAction>; N],
+}
+impl RootPass {
+    fn new(dims: [usize; 3], cap: usize) -> Self {
+        Self {
+            dims,
+            cap,
+            actions: Default::default(),
+        }
+    }
+    fn record(&self, id: RuleId, action: RootAction) {
+        let _ = self.actions[id as usize].set(action);
+    }
+    pub fn observations(&self) -> impl Iterator<Item = (RuleId, Option<RootAction>)> + '_ {
+        ROOTS.into_iter().map(|rule| {
+            let id = rule.id();
+            (id, self.actions[id as usize].get().copied())
+        })
+    }
+}
+
 pub fn leaf(s: &mut NodeState, b: &Budget) -> RuleOutcome {
     for rule in [
         &concision::Concision as &dyn Rule,
@@ -93,30 +143,26 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
             Open => Open,
         };
     }
-    for rule in [
-        &concision::Concision as &dyn Rule,
-        &contraction::Contraction,
-        &capacity::Capacity,
-        &span_cut::SpanCut,
-        &multiplicity::Multiplicity,
-        &tight_cover::TightCover,
-        &mixed_grid::MixedGrid,
-        &weights_1c::Weights1C,
-        &q4::Q4,
-        &labels_2a::Labels2A,
-        &quotient::Quotient,
-        &restricted_rq::RestrictedRQ,
-        &packing::Packing,
-    ] {
+    let pass = b.stats.root_pass.get_or_init(|| RootPass::new(d, s.cap));
+    for rule in ROOTS {
+        if b.expired() {
+            return Open;
+        }
         if rule.id() == RuleId::Labels2A
             && fits(s)
             && s.cap == s.tensor.dims[2] + 4
             && s.ranks()[2] == s.tensor.dims[2]
         {
             // The four-generator partition already spent its budget here.
+            pass.record(rule.id(), RootAction::CoveredByQ4);
             continue;
         }
-        let result = dispatch(rule, s, EventMask::ROOT, b);
+        if rule.probe(s, EventMask::ROOT) == Applicability::Skip {
+            pass.record(rule.id(), RootAction::Filtered);
+            continue;
+        }
+        pass.record(rule.id(), RootAction::Entered);
+        let result = run_rule(rule, s, b);
         if !matches!(result, Open) {
             return result;
         }
@@ -127,6 +173,13 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
 /// Large modes retain flattening and contraction capacity. Never pass a
 /// truncated word to a small-mode proof rule.
 pub fn solve_wide(t: &wide::Tensor, cap: usize, b: &Budget) -> Option<Step> {
+    let pass = b.stats.root_pass.get_or_init(|| RootPass::new(t.dims, cap));
+    for rule in ROOTS {
+        if !matches!(rule.id(), RuleId::Concision | RuleId::Capacity) {
+            pass.record(rule.id(), RootAction::WideUnsupported);
+        }
+    }
+    pass.record(RuleId::Concision, RootAction::Entered);
     let ranks = measured(
         b,
         RuleId::Concision,
@@ -141,6 +194,7 @@ pub fn solve_wide(t: &wide::Tensor, cap: usize, b: &Budget) -> Option<Step> {
         if b.expired() {
             break;
         }
+        pass.record(RuleId::Capacity, RootAction::Entered);
         if let Some((lower, proof)) = measured(
             b,
             RuleId::Capacity,

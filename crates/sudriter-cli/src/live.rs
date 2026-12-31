@@ -262,10 +262,17 @@ impl Live {
             "STOPPED" => format!("Stopped · {target} unresolved"),
             "FAILED" => "Run failed".to_string(),
             "WARMUP" => format!("{} searching for a shorter decomposition", self.engine),
-            "BOUNDARY_RACE" if self.stats.reduction_open.get().is_some() => format!(
-                "CPU rules exhausted · {} still searching for {target}",
-                self.engine
-            ),
+            "BOUNDARY_RACE" if self.stats.reduction_open.get().is_some() => {
+                let count = self.stats.root_pass.get().map_or(0, |p| {
+                    p.observations()
+                        .filter(|(_, a)| *a == Some(rules::RootAction::Entered))
+                        .count()
+                });
+                format!(
+                    "CPU pass done ({count} root rules) · {} searching for {target}",
+                    self.engine
+                )
+            }
             "BOUNDARY_RACE" if self.engine == "—" => "Measuring CPU reductions".to_string(),
             "BOUNDARY_RACE" => format!("CPU reductions and {} search for {target}", self.engine),
             "EMIT_CERT" => "Writing proof".to_string(),
@@ -403,6 +410,7 @@ impl Live {
             status,
             json!({"history":history,"progress":[row],"rule_totals":totals,"targets":targets,
             "outcome":[{"result":self.result_line(best,lower)}],"rule_calls":calls,"rule_cuts":cuts,"rule_cost":costs,"milestones":milestones,
+            "root_pass":metrics::root_pass(c),
             "flip_summary":[flips],"flip_counts":run.rows(cumulative),
             "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]}),
         )

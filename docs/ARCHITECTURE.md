@@ -135,3 +135,10 @@ The large CPU path uses the 128-bit walker directly. A large GPU job repeatedly 
 ## Interpreting a search
 
 A run ID supplies fresh walk randomness. A projected seed on either backend uses the parent decomposition and the same quotient map as the tensor. Only a verified parent reconstruction can win. The live summary identifies products by comparing their coefficients in canonical coordinates. A CPU completion marker records exhaustion of the current rule pass while constructive work can continue. Exact and timeout markers lie at the actual final rank bound. Dispatch starts and exclusions are collected per worker in 100 ms groups. During delayed publication the last group absorbs overflow after 64 groups per rule and kind. Earlier segments lacking event times contribute counts only. A resolved receipt is descriptive metadata for a no-op resume. It cannot certify a new computation.
+
+The root pass records the actual probe decision for each rule at the current
+target in solver axis order. The CLI and the Visualis CPU reductions table
+use this same snapshot. A skipped probe does not increment a call counter.
+An early solution can leave later rules unreached. Profile, Cross, Tight,
+Flag and Lift are event or child operations, so their work appears in the
+timeline and totals.

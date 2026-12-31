@@ -4,6 +4,51 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub fn root_pass(c: &Counters) -> Vec<Value> {
+    use rules::RootAction::*;
+    let Some(pass) = c.root_pass.get() else {
+        return vec![];
+    };
+    let [a, b, c] = pass.dims;
+    let shape = format!("{a}×{b}×{c}");
+    let mut rows: Vec<_> = pass.observations().collect();
+    rows.sort_by_key(|(_, action)| match action {
+        Some(Entered) => 0,
+        Some(_) => 1,
+        None => 2,
+    });
+    rows.into_iter().map(|(rule, action)| {
+        let (status, reason) = match action {
+            Some(Entered) => ("Called", ""),
+            None => ("Not reached", ""),
+            Some(WideUnsupported) => ("Skipped", "Unavailable for axes above 32"),
+            Some(CoveredByQ4) => ("Skipped", "Q4 already searched this partition"),
+            Some(Filtered) => ("Skipped", requirements(rule)),
+        };
+        json!({"rule":NAMES[rule as usize],"action":status,"shape":shape,"target":pass.cap,"reason":reason})
+    }).collect()
+}
+
+fn requirements(rule: RuleId) -> &'static str {
+    match rule {
+        RuleId::Contraction => "Needs two axes larger than the target",
+        RuleId::Capacity => "Needs an axis of size at most 10",
+        RuleId::SpanCut => "Needs c ≤ 18, ab ≤ 128 and target − c in 0…5",
+        RuleId::Multiplicity => "Needs a in 3…4 and target ≥ 2",
+        RuleId::TightCover => {
+            "Needs a in 3…6, b in 2…8, target ≥ 2, 2c > target and 3c+2 > 2×target"
+        }
+        RuleId::MixedGrid => "Needs a,b in 2…9, a+b ≤ 16 and target in 2…c+7",
+        RuleId::Weights1C => "Needs a+b ≤ 16, ab ≤ 64, d = target − c in 0…5 and 2^d ≤ target",
+        RuleId::Q4 => "Needs a+b ≤ 16, ab ≤ 64 and target − c = 4",
+        RuleId::Labels2A => "Needs a+b ≤ 16, ab ≤ 64 and target ≤ c+5",
+        RuleId::Quotient => "Needs a or b in 2…9 and target ≥ 1",
+        RuleId::RestrictedRQ => "Needs a,b ≤ 9, a+b ≤ 16, ab ≤ 64 and target ≥ 1",
+        RuleId::Packing => "Needs an axis of size at most 16 and both others at least 3",
+        _ => "Root condition not met",
+    }
+}
+
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Metric {
     pub calls: u64,

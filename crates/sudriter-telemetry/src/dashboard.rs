@@ -19,7 +19,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "time" => "time",
                 "shape" | "basis" | "phase" | "gpu" | "check" | "event" | "kind" | "rule"
                 | "verdict" | "stage" | "residual_rank" | "engine" | "flips" | "total_flips"
-                | "this_run" | "all_runs" | "result" => "string",
+                | "this_run" | "all_runs" | "result" | "action" | "reason" => "string",
                 "wall" | "solve_ms" | "verify_ms" | "time_ms" | "raw" | "zstd" | "share"
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
                 | "cpu" | "cuda" => "number",
@@ -28,6 +28,8 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             let mut d = json!({"id":name,"type":ty});
             if name == "time_ms" {
                 d["label"] = json!("Time");
+            } else if name == "shape" && id == "root_pass" {
+                d["label"] = json!("a × b × c");
             } else if name == "yield_sec" {
                 d["label"] = json!("Yield");
             }
@@ -213,6 +215,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  json!({"id":"result","kind":"kpi","title":"Result","datasets":["outcome"],"field":"result","reduce":"last"}),
  bounds(),
  timeline(),
+ json!({"id":"root_decisions","kind":"table","title":"Current target · which root rules ran and why others were skipped","datasets":["root_pass"]}),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),
  chart("cost","Inclusive rule time and yield","rule_cost","rule","Share %","Cuts/s",&["share","yield_sec"]),
  chart("walk","Flip rate and cumulative lifts","walks","wall","M flips/s","Lifts",&["cpu","cuda","lifts"]),
@@ -235,6 +238,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  dataset("rule_calls","append","wall rule count span_us"),dataset("rule_cuts","append","wall rule count span_us"),
  dataset("outcome","snapshot","result"),
  dataset("rule_cost","snapshot","rule calls hits time_ms share yield_sec"),
+ dataset("root_pass","snapshot","rule action shape target reason"),
  dataset("decision","snapshot","gap verdict stage"),
  dataset("walks","append","wall cpu cuda lifts"),
  dataset("flip_summary","snapshot","engine flips total_flips"),
@@ -245,7 +249,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  {"title":"Search","panels":[
  {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
  {"title":"Convergence","columns":1,"widgets":["bounds"]},
- {"title":"CPU reductions","columns":1,"widgets":["timeline"]},
+ {"title":"CPU reductions","columns":1,"widgets":["timeline","root_decisions"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},
  {"title":"Rule efficiency","columns":2,"widgets":["cost","breakdown"]},
  {"title":"Construction and lifting","columns":2,"widgets":["walk","hist","counts","jobs"]},

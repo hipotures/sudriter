@@ -92,6 +92,7 @@ pub trait Rule: Sync {
 pub struct Counters {
     pub timeline: std::sync::OnceLock<RuleTimeline>,
     pub reduction_open: std::sync::OnceLock<Instant>,
+    pub root_pass: std::sync::OnceLock<rules::RootPass>,
     /// Checked only on the original input, never on a projected child.
     pub root_lower: AtomicU64,
     pub calls: [AtomicU64; N],
@@ -237,6 +238,9 @@ pub fn dispatch(rule: &dyn Rule, state: &mut NodeState, ev: EventMask, b: &Budge
     if b.expired() || rule.probe(state, ev) == Applicability::Skip {
         return RuleOutcome::Open;
     }
+    run_rule(rule, state, b)
+}
+fn run_rule(rule: &dyn Rule, state: &mut NodeState, b: &Budget) -> RuleOutcome {
     measured(
         b,
         rule.id(),

@@ -343,7 +343,7 @@ impl Problem {
  "gpu_kernel_ms":l.activity.gpu_ns.load(Relaxed) as f64/1e6,"gpu_kernel_flips_per_s":l.kernel_rate(),
  "upper":l.best(),"lower":l.current_lower(),"proof_workers":self.pool.current_num_threads(),
  "threads":self.opt.threads,"flips":flips.total(),
- "wall_ms":ms(l.started),"metrics":l.run_rules().report()}),
+ "wall_ms":ms(l.started),"metrics":l.run_rules().report(),"root_pass":metrics::root_pass(c)}),
         )
     }
     fn inconclusive(&self, cap: usize, rank_mode: bool, best: &[wide::Term]) -> Result<Value> {
