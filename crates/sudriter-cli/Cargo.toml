@@ -30,3 +30,6 @@ path = "../../tests/ss3.rs"
 [[test]]
 name = "adversarial"
 path = "../../tests/adversarial.rs"
+[[example]]
+name = "formal-audit"
+path = "../../tests/formal.rs"
