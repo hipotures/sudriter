@@ -1,0 +1,6 @@
+/target/
+/.local/
+/lean/.lake/
+*.sdt.zst
+/.a2/
+/runs/

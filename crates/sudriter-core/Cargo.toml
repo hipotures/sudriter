@@ -1,0 +1,11 @@
+[package]
+name = "sudriter-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sudriter-cert.workspace = true
+rayon.workspace = true
+libc.workspace = true

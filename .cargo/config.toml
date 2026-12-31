@@ -1,0 +1,2 @@
+[alias]
+native = "rustc --release --bin sudriter -- -C target-cpu=native"

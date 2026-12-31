@@ -1,0 +1,13 @@
+[package]
+name = "sudriter-cert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+sha2.workspace = true
+anyhow.workspace = true
+rayon.workspace = true
+zstd = "0.13"
