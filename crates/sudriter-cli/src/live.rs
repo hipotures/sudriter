@@ -226,7 +226,10 @@ impl Live {
         self.lower.max(self.stats.root_lower.load(Relaxed) as usize)
     }
     pub fn summary(&self) -> Value {
-        json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.best(),"lower":self.current_lower(),"cells":self.stats.cells.load(Relaxed),"verified":self.verified,"wall_s":self.started.elapsed().as_secs_f64()})
+        json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.best(),
+            "lower":self.current_lower(),"cells":self.stats.cells.load(Relaxed),
+            "frontier":self.activity.frontier.metrics(),"verified":self.verified,
+            "wall_s":self.started.elapsed().as_secs_f64()})
     }
 
     // Keep the mathematical conclusion separate from the reason work stopped.
@@ -244,7 +247,8 @@ impl Live {
         };
         json!({"gap":best.and_then(|r| r.checked_sub(lower)), "verdict":verdict, "stage":stage})
     }
-    fn result_line(&self, best: Option<usize>, lower: usize) -> String {
+    fn result_line(&self, best: Option<usize>, lower: usize, tree: frontier::Metrics) -> String {
+        let depth = tree.max_depth;
         let range = match best {
             Some(b) if b == lower => format!("Rank {b}"),
             Some(b) => format!("Rank {lower}–{b}"),
@@ -262,18 +266,25 @@ impl Live {
             "STOPPED" => format!("Stopped · {target} unresolved"),
             "FAILED" => "Run failed".to_string(),
             "WARMUP" => format!("{} searching for a shorter decomposition", self.engine),
-            "BOUNDARY_RACE" if self.stats.reduction_open.get().is_some() => {
-                let count = self.stats.root_pass.get().map_or(0, |p| {
-                    p.observations()
-                        .filter(|(_, a)| *a == Some(rules::RootAction::Entered))
-                        .count()
-                });
+            "BOUNDARY_RACE" if self.engine == "—" => "Measuring CPU reductions".to_string(),
+            "BOUNDARY_RACE" if tree.idle && tree.limited > 0 => {
                 format!(
-                    "CPU pass done ({count} root rules) · {} searching for {target}",
+                    "CPU frontier at memory limit · {} searching for {target}",
                     self.engine
                 )
             }
-            "BOUNDARY_RACE" if self.engine == "—" => "Measuring CPU reductions".to_string(),
+            "BOUNDARY_RACE"
+                if (tree.idle || tree.expanded == 0)
+                    && self.stats.reduction_open.get().is_some() =>
+            {
+                format!("CPU queue empty · {} searching for {target}", self.engine)
+            }
+            "BOUNDARY_RACE" if depth > 0 => {
+                format!(
+                    "CPU tree reached depth {depth} · {} searching for {target}",
+                    self.engine
+                )
+            }
             "BOUNDARY_RACE" => format!("CPU reductions and {} search for {target}", self.engine),
             "EMIT_CERT" => "Writing proof".to_string(),
             "VERIFY" => "Checking proof".to_string(),
@@ -285,6 +296,9 @@ impl Live {
         let Some(v) = &self.view else { return Ok(()) };
         let c = &self.stats;
         let a = &self.activity;
+        // These counters describe one target, including work restored for it.
+        // Sample once per publication so the status and tables agree.
+        let tree = a.frontier.metrics();
         let run = self.flips();
         let cumulative = self.inherited.plus(run);
         let marks = c
@@ -396,6 +410,8 @@ impl Live {
         let flips = json!({"engine":self.engine, "flips":flips_with_rate(run.total(), wall),
             "total_flips":compact_flips(cumulative.total())});
         let totals = self.all_rules().dashboard();
+        let mut descendants = a.frontier.rule_totals();
+        descendants.sort_by_key(|row| std::cmp::Reverse(row.ran_count));
         let costs = totals
             .iter()
             .filter(|w| w["calls"] != 0)
@@ -409,8 +425,14 @@ impl Live {
         v.sample(
             status,
             json!({"history":history,"progress":[row],"rule_totals":totals,"targets":targets,
-            "outcome":[{"result":self.result_line(best,lower)}],"rule_calls":calls,"rule_cuts":cuts,"rule_cost":costs,"milestones":milestones,
+            "outcome":[{"result":self.result_line(best,lower,tree)}],"rule_calls":calls,"rule_cuts":cuts,"rule_cost":costs,"milestones":milestones,
             "root_pass":metrics::root_pass(c),
+            "descendant_rules":descendants,
+            "proof_frontier":[{"expanded":tree.expanded,"open":tree.open,"closed":tree.closed,
+                "max_depth":tree.max_depth,"cache_hits":tree.cache_hits,"exclusions":tree.exclusions,
+                "restored":tree.restored,"memory":tree.bytes as f64 / 1_048_576.0,"limited":tree.limited}],
+            "exchange":[{"dispatched":tree.dispatched,"candidates":tree.candidates,"lifted":tree.lifted,
+                "gpu_lifts":tree.gpu_lifts,"lift_hits":tree.lift_hits}],
             "flip_summary":[flips],"flip_counts":run.rows(cumulative),
             "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]}),
         )

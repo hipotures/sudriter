@@ -36,6 +36,7 @@ Search options (rank and solve)
   --experiment NAME Name the experiment in that session (alias --name).
   --time-limit SEC  Total search time, including warmup (120 s by default).
   --warmup-secs SEC Defaults to 60 for rank, 0 for solve and resumed searches.
+  --frontier-mib N  Limit the retained proof frontier (1024 MiB by default).
 
 Resume an unfinished search (rank or solve only)
   sudriter rank input.json --resume
@@ -81,6 +82,15 @@ enum Pin {
     Physical,
     Cache,
 }
+const DEFAULT_FRONTIER_MIB: usize = 1024;
+fn parse_frontier_mib(value: &str) -> Result<usize, String> {
+    let max = usize::MAX >> 20;
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|mib| (1..=max).contains(mib))
+        .ok_or_else(|| format!("expected a frontier limit between 1 and {max} MiB"))
+}
 #[derive(Args, Clone)]
 struct Options {
     tensor: PathBuf,
@@ -100,6 +110,9 @@ struct Options {
     time_limit: u64,
     #[arg(long, default_value_t = 500_000)]
     nodes: usize,
+    /// Memory budget for the geometric frontier in MiB.
+    #[arg(long, default_value_t = DEFAULT_FRONTIER_MIB, value_parser = parse_frontier_mib)]
+    frontier_mib: usize,
     #[arg(long)]
     cert: Option<PathBuf>,
     #[arg(long,default_value_t=sudriter_cert::MAX_BYTES)]
@@ -126,7 +139,7 @@ struct Experiment {
     #[arg(long, value_name = "NAME_OR_ID")]
     session: Option<String>,
     /// Continue the latest matching checkpoint or a specific experiment ID.
-    /// Recheck the best model, start new walks and restart the proof search.
+    /// Recheck the best model and continue the saved proof frontier without warmup.
     #[arg(long, value_name="ID", num_args=0..=1, conflicts_with="seed")]
     resume: Option<Option<String>>,
 }
@@ -343,6 +356,8 @@ impl Problem {
  "gpu_kernel_ms":l.activity.gpu_ns.load(Relaxed) as f64/1e6,"gpu_kernel_flips_per_s":l.kernel_rate(),
  "upper":l.best(),"lower":l.current_lower(),"proof_workers":self.pool.current_num_threads(),
  "threads":self.opt.threads,"flips":flips.total(),
+ "frontier":l.activity.frontier.metrics(),"race_windows":l.activity.race_windows(),
+ "descendant_metrics":l.activity.frontier.rule_totals(),
  "wall_ms":ms(l.started),"metrics":l.run_rules().report(),"root_pass":metrics::root_pass(c)}),
         )
     }
@@ -450,6 +465,7 @@ impl Problem {
                     if direct.is_some() {
                         return self.report("SAT", r, Some(&w), "Verified model");
                     }
+                    activity.frontier.reset();
                     best = Race {
                         pool: &self.pool,
                         backend,
@@ -539,6 +555,7 @@ fn main() -> Result<()> {
                 pin: Pin::Off,
                 time_limit: 120,
                 nodes: 0,
+                frontier_mib: DEFAULT_FRONTIER_MIB,
                 cert: None,
                 max_cert_bytes: sudriter_cert::MAX_BYTES,
                 min_emit_mbps: 0.,
@@ -609,7 +626,7 @@ fn main() -> Result<()> {
         "{problem} · {task} · {basis} {}",
         cap.map_or("free".into(), |v| format!("≤ {v}"))
     );
-    let history = experiment
+    let mut history = experiment
         .as_ref()
         .map(|request| resume::History::open(&t, &meta, cap, request, &title))
         .transpose()?;
@@ -630,6 +647,17 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    // Validate the graph before opening a new Visualis experiment or starting
+    // its clock. A warmup could invalidate the restored rank boundary.
+    let frontier = frontier::FrontierState::default();
+    frontier.configure(o.frontier_mib);
+    let warm = if let Some(h) = &mut history
+        && h.restore_frontier(&frontier, &t, cap)?
+    {
+        0
+    } else {
+        warm
+    };
     let title = history.as_ref().map_or(title.as_str(), |h| h.name.as_str());
     let n = o.threads as usize;
     let control = Control::install()?;
@@ -653,7 +681,7 @@ fn main() -> Result<()> {
     let pool = pool(n.saturating_sub(walk_workers).max(1), cpus.clone())?;
     let verifier = self::pool(n, cpus.clone())?;
     let until = Instant::now() + Duration::from_secs(o.time_limit);
-    let live = Live::new(
+    let mut live = Live::new(
         &t,
         basis,
         n,
@@ -666,6 +694,9 @@ fn main() -> Result<()> {
         history.as_ref(),
         backend.device().is_some(),
     )?;
+    Arc::get_mut(&mut live.activity)
+        .context("search activity is already shared")?
+        .frontier = frontier;
     let p = Problem {
         t,
         meta,

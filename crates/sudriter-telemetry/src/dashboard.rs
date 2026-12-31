@@ -22,7 +22,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 | "this_run" | "all_runs" | "result" | "action" | "reason" => "string",
                 "wall" | "solve_ms" | "verify_ms" | "time_ms" | "raw" | "zstd" | "share"
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
-                | "cpu" | "cuda" => "number",
+                | "cpu" | "cuda" | "memory" => "number",
                 _ => "integer",
             };
             let mut d = json!({"id":name,"type":ty});
@@ -32,12 +32,32 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 d["label"] = json!("a × b × c");
             } else if name == "yield_sec" {
                 d["label"] = json!("Yield");
+            } else if name == "ran_count" {
+                d["label"] = json!("Calls");
+            } else if id == "exchange" {
+                d["label"] = json!(match name {
+                    "dispatched" => "Tasks to GPU",
+                    "candidates" => "Candidates to CPU",
+                    "lifted" => "Lift chunks",
+                    "gpu_lifts" => "GPU lifts started",
+                    "lift_hits" => "Parent models",
+                    _ => name,
+                });
+            } else if id == "proof_frontier" {
+                d["label"] = json!(match name {
+                    "max_depth" => "Max depth",
+                    "cache_hits" => "Cache hits",
+                    "limited" => "Memory skips",
+                    _ => name,
+                });
             }
             if ty == "time" {
                 d["domain"] = json!("temporal")
             }
             if ty == "number" {
-                d["precision"] = json!(if id.starts_with("rule_") && name == "wall" {
+                d["precision"] = json!(if name == "memory" {
+                    2
+                } else if id.starts_with("rule_") && name == "wall" {
                     9
                 } else {
                     4
@@ -85,6 +105,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "yield_sec" => "cuts/s",
                 "flip_rate" => "flips/s",
                 "cpu" | "cuda" => "M/s",
+                "memory" => "MiB",
                 "verify_rate" => "cells/s",
                 "emit_rate" => "MB/s",
                 _ => "",
@@ -174,7 +195,7 @@ fn bounds() -> Value {
     let series = w["option"]["series"].as_array_mut().unwrap();
     for (field, name, symbol, size) in [
         ("warmup_end", "Warmup ended", "circle", 9),
-        ("open_bound", "CPU rules done", "triangle", 12),
+        ("open_bound", "CPU queue empty", "triangle", 12),
         ("exact_end", "Exact", "diamond", 21),
         ("decision_end", "Decided", "rect", 14),
         ("limit_end", "Time limit", "pin", 26),
@@ -186,7 +207,7 @@ fn bounds() -> Value {
     w
 }
 fn timeline() -> Value {
-    json!({"id":"timeline","title":"Reducer calls and exclusions by elapsed time · hover for count and time span",
+    json!({"id":"timeline","title":"Root pass · reducer calls and exclusions by elapsed time",
     "kind":"chart","datasets":["rule_calls","rule_cuts"],"option":{
     "xAxis":{"type":"value","name":"s","min":0},
     "yAxis":{"type":"category","axisLabel":{"interval":0}},
@@ -215,9 +236,12 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  json!({"id":"result","kind":"kpi","title":"Result","datasets":["outcome"],"field":"result","reduce":"last"}),
  bounds(),
  timeline(),
+ json!({"id":"tree","kind":"table","title":"Proof frontier · current target","datasets":["proof_frontier"]}),
+ json!({"id":"child_rules","kind":"table","title":"Rules below the root · current target","datasets":["descendant_rules"]}),
+ json!({"id":"bridge","kind":"table","title":"CPU ↔ GPU · current target","datasets":["exchange"]}),
  json!({"id":"root_decisions","kind":"table","title":"Current target · which root rules ran and why others were skipped","datasets":["root_pass"]}),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),
- chart("cost","Inclusive rule time and yield","rule_cost","rule","Share %","Cuts/s",&["share","yield_sec"]),
+ chart("cost","Root passes · inclusive rule time and yield","rule_cost","rule","Share %","Cuts/s",&["share","yield_sec"]),
  chart("walk","Flip rate and cumulative lifts","walks","wall","M flips/s","Lifts",&["cpu","cuda","lifts"]),
  chart("hist","Best residual rank per lift","histogram","residual_rank","Lifts","",&["hits"]),
  chart("sizes","Certificate transport","progress","wall","kB","",&["raw","zstd"]),
@@ -225,13 +249,25 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  json!({"id":"score","kind":"table","title":"Certificate and formalization","datasets":["proof"]}),
  json!({"id":"jobs","kind":"table","title":"Constructive targets","datasets":["targets"]}),
  json!({"id":"counts","kind":"table","title":"Exact flip counts","datasets":["flip_counts"]}),
- json!({"id":"breakdown","kind":"table","title":"Rule totals","datasets":["rule_totals"]})
+ json!({"id":"breakdown","kind":"table","title":"Rule totals · all root passes","datasets":["rule_totals"]})
  ]);
     let mut run = json!({"cadence_s":cadence});
     if seconds > 0 {
         run["budget_s"] = json!(seconds)
     }
-    let mut definition = json!({"run":run,"description":"The shortest verified decomposition gives an upper bound. The lower bound is the number of terms proved necessary. Gap is their difference. EXACT means both agree. SAT and UNSAT decide the requested target. A timeout leaves it unresolved. The CPU may exhaust its rules before the flip engine stops. Markers group events by rule in 100 ms intervals. The time is the first event and the span covers the first to last event, in microseconds. Engine identifies the flip backend. Flips shows the count and average per second for this run. Σ Flips includes all previous runs in this chain. K, M, B and T denote thousands, millions, billions and trillions. Rule totals add calls, exclusions and inclusive time across budgets and runs. Shares use the sum of measured rule times. Lean coverage counts rule files with checked theorems.",
+    let description = concat!(
+        "The shortest verified decomposition gives an upper bound. The lower bound is the number of terms proved necessary. ",
+        "Gap is their difference. EXACT means both agree. SAT and UNSAT decide the requested target. A timeout leaves it unresolved. ",
+        "When the root pass leaves a target open, the CPU can explore quotient nodes. ",
+        "The proof frontier, descendant rules and CPU ↔ GPU tables include restored work for the current target. ",
+        "Exclusions count directions ruled out by child proofs. A lift attempt tries to recover a parent decomposition. ",
+        "Timeline markers group root pass events by rule in 100 ms intervals. The time is the first event and the span covers the first to last event in microseconds. ",
+        "Engine identifies the flip backend. Flips shows the count and average per second for this run. Σ Flips includes all previous runs in this chain. ",
+        "K, M, B and T denote thousands, millions, billions and trillions. ",
+        "Rule totals add calls, exclusions and inclusive time across root passes and runs. Shares use the sum of measured rule times. ",
+        "Lean coverage counts rule files with checked theorems."
+    );
+    let mut definition = json!({"run":run,"description":description,
  "datasets":[dataset("progress","append",&format!("time shape nnz basis phase event target best lower wall threads gpu raw zstd check solve_ms verify_ms flip_rate lifts warmup_end sat_hit unsat_proven {}",fields.join(" "))),
  dataset("history","append","wall best lower warmup_end sat_hit unsat_proven"),
  dataset("milestones","append","wall warmup_end open_bound exact_end decision_end limit_end other_end"),
@@ -239,6 +275,9 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  dataset("outcome","snapshot","result"),
  dataset("rule_cost","snapshot","rule calls hits time_ms share yield_sec"),
  dataset("root_pass","snapshot","rule action shape target reason"),
+ dataset("descendant_rules","snapshot","rule ran_count prunes time_ms"),
+ dataset("proof_frontier","snapshot","expanded open closed max_depth cache_hits exclusions restored memory limited"),
+ dataset("exchange","snapshot","dispatched candidates lifted gpu_lifts lift_hits"),
  dataset("decision","snapshot","gap verdict stage"),
  dataset("walks","append","wall cpu cuda lifts"),
  dataset("flip_summary","snapshot","engine flips total_flips"),
@@ -249,10 +288,10 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  {"title":"Search","panels":[
  {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
  {"title":"Convergence","columns":1,"widgets":["bounds"]},
- {"title":"CPU reductions","columns":1,"widgets":["timeline","root_decisions"]},
+ {"title":"CPU reductions","columns":1,"widgets":["tree","timeline","child_rules","root_decisions"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},
  {"title":"Rule efficiency","columns":2,"widgets":["cost","breakdown"]},
- {"title":"Construction and lifting","columns":2,"widgets":["walk","hist","counts","jobs"]},
+ {"title":"Construction and lifting","columns":2,"widgets":["walk","hist","counts","jobs","bridge"]},
  {"title":"Evidence","columns":2,"widgets":["timing","sizes","score"]}]}]});
     if !grid {
         definition["widgets"]

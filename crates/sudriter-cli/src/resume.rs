@@ -1,5 +1,5 @@
-//! Between runs we keep the verified mathematical frontier, never a partial
-//! refutation. Only a terminal run can become a continuation's predecessor.
+//! Unfinished searches retain their verified bounds and geometric frontier.
+//! A continuation rechecks the saved evidence before dispatching open work.
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,6 +81,8 @@ struct Checkpoint {
     model: Vec<wide::Term>,
     lower: usize,
     totals: Totals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frontier: Option<frontier::Snapshot>,
 }
 
 pub struct History {
@@ -290,6 +292,37 @@ impl History {
         self.parent.as_ref().map(|p| p.model.as_slice())
     }
 
+    pub fn restore_frontier(
+        &mut self,
+        state: &frontier::FrontierState,
+        tensor: &wide::Tensor,
+        cap: Option<usize>,
+    ) -> Result<bool> {
+        let Some(parent) = &mut self.parent else {
+            return Ok(false);
+        };
+        // An older checkpoint or a run interrupted during warmup may contain
+        // just the verified model and bounds.
+        let Some(snapshot) = parent.frontier.take() else {
+            return Ok(false);
+        };
+        let input = tensor
+            .narrow()
+            .context("frontier does not match the tensor width")?;
+        let target = match cap {
+            Some(r) => r,
+            None => parent
+                .model
+                .len()
+                .checked_sub(1)
+                .context("empty model has no lower target")?,
+        };
+        state
+            .restore(snapshot, &input, target)
+            .context("invalid checkpoint frontier")?;
+        Ok(true)
+    }
+
     pub fn restore(&self, live: &mut Live) -> Result<()> {
         let Some(parent) = &self.parent else {
             return Ok(());
@@ -366,6 +399,7 @@ impl History {
                 model,
                 lower: live.current_lower(),
                 totals,
+                frontier: a.frontier.take_snapshot(),
             };
             let path = self.dir.join(format!("{}.json", saved.id));
             atomic(&path, &serde_json::to_vec(&saved)?, false)?;
