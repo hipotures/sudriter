@@ -166,9 +166,31 @@ impl View {
         self.put(&format!("pending/{mid}.json"),&json!({"protocol_version":1,"experiment_id":self.id,"measurement_id":mid,"definition_version":1,"observed_at":now(),"status":status,"datasets":datasets}))
     }
     pub fn gate(title: &str) -> Result<Self> {
+        let mut session = Self::default_session()?;
+        if env::var_os("A2_SESSION").is_none() {
+            session["id"] = json!("sudriter-tests");
+            session["title"] = json!("Sudriter tests");
+        }
+        session["group_id"] = json!("checks");
+        session["group_title"] = json!("Build and verification");
         Self::open(
-            title,
-            json!({"datasets":[{"id":"gate","mode":"append","dimensions":[{"id":"time","type":"time","domain":"temporal"},{"id":"status","type":"string"},{"id":"wall","type":"number","unit":"s","precision":4}]}],"widgets":[{"id":"status","title":"Result","kind":"kpi","datasets":["gate"],"field":"status","reduce":"last"},{"id":"elapsed","title":"Elapsed seconds","kind":"kpi","datasets":["gate"],"field":"wall","reduce":"last"}],"layout":[{"title":"Build and verification","panels":[{"title":"Checks","columns":2,"widgets":["status","elapsed"]}]}]}),
+            &format!("Test · {title}"),
+            json!({
+                "session": session,
+                "description":"Software check. Status and wall time refer to the check itself. Tensor ranks and targets belong to the solver runs.",
+                "datasets":[{"id":"gate","mode":"append","dimensions":[
+                    {"id":"time","type":"time","domain":"temporal"},
+                    {"id":"status","type":"string"},
+                    {"id":"wall","type":"number","unit":"s","precision":4}
+                ]}],
+                "widgets":[
+                    {"id":"status","title":"Result","kind":"kpi","datasets":["gate"],"field":"status","reduce":"last"},
+                    {"id":"elapsed","title":"Elapsed seconds","kind":"kpi","datasets":["gate"],"field":"wall","reduce":"last"}
+                ],
+                "layout":[{"title":"Build and verification","panels":[
+                    {"title":"Checks","columns":2,"widgets":["status","elapsed"]}
+                ]}]
+            }),
         )
     }
     pub fn event(&self, status: &str) -> Result<()> {
