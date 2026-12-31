@@ -83,7 +83,7 @@ An isolated installation may set `SUDRITER_NV_RUSTC` to the absolute path of the
 
 * `--gpu auto` is the default. It selects CUDA when compiled in and available, falling back to CPU walks if initialization fails.
 * `--gpu off` always selects the CPU walker. `--gpu on` requires CUDA. Device indices follow `CUDA_VISIBLE_DEVICES`. Execution errors stop the race.
-* The CPU verifies every improvement, lifts quotient solutions, and handles all lower bounds and proofs. In rank mode, `--witness` preserves the best checked decomposition on timeout. A run with `verdict=UNKNOWN` still reports the interval `[lower, upper]`. The requested cap remains unresolved.
+* With CUDA active, all flips run on the GPU, including after an inconclusive reduction. The CPU verifies every improvement, lifts quotient solutions, and handles lower bounds and proofs. In rank mode, `--witness` preserves the best checked decomposition on timeout. A run with `verdict=UNKNOWN` still reports the interval `[lower, upper]`. The requested cap remains unresolved.
 * To test an actual device, run `cargo test --locked --workspace --features cuda -- --include-ignored --test-threads=1`. The two device tests require a working GPU.
 
 ## Reading the result

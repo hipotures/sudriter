@@ -339,47 +339,43 @@ impl Race<'_> {
             }
             accept(p)
         };
-        let walk =
-            |backend: &dyn ConstructiveBackend, workers: usize, budget: Budget| -> Result<()> {
-                let v = backend
-                    .search(Request {
-                        input: t,
-                        target: r,
-                        seed,
-                        workers: workers.max(1),
-                        budget,
-                        plateau: Duration::ZERO,
-                        activity: self.activity,
-                    })
-                    .inspect_err(|_| stop.store(true, Relaxed))?;
-                if let Some(w) = v {
-                    accept(RuleOutcome::Model(w))
-                }
-                Ok(())
-            };
+        // The selected backend owns every walk in this race. Open ends the
+        // proof attempt without starting a second walker on the proof pool.
+        let walk = |budget: Budget| -> Result<()> {
+            let v = self
+                .backend
+                .search(Request {
+                    input: t,
+                    target: r,
+                    seed,
+                    workers: self.workers.max(1),
+                    budget,
+                    plateau: Duration::ZERO,
+                    activity: self.activity,
+                })
+                .inspect_err(|_| stop.store(true, Relaxed))?;
+            if let Some(w) = v {
+                accept(RuleOutcome::Model(w))
+            }
+            Ok(())
+        };
         std::thread::scope(|scope| -> Result<()> {
             let handle = if self.workers > 0 {
-                Some(scope.spawn(|| walk(self.backend, self.workers, self.budget.clone())))
+                Some(scope.spawn(|| walk(self.budget.clone())))
             } else {
                 // A single compute lane time-slices the two procedures.
                 let mut first = self.budget.clone();
                 first.until = first.until.min(Instant::now() + Duration::from_millis(5));
-                walk(self.backend, 1, first)?;
+                walk(first)?;
                 None
             };
             if !self.budget.expired() {
                 reduce()
             }
-            // Once the proof engine returns Open, the proof pool is idle.
-            // Reuse its compute budget for independent CPU walks until the
-            // GPU or CPU finds a checked model, or the shared deadline wins.
-            if handle.is_some() && self.backend.device().is_some() && !self.budget.expired() {
-                walk(&Cpu, self.pool.current_num_threads(), self.budget.clone())?;
-            }
             if let Some(handle) = handle {
                 handle.join().unwrap()?;
             } else if !self.budget.expired() {
-                walk(self.backend, 1, self.budget.clone())?;
+                walk(self.budget.clone())?;
             }
             Ok(())
         })?;

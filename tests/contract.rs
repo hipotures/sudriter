@@ -210,6 +210,7 @@ fn gpu_selection_without_a_device() {
     let out: Value = serde_json::from_slice(&automatic.stdout).unwrap();
     assert_eq!(out["gpu"], false);
     assert_eq!(out["gpu_batches"], 0);
+    assert!(out["cpu_flips"].as_u64().unwrap() > 0);
     assert_eq!(out["verdict"], "EXACT");
     assert_eq!(out["rank"], 15);
 }
@@ -236,7 +237,8 @@ fn gpu_witness_and_independent_cpu_proof() {
     assert!(out["gpu_batches"].as_u64().unwrap() > 0);
     let device = out["gpu_flips"].as_u64().unwrap();
     assert!(device > 0);
-    assert_eq!(out["flips"], out["cpu_flips"].as_u64().unwrap() + device);
+    assert_eq!(out["cpu_flips"], 0);
+    assert_eq!(out["flips"], device);
     let tensor = sudriter_core::generate::ss(3).unwrap();
     let witness: Vec<sudriter_core::Term> =
         serde_json::from_value(read(&dir.join("witness.json"))).unwrap();

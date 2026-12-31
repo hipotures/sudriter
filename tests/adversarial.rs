@@ -206,9 +206,12 @@ fn partial_capacity_bound_is_checked_on_the_original_axes() {
 }
 
 #[test]
-fn open_decision_keeps_the_partial_bound_without_claiming_a_proof() {
+fn open_decision_keeps_the_partial_bound_without_starting_cpu_walks() {
     struct NoCandidate;
     impl ConstructiveBackend for NoCandidate {
+        fn device(&self) -> Option<&str> {
+            Some("mock accelerator")
+        }
         fn search(&self, _: Request<'_>) -> anyhow::Result<Option<Vec<Term>>> {
             Ok(None)
         }
@@ -228,6 +231,8 @@ fn open_decision_keeps_the_partial_bound_without_claiming_a_proof() {
     assert!(matches!(race.run(&t, 28, None).unwrap(), RuleOutcome::Open));
     let order = std::sync::atomic::Ordering::Relaxed;
     assert_eq!(race.budget.stats.root_lower.load(order), 18);
+    assert_eq!(race.activity.flips.load(order), 0);
+    assert_eq!(race.activity.full.load(order), 0);
     assert!(!race.budget.stop.load(order));
 }
 

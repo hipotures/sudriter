@@ -83,7 +83,7 @@ struct Options {
     /// Compute threads. CUDA uses one of these to drive the GPU.
     #[arg(long,default_value_t=16,value_parser=clap::value_parser!(u16).range(1..=256))]
     threads: u16,
-    /// Auto tries CUDA when compiled in. On requires a usable NVIDIA device.
+    /// Flip engine. Auto uses CUDA if available, on requires CUDA, off uses CPU.
     #[arg(long,default_value_t=Device::Auto,value_enum)]
     gpu: Device,
     /// CUDA ordinal after CUDA_VISIBLE_DEVICES filtering.
