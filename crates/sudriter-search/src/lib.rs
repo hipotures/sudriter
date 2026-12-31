@@ -1,9 +1,13 @@
-//! Constructive portfolio and boundary race. The proof worker receives
-//! only the problem and its own budgets. In particular it never reads a seed.
+//! CPU reduction and construction share only validated positive witnesses
+//! and search hints. Proof rules never assume a particular decomposition.
+mod bridge;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+mod exchange;
 mod large;
 mod rng;
+#[cfg(any(feature = "cuda", test))]
+mod seeds;
 pub use large::{Decision, WideRequest};
 pub mod walk;
 use anyhow::Result;
@@ -19,6 +23,8 @@ use walk::{WalkParams, Walker};
 
 #[derive(Default)]
 pub struct Activity {
+    pub frontier: frontier::FrontierState,
+    bridge: bridge::Bridge,
     // Independent restarts must not replay the same deterministic walks.
     walk_salt: u64,
     // Sample the engines independently. A CUDA batch must never look like
@@ -62,7 +68,8 @@ impl Activity {
             history.push((Instant::now(), v.len()));
         }
         *current = Some(v.to_vec());
-        self.best.store(v.len() as u64, Relaxed);
+        self.best
+            .store(v.len() as u64, std::sync::atomic::Ordering::Release);
     }
 }
 pub struct Request<'a> {
@@ -366,76 +373,96 @@ pub struct Race<'a> {
 }
 impl Race<'_> {
     pub fn run(&self, t: &TensorF2, r: usize, seed: Option<&[Term]>) -> Result<RuleOutcome> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let stop = &self.budget.stop;
         let result = Mutex::new(RuleOutcome::Open);
-        let accept = |p: RuleOutcome| {
-            let valid = match &p {
-                RuleOutcome::Open => false,
-                RuleOutcome::Model(w) => w.len() <= r && check_entries(t, w),
-                RuleOutcome::Excluded(_) => true,
-            };
-            if valid && stop.compare_exchange(false, true, Relaxed, Relaxed).is_ok() {
-                *result.lock().unwrap() = p
+        let gpu = self.backend.device().is_some();
+        let accept = |p: RuleOutcome| -> Result<()> {
+            match &p {
+                RuleOutcome::Open => return Ok(()),
+                RuleOutcome::Model(w) if w.len() > r || !check_entries(t, w) => return Ok(()),
+                RuleOutcome::Model(w) => self.activity.publish(w),
+                RuleOutcome::Excluded(p) => self.pool.install(|| sudriter_cert::verify(t, r, p))?,
             }
-        };
-        let reduce = || {
-            let mut s = NodeState::new(t.clone(), r);
-            let p = self.pool.install(|| rules::solve(&mut s, &self.budget));
-            if matches!(p, RuleOutcome::Open)
-                && !self.budget.expired()
-                && let Some(lower) = self.pool.install(move || s.checked_root_lower())
-            {
-                self.budget
-                    .stats
-                    .root_lower
-                    .fetch_max(lower as u64, Relaxed);
-            }
-            if matches!(p, RuleOutcome::Open) && !self.budget.expired() {
-                let _ = self.budget.stats.reduction_open.set(Instant::now());
-            }
-            accept(p)
-        };
-        // The selected backend owns every walk in this race. Open ends the
-        // proof attempt without starting a second walker on the proof pool.
-        let walk = |budget: Budget| -> Result<()> {
-            let v = self
-                .backend
-                .search(Request {
-                    input: t,
-                    target: r,
-                    seed,
-                    workers: self.workers.max(1),
-                    budget,
-                    plateau: Duration::ZERO,
-                    activity: self.activity,
-                })
-                .inspect_err(|_| stop.store(true, Relaxed))?;
-            if let Some(w) = v {
-                accept(RuleOutcome::Model(w))
+            if stop.compare_exchange(false, true, AcqRel, Acquire).is_ok() {
+                *result.lock().unwrap() = p;
             }
             Ok(())
         };
-        std::thread::scope(|scope| -> Result<()> {
-            let handle = if self.workers > 0 {
+        let exchange = exchange::Exchange {
+            input: t,
+            target: r,
+            activity: self.activity,
+            accept: &accept,
+            cursor: Default::default(),
+            online: AtomicBool::new(gpu),
+        };
+        let walk = |budget: Budget| -> Result<()> {
+            if gpu && let Some(&cpu) = budget.walk_cpus.get(self.pool.current_num_threads()) {
+                bitops::affinity::pin_current_thread(cpu);
+            }
+            let answer = self.backend.search(Request {
+                input: t,
+                target: r,
+                seed,
+                workers: self.workers.max(1),
+                budget,
+                plateau: Duration::ZERO,
+                activity: self.activity,
+            });
+            exchange.online.store(false, Release);
+            if let Some(w) = answer.inspect_err(|_| stop.store(true, Release))? {
+                accept(RuleOutcome::Model(w))?;
+            }
+            Ok(())
+        };
+        if gpu {
+            self.activity.bridge.begin()
+        }
+        let outcome = std::thread::scope(|scope| -> Result<()> {
+            let handle = if gpu || self.workers > 0 {
                 Some(scope.spawn(|| walk(self.budget.clone())))
             } else {
-                // A single compute lane time-slices the two procedures.
+                // CPU-only, one compute lane. CUDA never takes this branch.
                 let mut first = self.budget.clone();
                 first.until = first.until.min(Instant::now() + Duration::from_millis(5));
                 walk(first)?;
                 None
             };
-            if !self.budget.expired() {
-                reduce()
-            }
-            if let Some(handle) = handle {
-                handle.join().unwrap()?;
+            let proof = if !self.budget.expired() {
+                self.activity
+                    .frontier
+                    .run(t, r, &self.budget, self.pool, &exchange, seed)
+                    .inspect_err(|_| stop.store(true, Release))
+            } else {
+                Ok(())
+            };
+            if let Some(worker) = handle {
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("constructive worker panicked"))??;
             } else if !self.budget.expired() {
                 walk(self.budget.clone())?;
             }
-            Ok(())
-        })?;
-        Ok(result.into_inner().unwrap())
+            proof
+        });
+        if gpu {
+            self.activity.bridge.end()
+        }
+        outcome?;
+        let outcome = result.into_inner().unwrap();
+        // An improvement may have crossed the channel as the budget expired.
+        // Never save a rank checkpoint at a boundary its own witness beats.
+        if matches!(outcome, RuleOutcome::Open)
+            && let Some(w) = self.activity.best_model()
+            && w.len() <= r
+            && check_entries(t, &w)
+        {
+            stop.store(true, Release);
+            self.activity.frontier.take_snapshot();
+            return Ok(RuleOutcome::Model(w));
+        }
+        Ok(outcome)
     }
     pub fn warmup(
         &self,

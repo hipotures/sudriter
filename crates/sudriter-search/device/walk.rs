@@ -35,6 +35,21 @@ fn shuffle(word: u32, lane: u32) -> u32 {
     }
     result
 }
+// Use a butterfly on the sm_70 target. Hardware redux needs sm_80.
+#[inline(always)]
+fn warp_min(mut value: u32, lane: u32) -> u32 {
+    for offset in [16, 8, 4, 2, 1] {
+        value = value.min(shuffle(value, lane ^ offset));
+    }
+    value
+}
+#[inline(always)]
+fn warp_sum(mut value: u32, lane: u32) -> u32 {
+    for offset in [16, 8, 4, 2, 1] {
+        value += shuffle(value, lane ^ offset);
+    }
+    value
+}
 #[inline(always)]
 fn draw(state: &mut u32) -> u32 {
     *state ^= *state << 13;
@@ -56,7 +71,37 @@ fn pick(mask: u32, random: u32) -> u32 {
 #[derive(Clone, Copy)]
 struct Term(u32, u32, u32);
 const EMPTY: Term = Term(0, 0, 0);
+enum Move {
+    Miss,
+    Flip,
+    Reduction,
+}
+// A plus can create a directed flip against an external term. Its two
+// seven-bit coordinates need not occupy different lanes.
+const DIRECTED: u32 = 1 << 31;
+#[inline(always)]
+fn flip_key(x: u32, y: u32, d: u32, e: u32, f: u32) -> u32 {
+    x.min(y) | (x.max(y) << 7) | (d << 14) | ((if x < y { e } else { f }) << 16)
+}
 impl Term {
+    #[inline(always)]
+    fn weight(self) -> u32 {
+        self.0.count_ones() + self.1.count_ones() + self.2.count_ones()
+    }
+    #[inline(always)]
+    fn matches(self, other: Self) -> u32 {
+        (self.0 == other.0) as u32 + (self.1 == other.1) as u32 + (self.2 == other.2) as u32
+    }
+    #[inline(always)]
+    fn split(mut self, mut b: Self, d: u32, e: u32, f: u32) -> (Self, Self, Self) {
+        // (a,b,c) + (x,y,z) -> (a+x,b,c) + (x,b+y,c) + (x,y,z+c).
+        let mut mid = self;
+        mid.xor(d, self.at(d) ^ b.at(d));
+        mid.xor(e, b.at(e));
+        self.xor(d, b.at(d));
+        b.xor(f, self.at(f));
+        (self, mid, b)
+    }
     #[inline(always)]
     fn at(self, d: u32) -> u32 {
         if d == 0 {
@@ -157,6 +202,37 @@ impl<const S: usize> Walk<S> {
         let live = self.occupied();
         if live == 0 { 0 } else { pick(live, rand) }
     }
+    // Change which pairs are visible to match.any without moving terms
+    // through global memory. The XOR permutation is its own inverse.
+    #[inline(always)]
+    fn reshuffle(&mut self, random: u32) {
+        let partner = self.lane ^ (1 + (((random >> 16) * 31) >> 16));
+        let slot = (random as usize) & (S - 1);
+        for (i, t) in self.terms.iter_mut().enumerate() {
+            if i == slot {
+                *t = t.from_lane(partner);
+            }
+        }
+    }
+    // Keep an equal-rank anchor only when it does not increase total
+    // support. Read the resident anchor only on a plateau or return.
+    #[inline(always)]
+    fn drift(&self, best: *mut u32) {
+        let mut current = 0;
+        let mut previous = 0;
+        for (i, t) in self.terms.iter().enumerate() {
+            current += t.weight();
+            unsafe {
+                let p = best.add(i * 96);
+                previous += Term(*p, *p.add(32), *p.add(64)).weight();
+            }
+        }
+        // Even a full warp has at most 128 * 96 nonzero coefficients.
+        let weights = warp_sum(current | (previous << 16), self.lane);
+        if (weights & 0xffff) <= weights >> 16 {
+            self.write(best);
+        }
+    }
     // Merge pairs sharing two factors, removing zero factors. A merge
     // touches only its destination, so the chain is bounded by the rank.
     #[inline(always)]
@@ -201,10 +277,117 @@ impl<const S: usize> Walk<S> {
             self.put(id, merged);
         }
     }
+    // ATS F2 subgroup reduction. All members have the same d factor.
+    // The dependency xor(e_i) = 0 lets us remove one member k and xor
+    // f_k into the other f_i. Each lane examines one of 32 subsets, on
+    // both remaining axes. Five seven-bit slot IDs fit in one word.
     #[inline(always)]
-    fn flip(&mut self, warp: &mut u32, lane_rng: &mut u32) -> bool {
+    fn group_reduce(
+        &mut self,
+        slot: u32,
+        members: u32,
+        d: u32,
+        all_slots: bool,
+        warp: &mut u32,
+    ) -> bool {
+        let r = draw(warp);
+        let e = (d + 1 + (r & 1)) % 3;
+        let f = (d + 2 - (r & 1)) % 3;
+        let anchor = if all_slots {
+            shuffle(self.local(slot).at(d), pick(members, draw(warp)))
+        } else {
+            0
+        };
+        let mut ids = 0u64;
+        let mut count = 0u32;
+        let mut left = 0;
+        let mut right = 0;
+        for i in 0..if all_slots { S } else { 1 } {
+            let s = if all_slots { i as u32 } else { slot };
+            let t = self.local(s);
+            let mask = if all_slots {
+                ballot(t.at(d) == anchor)
+            } else {
+                members
+            };
+            let rot = (r >> 8) & 31;
+            let mut candidates = mask.rotate_right(rot);
+            while candidates != 0 && count < 5 {
+                let lane = (candidates.trailing_zeros() + rot) & 31;
+                candidates &= candidates - 1;
+                let id = (shuffle(s, lane) << 5) | lane;
+                ids |= (id as u64) << (7 * count);
+                let x = shuffle(t.at(e), lane);
+                let y = shuffle(t.at(f), lane);
+                if self.lane & (1 << count) != 0 {
+                    left ^= x;
+                    right ^= y;
+                }
+                count += 1;
+            }
+            if count == 5 {
+                break;
+            }
+        }
+        let active = self.lane != 0 && self.lane < (1 << count);
+        let lhs = ballot(active && left == 0);
+        let rhs = ballot(active && right == 0);
+        if lhs | rhs == 0 {
+            return false;
+        }
+        let (mut dep, other) = if lhs != 0 {
+            (lhs.trailing_zeros(), f)
+        } else {
+            (rhs.trailing_zeros(), e)
+        };
+        let id = |k: u32| ((ids >> (7 * k)) & 127) as u32;
+        let remove = id(dep.trailing_zeros());
+        let pivot = self.get(remove).at(other);
+        self.put(remove, EMPTY);
+        self.rank -= 1;
+        dep &= dep - 1;
+        // Update the complete relation before any pair merge changes a
+        // participating term. The slots stay fixed even when terms die.
+        let mut todo = dep;
+        while todo != 0 {
+            let dst = id(todo.trailing_zeros());
+            for (j, t) in self.terms.iter_mut().enumerate() {
+                if (j as u32 * 32 + self.lane) == dst {
+                    t.xor(other, pivot);
+                }
+            }
+            todo &= todo - 1;
+        }
+        while dep != 0 {
+            self.settle(id(dep.trailing_zeros()));
+            dep &= dep - 1;
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn flip(&mut self, warp: &mut u32, lane_rng: &mut u32, probes: u32, inverse: &mut u32) -> Move {
+        let avoid = *inverse;
+        *inverse = 0;
+        if avoid & DIRECTED != 0 {
+            let (x, y, d) = (avoid & 127, (avoid >> 7) & 127, (avoid >> 14) & 3);
+            let (mut a, mut b) = (self.get(x), self.get(y));
+            // A merge during settlement may have consumed this witness.
+            if a.at(d) != 0 && a.at(d) == b.at(d) {
+                let o = draw(warp) & 1;
+                let (e, f) = ((d + 1 + o) % 3, (d + 2 - o) % 3);
+                a.xor(e, b.at(e));
+                b.xor(f, a.at(f));
+                self.put(x, a);
+                self.put(y, b);
+                self.settle(x);
+                self.settle(y);
+                *inverse = flip_key(x, y, d, e, f);
+                return Move::Flip;
+            }
+        }
         let mut d = ((draw(warp) as u64 * 3) >> 32) as u32;
-        for _ in 0..6 {
+        for probe in 0..probes {
             let slot = self.choose_slot(draw(lane_rng));
             let t = self.local(slot);
             let v = t.at(d);
@@ -213,60 +396,174 @@ impl<const S: usize> Walk<S> {
             if choices != 0 {
                 let ix = pick(choices, draw(warp));
                 let others = shuffle(same, ix);
-                let iy = pick(others, draw(warp));
+                if others & (others - 1) != 0
+                    && self.group_reduce(slot, others | (1 << ix), d, false, warp)
+                {
+                    return Move::Reduction;
+                }
+                let iy = if others & (others - 1) == 0 {
+                    others.trailing_zeros()
+                } else {
+                    pick(others, draw(warp))
+                };
                 let x = shuffle(slot, ix) * 32 + ix;
                 let y = shuffle(slot, iy) * 32 + iy;
                 let o = draw(warp) & 1;
                 let (e, f) = ((d + 1 + o) % 3, (d + 2 - o) % 3);
-                let mut a = t.from_lane(ix);
-                let mut b = t.from_lane(iy);
-                a.xor(e, b.at(e));
-                b.xor(f, a.at(f));
-                self.put(x, a);
-                self.put(y, b);
-                self.settle(x);
-                self.settle(y);
-                return true;
+                // Canonical orientation also catches the swapped inverse.
+                let key = flip_key(x, y, d, e, f);
+                if key == avoid && probe + 1 < probes {
+                    d = (d + 1) % 3;
+                    continue;
+                }
+                // Only two lanes change. Exchange just the required factor
+                // and defer full pair settlement until a match is possible.
+                let is_x = self.lane == ix;
+                let dst = if is_x { e } else { f };
+                let add = shuffle(t.at(if is_x { f } else { e }), if is_x { iy } else { ix });
+                let changed = t.at(dst) ^ add;
+                let ex = shuffle(changed, ix);
+                let fy = shuffle(changed, iy);
+                let mut match_possible = false;
+                for (j, term) in self.terms.iter_mut().enumerate() {
+                    if j as u32 == slot && (is_x || self.lane == iy) {
+                        term.xor(dst, add);
+                    } else {
+                        match_possible |= term.at(e) == ex || term.at(f) == fy;
+                    }
+                }
+                if ex == 0 || fy == 0 || ballot(match_possible) != 0 {
+                    self.settle(x);
+                    self.settle(y);
+                }
+                *inverse = key;
+                return Move::Flip;
             }
             d = if d == 2 { 0 } else { d + 1 };
         }
-        false
+        Move::Miss
     }
     #[inline(always)]
-    fn plus(&mut self, warp: &mut u32, lane_rng: &mut u32) -> bool {
-        let slot = self.choose_slot(draw(lane_rng));
-        let t = self.local(slot);
-        let occupied = ballot(!t.zero());
+    fn plus(
+        &mut self,
+        warp: &mut u32,
+        lane_rng: &mut u32,
+        policy: u32,
+        phase: u32,
+        next: &mut u32,
+    ) -> bool {
+        let live = self.occupied();
+        let occupied = ballot(live != 0);
         if occupied == 0 {
             return false;
         }
-        let ix = pick(occupied, draw(warp));
-        let mut a = t.from_lane(ix);
-        let partners = ballot(t.0 != a.0 && t.1 != a.1 && t.2 != a.2 && !t.zero());
-        if partners == 0 {
+        // Keep a random cohort throughout. The overlap cohorts alternate
+        // between random selection and distance minimization every 16 pluses.
+        let overlap = policy != 0 && phase & 16 == 0;
+        let proposals = if policy == 3 { 4 } else { 1 };
+        let mut choice = 0;
+        let mut best_score = 0;
+        for _ in 0..proposals {
+            let slot = self.choose_slot(draw(lane_rng));
+            let t = self.local(slot);
+            let ix = pick(occupied, draw(warp));
+            let a = t.from_lane(ix);
+            let mut partners = ballot(t.matches(a) == 0 && !t.zero());
+            if partners == 0 {
+                continue;
+            }
+            if overlap {
+                let i = (t.0 ^ a.0).count_ones();
+                let j = (t.1 ^ a.1).count_ones();
+                let k = (t.2 ^ a.2).count_ones();
+                let score = i + j + k + if policy == 2 { i.min(j).min(k) << 6 } else { 0 };
+                let cost = if (partners >> self.lane) & 1 == 0 {
+                    u32::MAX
+                } else {
+                    score
+                };
+                let lowest = warp_min(cost, self.lane);
+                partners = ballot(cost == lowest);
+            }
+            let iy = pick(partners, draw(warp));
+            let x = shuffle(slot, ix) * 32 + ix;
+            let y = shuffle(slot, iy) * 32 + iy;
+            let r = draw(warp);
+            let d = ((r as u64 * 3) >> 32) as u32;
+            let (e, f) = ((d + 1 + (r & 1)) % 3, (d + 2 - (r & 1)) % 3);
+            let mut score = 1;
+            if proposals > 1 {
+                // ATS external-witness plus. Prefer immediate pair merges,
+                // then new flip partners, then lower support growth.
+                let b = t.from_lane(iy);
+                let (l, m, n) = a.split(b, d, e, f);
+                let mut links = 0;
+                let mut touched = 0;
+                // Use the register multiplexer even when LLVM elects to
+                // keep this scoring loop rolled for four slots per lane.
+                for j in 0..S as u32 {
+                    let other = self.local(j);
+                    let id = (j * 32) | self.lane;
+                    if id != x && id != y && !other.zero() {
+                        let u = other.matches(l);
+                        let v = other.matches(m);
+                        let w = other.matches(n);
+                        touched |= ((u >= 2) as u32)
+                            | (((v >= 2) as u32) << 1)
+                            | (((w >= 2) as u32) << 2)
+                            | (((u == 3) as u32) << 3)
+                            | (((v == 3) as u32) << 4)
+                            | (((w == 3) as u32) << 5);
+                        links += ((u.max(v).max(w) >= 2) as u32) << 10;
+                        links += (other.at(d) == l.at(d)) as u32
+                            + (other.at(e) == m.at(e)) as u32
+                            + (other.at(f) == n.at(f)) as u32;
+                    }
+                }
+                let links = warp_sum(links, self.lane);
+                let mut raw = 0;
+                let mut exact = 0;
+                for bit in [1, 2, 4] {
+                    raw += (ballot(touched & bit != 0) != 0) as u32;
+                    exact += (ballot(touched & (bit << 3) != 0) != 0) as u32;
+                }
+                let merges = raw.min(links >> 10);
+                let gain = merges + exact.min(merges);
+                let growth_score =
+                    289 + a.weight() + b.weight() - l.weight() - m.weight() - n.weight();
+                score = (gain << 27) + (links << 9) + growth_score;
+            }
+            if score > best_score {
+                best_score = score;
+                choice = x | (y << 7) | (d << 14) | (e << 16) | (f << 18);
+            }
+        }
+        if best_score == 0 {
             return false;
         }
-        let iy = pick(partners, draw(warp));
-        let mut b = t.from_lane(iy);
-        let x = shuffle(slot, ix) * 32 + ix;
-        let y = shuffle(slot, iy) * 32 + iy;
-        let free = !self.occupied() & ((1 << S) - 1);
-        let empty = ballot(self.occupied() == 0);
-        let lanes = if empty != 0 { empty } else { ballot(free != 0) };
+        let (x, y) = (choice & 127, (choice >> 7) & 127);
+        let (d, e, f) = ((choice >> 14) & 3, (choice >> 16) & 3, choice >> 18);
+        let free = !live & ((1 << S) - 1);
+        let mut lanes = ballot(free != 0);
         if lanes == 0 {
             return false;
         }
+        let other = lanes & !((1 << (x & 31)) | (1 << (y & 31)));
+        if other != 0 {
+            lanes = other;
+        }
+        if S > 1 {
+            let load = if lanes & (1 << self.lane) != 0 {
+                live.count_ones()
+            } else {
+                u32::MAX
+            };
+            let lowest = warp_min(load, self.lane);
+            lanes = ballot(load == lowest);
+        }
         let iz = pick(lanes, draw(warp));
         let z = shuffle(free.trailing_zeros(), iz) * 32 + iz;
-        let r = draw(warp);
-        let d = ((r as u64 * 3) >> 32) as u32;
-        let (e, f) = ((d + 1 + (r & 1)) % 3, (d + 2 - (r & 1)) % 3);
-        // (a,b,c) + (x,y,z) -> (a+x,b,c) + (x,b+y,c) + (x,y,z+c).
-        let mut mid = a;
-        mid.xor(d, a.at(d) ^ b.at(d));
-        mid.xor(e, b.at(e));
-        a.xor(d, b.at(d));
-        b.xor(f, a.at(f));
+        let (a, mid, b) = self.get(x).split(self.get(y), d, e, f);
         self.put(x, a);
         self.put(y, b);
         self.put(z, mid);
@@ -274,6 +571,28 @@ impl<const S: usize> Walk<S> {
         self.settle(x);
         self.settle(y);
         self.settle(z);
+        if policy == 3 {
+            let mut witness = 0;
+            for (j, t) in self.terms.iter().enumerate() {
+                let id = (j as u32 * 32) | self.lane;
+                if id != x && id != y && id != z {
+                    let pair = DIRECTED | (id << 7);
+                    if t.at(d) == a.at(d) {
+                        witness = pair | x | (d << 14);
+                    } else if t.at(e) == mid.at(e) {
+                        witness = pair | z | (e << 14);
+                    } else if t.at(f) == b.at(f) {
+                        witness = pair | y | (f << 14);
+                    }
+                }
+            }
+            let available = ballot(witness != 0);
+            *next = if available == 0 {
+                0
+            } else {
+                shuffle(witness, pick(available, draw(warp)))
+            };
+        }
         true
     }
 }
@@ -304,40 +623,138 @@ unsafe fn walk<const S: usize>(
             state.add(w as usize * 4),
         )
     };
-    let (rank, mut low, mut since) = unsafe { (*state, *state.add(1), *state.add(2)) };
+    // Only lane zero accesses the shared record. This also covers walks
+    // that are already at target before the first move.
+    let field = |i| {
+        shuffle(
+            if lane == 0 {
+                unsafe { *state.add(i) }
+            } else {
+                0
+            },
+            0,
+        )
+    };
+    let rank = field(0);
+    let mut low = field(1);
+    let progress = field(2);
+    let mut since = progress & 0xffff;
+    let mut phase = (progress >> 16) & 31;
+    let mut stagnant = progress >> 21;
     let mut walk = Walk {
         terms: [EMPTY; S],
         lane,
         rank,
     };
     walk.read(current);
-    let mut warp = (nonce ^ w.wrapping_mul(0x85ebca6b)).max(1);
-    let mut lane_rng = (warp ^ lane.wrapping_mul(0xc2b2ae35)).max(1);
-    let mut flips = 0;
-    let plateau = 32 << (2 * (w & 3));
-    let slack = 2 + ((w >> 2) & 3);
-    for _ in 0..steps {
-        if low <= target || walk.rank < 2 {
-            break;
+    // The flip fast path checks only changed factors. Ensure the initial
+    // decomposition cannot contain a merge on two unchanged factors.
+    if progress == 0 && rank == low && low > target && steps != 0 {
+        for id in 0..(S as u32 * 32) {
+            walk.settle(id);
         }
-        let before = walk.rank;
-        let flipped = walk.flip(&mut warp, &mut lane_rng);
-        flips += flipped as u32;
-        since = if walk.rank < before { 0 } else { since + 1 };
         if walk.rank < low {
             low = walk.rank;
             walk.write(best);
         }
-        if since >= plateau || (!flipped && draw(&mut warp) & 7 == 0) {
-            since = 0;
-            if walk.rank >= low + slack
-                || walk.rank >= S as u32 * 32
-                || !walk.plus(&mut warp, &mut lane_rng)
-            {
+    }
+    let mut warp = (nonce ^ w.wrapping_mul(0x85ebca6b)).max(1);
+    let mut lane_rng = (warp ^ lane.wrapping_mul(0xc2b2ae35)).max(1);
+    let mut flips = 0;
+    let plateau = 32u32 << (2 * (w & 3));
+    let slack = 2 + ((w >> 2) & 3);
+    let policy = (w >> 4) & 3;
+    let reload_limit = 320_000u32.div_ceil(plateau).clamp(16, 1023);
+    let mut inverse = 0;
+    let mut probes = 6;
+    let mut misses = 0;
+    for step in 0..steps {
+        if low <= target || walk.rank < 2 {
+            break;
+        }
+        if S > 1 && step & 1023 == 1023 {
+            walk.reshuffle(draw(&mut warp));
+            inverse = 0;
+        }
+        let before = walk.rank;
+        let missed = match walk.flip(&mut warp, &mut lane_rng, probes, &mut inverse) {
+            Move::Miss => {
+                misses += 1;
+                true
+            }
+            Move::Flip => {
+                flips += 1;
+                false
+            }
+            Move::Reduction => false,
+        };
+        if step & 511 == 511 {
+            if misses == 0 && probes > 2 {
+                probes -= 1;
+            } else if misses >= 4 && probes < 32 {
+                probes += 1;
+            }
+            misses = 0;
+        }
+        since = if walk.rank < before { 0 } else { since + 1 };
+        if walk.rank < low {
+            low = walk.rank;
+            stagnant = 0;
+            walk.write(best);
+        } else if walk.rank == low && before > low && policy != 0 {
+            walk.drift(best);
+        }
+        let stalled = since >= plateau;
+        if stalled || (missed && draw(&mut warp) & 7 == 0) {
+            inverse = 0;
+            if stalled {
+                since = 0;
+                stagnant += 1;
+            }
+            let mut moved = false;
+            // A group spanning several slots in the same lane is invisible
+            // to a single match.any. Scan all slots before adding rank.
+            if S > 1 {
+                let occupied = ballot(walk.occupied() != 0);
+                if occupied != 0 {
+                    let slot = walk.choose_slot(draw(&mut lane_rng));
+                    let axis = ((draw(&mut warp) as u64 * 3) >> 32) as u32;
+                    moved = walk.group_reduce(slot, occupied, axis, true, &mut warp);
+                }
+            }
+            let reset =
+                (walk.rank > low && stagnant >= reload_limit) || stagnant >= 2 * reload_limit;
+            if !moved && !reset {
+                if walk.rank == low && policy != 0 {
+                    walk.drift(best);
+                }
+                let burst = if stalled && (w & 64) != 0 && (walk.rank == low || stagnant >= 4) {
+                    1 + (draw(&mut warp) & 3)
+                } else {
+                    1
+                };
+                for _ in 0..burst {
+                    if walk.rank >= low + slack
+                        || walk.rank >= S as u32 * 32
+                        || !walk.plus(&mut warp, &mut lane_rng, policy, phase, &mut inverse)
+                    {
+                        break;
+                    }
+                    moved = true;
+                    phase = (phase + 1) & 31;
+                    if walk.rank < low {
+                        break;
+                    }
+                }
+            }
+            if !moved && stalled {
                 walk.read(best);
                 walk.rank = low;
+                stagnant = 0;
             } else if walk.rank < low {
                 low = walk.rank;
+                since = 0;
+                stagnant = 0;
                 walk.write(best);
             }
         }
@@ -347,7 +764,7 @@ unsafe fn walk<const S: usize>(
         unsafe {
             *state = walk.rank;
             *state.add(1) = low;
-            *state.add(2) = since;
+            *state.add(2) = since | (phase << 16) | (stagnant.min(2047) << 21);
             *state.add(3) = flips;
         }
     }

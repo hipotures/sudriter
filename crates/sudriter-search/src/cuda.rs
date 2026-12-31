@@ -1,8 +1,7 @@
 //! Optional CUDA driver for the Rust NVPTX walker. The device sees only
 //! term buffers, per-walk counters and a numerical stopping threshold.
-use super::{
-    Activity, ConstructiveBackend, Job, Random, Request, allowed, check_entries, seed, task,
-};
+use super::{Activity, ConstructiveBackend, Request, allowed, check_entries};
+use crate::bridge::{DeviceTask, TaskKind};
 use crate::rng::Rng;
 use anyhow::{Context, Result, ensure};
 use cudarc::{
@@ -10,10 +9,13 @@ use cudarc::{
     nvrtc::Ptx,
 };
 use std::{
-    sync::{Arc, atomic::Ordering::Relaxed},
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::Ordering::{Acquire, Relaxed},
+    },
+    time::{Duration, Instant},
 };
-use sudriter_core::{TensorF2, Term};
+use sudriter_core::Term;
 mod large;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/walk.ptx"));
@@ -21,6 +23,8 @@ const WARPS: usize = 4096;
 const MAX_WIDTH: usize = 128;
 const SLACK: usize = 4;
 const RECORD: usize = 4;
+const GROUPS: usize = 4;
+const ELITES: usize = 24;
 
 pub struct Cuda {
     ctx: Arc<CudaContext>,
@@ -86,10 +90,38 @@ struct Population {
     best: CudaSlice<u32>,
     state: CudaSlice<u32>,
     records: Vec<u32>,
+    staging: Vec<u32>,
     width: usize,
     // Above device capacity, reduce a random part of the sum and restore
     // the complement before considering even a local model.
     complement: Vec<Term>,
+}
+
+// Reset every field, including the per-warp adaptive escape history. Shuffling
+// the summands independently also changes which pairs share a register lane.
+fn initialize(
+    rows: &mut [u32],
+    records: &mut [u32],
+    width: usize,
+    starts: &mut [Vec<Term>],
+    rng: &mut Rng,
+) {
+    for (row, record) in rows
+        .chunks_exact_mut(width * 3)
+        .zip(records.as_chunks_mut::<RECORD>().0)
+    {
+        let count = if rng.coin() {
+            starts.len().min(2)
+        } else {
+            starts.len()
+        };
+        let v = &mut starts[rng.below(count)];
+        for j in 1..v.len() {
+            v.swap(j, rng.below(j + 1));
+        }
+        pack(row, v);
+        *record = [v.len() as u32, v.len() as u32, 0, 0];
+    }
 }
 
 impl Population {
@@ -120,27 +152,7 @@ impl Population {
         }
         let mut records = vec![0; warps * RECORD];
         let mut rows = vec![0; warps * width * 3];
-        for (row, record) in rows
-            .chunks_exact_mut(width * 3)
-            .zip(records.as_chunks_mut::<RECORD>().0)
-        {
-            // Never correlate the warm start with the per-warp plateau
-            // length. Give the shortest two seeds half the population.
-            let index = if rng.coin() {
-                rng.below(starts.len().min(2))
-            } else if starts.len() == 1 {
-                0
-            } else {
-                rng.below(starts.len())
-            };
-            let v = &mut starts[index];
-            for j in 1..v.len() {
-                v.swap(j, rng.below(j + 1));
-            }
-            pack(row, v);
-            record[0] = v.len() as u32;
-            record[1] = v.len() as u32;
-        }
+        initialize(&mut rows, &mut records, width, &mut starts, rng);
         let current = stream.clone_htod(&rows)?;
         let best = stream.clone_dtod(&current)?;
         let state = stream.clone_htod(&records)?;
@@ -149,9 +161,49 @@ impl Population {
             best,
             state,
             records,
+            staging: rows,
             width,
             complement,
         })
+    }
+
+    // Leave all other cohorts, including their adaptive state, on the device.
+    // A population with a fixed complement may only be replaced as a whole.
+    fn replace(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        range: std::ops::Range<usize>,
+        starts: &mut [Vec<Term>],
+        rng: &mut Rng,
+    ) -> Result<()> {
+        ensure!(
+            self.complement.is_empty()
+                && !starts.is_empty()
+                && starts.iter().all(|v| v.len() <= self.width),
+            "incompatible CUDA restart"
+        );
+        let words = range.start * self.width * 3..range.end * self.width * 3;
+        let state = range.start * RECORD..range.end * RECORD;
+        initialize(
+            &mut self.staging[words.clone()],
+            &mut self.records[state.clone()],
+            self.width,
+            starts,
+            rng,
+        );
+        stream.memcpy_htod(
+            &self.staging[words.clone()],
+            &mut self.current.slice_mut(words.clone()),
+        )?;
+        stream.memcpy_dtod(
+            &self.current.slice(words.clone()),
+            &mut self.best.slice_mut(words),
+        )?;
+        stream.memcpy_htod(
+            &self.records[state.clone()],
+            &mut self.state.slice_mut(state),
+        )?;
+        Ok(())
     }
 
     fn launch(
@@ -192,43 +244,134 @@ impl Population {
     }
 
     fn read_best(&self, stream: &Arc<CudaStream>, warp: usize) -> Result<Vec<Term>> {
+        self.read(stream, warp, true)
+    }
+
+    fn read(&self, stream: &Arc<CudaStream>, warp: usize, best: bool) -> Result<Vec<Term>> {
         let p = warp * self.width * 3;
-        let words = stream.clone_dtoh(&self.best.slice(p..p + self.width * 3))?;
-        let mut v = unpack(&words, self.records[warp * RECORD + 1] as usize)?;
+        let source = if best { &self.best } else { &self.current };
+        let words = stream.clone_dtoh(&source.slice(p..p + self.width * 3))?;
+        let mut v = unpack(
+            &words,
+            self.records[warp * RECORD + usize::from(best)] as usize,
+        )?;
         v.extend_from_slice(&self.complement);
         Ok(v)
     }
 }
 
-fn starts(
-    req: &Request<'_>,
-    job: &Job,
-    tensor: &TensorF2,
-    best: &[Term],
-    rng: &mut Rng,
-) -> Vec<Vec<Term>> {
-    let base = match job {
-        Job::Full => best.to_vec(),
-        Job::Residual(t) => {
-            let mut v = best.to_vec();
-            v.swap_remove(v.iter().position(|x| x == t).unwrap());
-            v
+// Distinct verified anchors. Sorting the terms identifies a walk independently
+// of the random permutation chosen for its next launch.
+#[derive(Default)]
+struct Anchors {
+    schemes: Vec<Vec<Term>>,
+    excluded: [Vec<u32>; 3],
+}
+
+impl Anchors {
+    fn insert(&mut self, mut terms: Vec<Term>) -> bool {
+        terms.sort_unstable();
+        if self.schemes.contains(&terms) {
+            return false;
         }
-        Job::Quotient(x) => Job::projected(*x, best),
-    };
-    let mut starts = vec![base, tensor.terms()];
-    for i in 0..24 {
-        starts.push(seed(tensor, i % 3, &mut Random(rng.next_u64() | 1)));
+        self.schemes.push(terms);
+        true
     }
-    // A support conflict affects seeding priority only. It never vetoes
-    // a verified positive witness and cannot modify the proof state.
-    starts.sort_by_key(|v| {
-        (
-            matches!(job, Job::Full) && !allowed(v, &req.budget),
-            v.len(),
-        )
-    });
-    starts
+
+    fn starts(&mut self, req: &Request<'_>, best: &[Term]) -> Vec<Vec<Term>> {
+        self.insert(best.to_owned());
+        // Proven support exclusions change restart priority only. A model
+        // satisfying the original tensor is always checked on its merits.
+        self.schemes.sort_by_cached_key(|v| {
+            let conflict = !allowed(v, &req.budget)
+                || v.iter().any(|w| {
+                    (0..3).any(|axis| self.excluded[axis].binary_search(&w[axis]).is_ok())
+                });
+            let weight: u32 = v.iter().flatten().map(|x| x.count_ones()).sum();
+            (conflict, v.len(), weight)
+        });
+        self.schemes.truncate(ELITES);
+        let mut starts = self.schemes.clone();
+        if !starts.iter().any(|v| v.len() == best.len()) {
+            starts.push(best.to_vec());
+        }
+        starts
+    }
+}
+
+// ATS retains independent resident populations and migrates a lagging
+// group. Break ties using the accumulated plateau count from the kernel.
+fn lagging_group(records: &[u32], best: usize) -> (usize, bool) {
+    let count = records.len() / (GROUPS * RECORD);
+    let mut worst = (0, 0);
+    let mut index = 0;
+    for (i, rows) in records.chunks_exact(count * RECORD).enumerate() {
+        let mut loss = (0usize, 0usize);
+        for row in rows.as_chunks::<RECORD>().0 {
+            loss.0 += (row[1] as usize).saturating_sub(best);
+            loss.1 += (row[2] >> 21) as usize;
+        }
+        if loss > worst {
+            worst = loss;
+            index = i;
+        }
+    }
+    (index, worst.0 >= 2 * count || worst.1 >= 16 * count)
+}
+
+impl Population {
+    fn migrate(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        mut starts: Vec<Vec<Term>>,
+        group: usize,
+        rng: &mut Rng,
+    ) -> Result<()> {
+        let limit = starts.iter().map(Vec::len).min().unwrap() + SLACK;
+        if !self.complement.is_empty() || (self.width > 32 && limit <= self.width / 2) {
+            // A smaller kernel uses fewer registers. Oversized walks also
+            // need a new random window to avoid freezing their complement.
+            *self = Self::new(stream, starts, rng, WARPS)?;
+        } else {
+            starts.retain(|v| v.len() <= self.width);
+            let count = WARPS / GROUPS;
+            self.replace(stream, group * count..(group + 1) * count, &mut starts, rng)?;
+        }
+        Ok(())
+    }
+
+    fn for_task<'a>(
+        slot: &'a mut Option<Self>,
+        stream: &Arc<CudaStream>,
+        task: DeviceTask,
+        rng: &mut Rng,
+    ) -> Result<(&'a mut Self, TaskKind, usize)> {
+        const AUX: usize = WARPS / GROUPS;
+        let DeviceTask {
+            tensor,
+            seed,
+            target,
+            kind,
+        } = task;
+        ensure!(tensor.verified(&seed), "invalid CPU subproblem seed");
+        let mut starts = vec![seed, tensor.terms()];
+        starts.sort_by_key(Vec::len);
+        // Keep searching for distinct lifts if the seed itself hits the cap.
+        let stop = target.min(starts[0].len().saturating_sub(1));
+        let limit = starts[0].len() + SLACK;
+        let width = limit.next_power_of_two().clamp(32, MAX_WIDTH);
+        if let Some(pop) = slot.as_mut()
+            && pop.width == width
+            && pop.complement.is_empty()
+            && limit <= MAX_WIDTH
+        {
+            starts.retain(|v| v.len() <= width);
+            pop.replace(stream, 0..AUX, &mut starts, rng)?;
+        } else {
+            *slot = Some(Self::new(stream, starts, rng, AUX)?);
+        }
+        Ok((slot.as_mut().unwrap(), kind, stop))
+    }
 }
 
 fn consider(
@@ -249,7 +392,7 @@ fn consider(
     Ok(())
 }
 
-fn record(act: &Activity, records: &[u32], ms: f32) {
+fn record(act: &Activity, records: &[u32], ms: f32) -> u64 {
     let flips: u64 = records
         .as_chunks::<RECORD>()
         .0
@@ -259,6 +402,7 @@ fn record(act: &Activity, records: &[u32], ms: f32) {
     act.gpu_flips.fetch_add(flips, Relaxed);
     act.gpu_ns.fetch_add((ms as f64 * 1e6) as u64, Relaxed);
     act.gpu_batches.fetch_add(1, Relaxed);
+    flips
 }
 
 impl ConstructiveBackend for Cuda {
@@ -285,85 +429,178 @@ impl ConstructiveBackend for Cuda {
         let mut rng = Rng::new(
             0x73d7_4e53_257f_2199 ^ req.activity.gpu_batches.load(Relaxed) ^ req.activity.walk_salt,
         );
-        let mut epoch = 0;
-        let mut steps = 256_u32;
-        let mut pending = Vec::<(Job, Vec<Term>)>::new();
+        let bridge = &req.activity.bridge;
+        let active = bridge.active();
         let expired = |last: Instant| {
             req.budget.expired() || (!req.plateau.is_zero() && last.elapsed() >= req.plateau)
         };
-        'race: while best.len() > req.target && !expired(last) {
-            if (req.activity.best.load(Relaxed) as usize) < best.len()
+        let mut anchors = Anchors::default();
+        anchors.insert(req.input.terms());
+        // A post-hit boost may have only milliseconds left. Never spend its
+        // entire budget rebuilding a contraction basis or preparing children.
+        if req.budget.until.saturating_duration_since(Instant::now()) >= Duration::from_millis(100)
+        {
+            for v in crate::seeds::portfolio(req.input, rng.next_u64()) {
+                ensure!(req.input.verified(&v), "invalid initial decomposition");
+                if v.len() < best.len() {
+                    consider(&req, &mut best, &mut last, v.clone())?;
+                }
+                anchors.insert(v);
+            }
+        }
+        if best.len() <= req.target || expired(last) {
+            return Ok(Some(best));
+        }
+        let mut root = Population::new(&stream, anchors.starts(&req, &best), &mut rng, WARPS)?;
+        let mut auxiliary = None;
+        let mut steps = [256_u32; 2];
+        let mut batch = 0usize;
+        let mut since_migration = 0usize;
+        let mut rotate = 0;
+        while best.len() > req.target && !expired(last) {
+            let mut reseed = false;
+            if (req.activity.best.load(Acquire) as usize) < best.len()
                 && let Some(v) = req.activity.best_model()
             {
                 consider(&req, &mut best, &mut last, v)?;
                 if best.len() <= req.target {
                     break;
                 }
+                reseed = true;
             }
-            let (kind, job, target) = task(req.input, epoch, &best, req.target, req.activity);
-            epoch += 1;
-            let seeds = starts(&req, &kind, &job, &best, &mut rng);
-            let mut pop = Population::new(&stream, seeds, &mut rng, WARPS)?;
-            // Retain full walks across short launches. Rotate the residual
-            // and quotient targets frequently, even on a long plateau.
-            let batches = if matches!(kind, Job::Full) { 16 } else { 2 };
-            let mut local = usize::MAX;
-            for _ in 0..batches {
-                if expired(last) {
-                    break 'race;
-                }
-                before.record(&stream)?;
-                pop.launch(&stream, self, steps, rng.next_u64() as u32, target)?;
-                after.record(&stream)?;
-                // Bounded work from the previous quotient runs concurrently
-                // with this launch. It has no access to the device buffer.
-                for (j, v) in pending.drain(..) {
-                    if let Some(model) = j.recover(&req, v) {
-                        consider(&req, &mut best, &mut last, model)?;
+            if active
+                && let Some(banned) = bridge.exclusions()
+                && banned != anchors.excluded
+            {
+                anchors.excluded = banned;
+                reseed = true;
+            }
+
+            // Seven launches out of eight are reserved for the original
+            // tensor. An empty inbox immediately gives that slot back too.
+            let mut subtask = None;
+            if active
+                && batch % 8 == 7
+                && let Some(task) = bridge.try_task()
+            {
+                if matches!(task.kind, TaskKind::Root) {
+                    ensure!(
+                        task.tensor == *req.input && req.input.verified(&task.seed),
+                        "invalid CPU root seed"
+                    );
+                    if task.seed.len() < best.len() {
+                        consider(&req, &mut best, &mut last, task.seed.clone())?;
                         if best.len() <= req.target {
                             break;
                         }
                     }
+                    reseed |= anchors.insert(task.seed);
+                } else {
+                    subtask = Some(task);
                 }
-                let ms = before.elapsed_ms(&after)?;
-                stream.memcpy_dtoh(&pop.state, &mut pop.records)?;
-                record(req.activity, &pop.records, ms);
-                // Aim for a few milliseconds of cancellation latency. Cap
-                // growth after a launch where most walks finished early.
-                steps =
-                    ((steps as f32 * 4.0 / ms.max(0.01)) as u32).clamp(64, (steps * 2).min(8192));
-                if best.len() <= req.target || req.budget.stop.load(Relaxed) {
-                    break 'race;
+            }
+
+            if reseed || (since_migration >= 8 && since_migration.is_multiple_of(8)) {
+                let (worst, lagging) = lagging_group(&root.records, best.len());
+                if reseed || lagging || since_migration >= 64 {
+                    let group = if lagging { worst } else { rotate % GROUPS };
+                    root.migrate(&stream, anchors.starts(&req, &best), group, &mut rng)?;
+                    since_migration = 0;
+                    rotate += 1;
                 }
-                let records = pop.records.as_chunks::<RECORD>().0;
-                let (index, row) = records
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, r)| r[1])
-                    .unwrap();
-                let length = row[1] as usize + pop.complement.len();
-                if matches!(kind, Job::Quotient(_)) && length <= target {
-                    for (i, _) in records
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| r[1] as usize + pop.complement.len() <= target)
-                        .take(8)
+            }
+            let (pop, kind, target) = if let Some(task) = subtask {
+                Population::for_task(&mut auxiliary, &stream, task, &mut rng)?
+            } else {
+                since_migration += 1;
+                (&mut root, TaskKind::Root, req.target)
+            };
+            if expired(last) {
+                break;
+            }
+            let counter = match kind {
+                TaskKind::Root => &req.activity.full,
+                TaskKind::Residual(_) => &req.activity.residuals,
+                TaskKind::Quotient(_) => &req.activity.quotients,
+            };
+            counter.fetch_add(1, Relaxed);
+            let full = matches!(kind, TaskKind::Root);
+            let size = &mut steps[usize::from(!full)];
+            let begin = Instant::now();
+            before.record(&stream)?;
+            pop.launch(&stream, self, *size, rng.next_u64() as u32, target)?;
+            after.record(&stream)?;
+            let ms = before.elapsed_ms(&after)?;
+            let end = Instant::now();
+            stream.memcpy_dtoh(&pop.state, &mut pop.records)?;
+            let flips = record(req.activity, &pop.records, ms);
+            req.activity.mark_gpu(begin, end, flips);
+            batch += 1;
+            // Keep independent step counts: a fast small job cannot inflate
+            // the next root launch and delay observing cancellation.
+            *size = ((*size as f32 * 4.0 / ms.max(0.01)) as u32).clamp(64, (*size * 2).min(8192));
+            if req.budget.stop.load(Acquire) {
+                break;
+            }
+            let records = pop.records.as_chunks::<RECORD>().0;
+            let (index, row) = records
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r[1])
+                .unwrap();
+            let length = row[1] as usize + pop.complement.len();
+            if !full {
+                // A quotient or residual cannot set the parent bound. Send a
+                // small, diverse sample to the CPU for validation and lifting.
+                bridge.submit(kind, pop.read_best(&stream, index)?);
+                let start = rng.below(records.len());
+                for best_row in [true, false] {
+                    // A neutral walk can reach a liftable model without
+                    // changing its per-warp minimum. Keep current hits too.
+                    for i in (0..records.len())
+                        .map(|i| (start + i) % records.len())
+                        .filter(|&i| i != index && records[i][usize::from(best_row)] <= row[1])
+                        .take(2)
                     {
-                        let v = pop.read_best(&stream, i)?;
-                        ensure!(job.verified(&v), "invalid CUDA quotient candidate");
-                        pending.push((kind, v));
+                        bridge.submit(kind, pop.read(&stream, i, best_row)?);
                     }
+                }
+                continue;
+            }
+
+            if length < best.len() {
+                let model = pop.read_best(&stream, index)?;
+                consider(&req, &mut best, &mut last, model)?;
+                if best.len() <= req.target {
                     break;
                 }
-                if length < local && !matches!(kind, Job::Quotient(_)) {
-                    local = length;
-                    let v = pop.read_best(&stream, index)?;
-                    ensure!(job.verified(&v), "invalid CUDA walk candidate");
-                    if let Some(model) = kind.recover(&req, v) {
-                        consider(&req, &mut best, &mut last, model)?;
-                        if best.len() <= req.target {
-                            break 'race;
-                        }
+                if active {
+                    bridge.submit(kind, best.clone());
+                }
+                anchors.insert(best.clone());
+                // Spread a real gain into one cohort on the next launch.
+                since_migration = 64;
+            } else if since_migration.is_multiple_of(8) {
+                // ATS harvests both current states and per-walk bests. Read
+                // just two eligible rows, never the entire device population.
+                let start = rng.below(records.len());
+                for best_row in [true, false] {
+                    let field = usize::from(best_row);
+                    let Some(i) = (0..records.len())
+                        .map(|i| (start + i) % records.len())
+                        .find(|&i| {
+                            records[i][field] as usize + pop.complement.len() <= best.len() + 1
+                        })
+                    else {
+                        continue;
+                    };
+                    let v = pop.read(&stream, i, best_row)?;
+                    ensure!(
+                        req.input.verified(&v),
+                        "invalid intermediate CUDA decomposition"
+                    );
+                    if anchors.insert(v.clone()) && active {
+                        bridge.submit(kind, v);
                     }
                 }
             }
@@ -375,7 +612,50 @@ impl ConstructiveBackend for Cuda {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sudriter_core::generate;
+    use sudriter_core::{TensorF2, generate};
+
+    #[test]
+    fn population_reseeding_clears_counters_and_preserves_every_term() {
+        let mut rng = Rng::new(0x593a);
+        let mut starts = vec![vec![[1, 2, 3], [4, 5, 6]]];
+        let mut records = vec![u32::MAX; 4 * RECORD];
+        let mut rows = vec![u32::MAX; 4 * 3 * 32];
+        initialize(&mut rows, &mut records, 32, &mut starts, &mut rng);
+        for (row, record) in rows
+            .as_chunks::<96>()
+            .0
+            .iter()
+            .zip(records.as_chunks::<RECORD>().0)
+        {
+            assert_eq!(record, &[2, 2, 0, 0]);
+            let mut terms = unpack(row, 2).unwrap();
+            terms.sort_unstable();
+            assert_eq!(terms, [[1, 2, 3], [4, 5, 6]]);
+        }
+    }
+
+    #[test]
+    fn migrate_on_stagnation_or_rank_gap() {
+        let mut records = [12, 12, 0, 0].repeat(4 * GROUPS);
+        assert_eq!(lagging_group(&records, 12), (0, false));
+        for row in records
+            .as_chunks_mut::<RECORD>()
+            .0
+            .iter_mut()
+            .take(8)
+            .skip(4)
+        {
+            row[2] = 16 << 21;
+        }
+        assert_eq!(lagging_group(&records, 12), (1, true));
+        for row in records.as_chunks_mut::<RECORD>().0.iter_mut().skip(12) {
+            row[1] = 14;
+        }
+        assert_eq!(lagging_group(&records, 12), (3, true));
+        let mut anchors = Anchors::default();
+        assert!(anchors.insert(vec![[1, 1, 1], [1, 2, 1]]));
+        assert!(!anchors.insert(vec![[1, 2, 1], [1, 1, 1]]));
+    }
 
     #[test]
     fn soa_roundtrip_and_malformed_records() {
@@ -391,6 +671,29 @@ mod tests {
             row[0] = 0;
             assert!(unpack(&row, width).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn drop_dependent_group_without_charging_flips() -> Result<()> {
+        let gpu = Cuda::open(0)?;
+        let stream = gpu.ctx.new_stream()?;
+        let mut rng = Rng::new(3245);
+        let v = vec![[1, 1, 1], [1, 2, 2], [1, 3, 4]];
+        let mut t = TensorF2::zero([1, 2, 3]);
+        for &term in &v {
+            t.add(term);
+        }
+        let mut pop = Population::new(&stream, vec![v], &mut rng, 64)?;
+        pop.launch(&stream, &gpu, 3, rng.next_u64() as u32, 2)?;
+        stream.memcpy_dtoh(&pop.state, &mut pop.records)?;
+        for (i, row) in pop.records.as_chunks::<RECORD>().0.iter().enumerate() {
+            assert_eq!((row[0], row[1], row[3]), (2, 2, 0));
+            for best in [true, false] {
+                assert!(check_entries(&t, &pop.read(&stream, i, best)?));
+            }
+        }
+        Ok(())
     }
 
     #[test]
