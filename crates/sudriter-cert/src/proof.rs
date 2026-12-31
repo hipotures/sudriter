@@ -59,17 +59,21 @@ pub fn low_span(t: &TensorF2, cap: usize) -> Option<usize> {
     let mut p = [0u32; 32];
     let mut k = 0;
     let mut rows = [0; 32];
+    let mut basis = [[0u32; 32]; 18];
+    for (i, row) in t.bits.chunks_exact(b).enumerate() {
+        for (j, &word) in row.iter().enumerate() {
+            for bit in crate::ones(word) {
+                basis[bit][i] |= 1 << j;
+            }
+        }
+    }
     for j in 1usize..1 << c {
-        let bit = j.trailing_zeros();
+        let slice = &basis[j.trailing_zeros() as usize];
         let mut x = 0;
         let mut y = 0;
         let mut ok = true;
         for (i, r) in rows[..a].iter_mut().enumerate() {
-            let mut s = 0;
-            for (l, &v) in t.bits[i * b..(i + 1) * b].iter().enumerate() {
-                s |= ((v >> bit) & 1) << l
-            }
-            *r ^= s;
+            *r ^= slice[i];
             if *r != 0 && *r != x && *r != y && *r != x ^ y {
                 if x == 0 {
                     x = *r
@@ -97,6 +101,7 @@ pub fn verify(t: &TensorF2, r: usize, p: &Step) -> Result<()> {
 }
 fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
     ensure!(depth <= 48, "proof depth");
+    ensure!(r < t.bits.len(), "coordinate upper bound");
     let axis = |a: &u8| -> Result<usize> {
         ensure!(*a < 3, "axis");
         Ok(*a as usize)
@@ -394,7 +399,7 @@ fn partition(
                     return false;
                 }
                 let x = s.choices[i];
-                if tag >= 16 && tag < 32 {
+                if (16..32).contains(&tag) {
                     let j = usize::from(tag - 16);
                     if j >= size {
                         return false;
@@ -449,7 +454,7 @@ fn partition(
         run -= 1;
         let x = s.choices[i];
         let mut sum = basis.len + s.upper(i + 1, full - size * 2) + size * (x.len as usize);
-        for &v in &h[..size] {
+        for &v in &h[1..size] {
             let z = v ^ x.key;
             if z == 0 {
                 sum = 0;

@@ -12,8 +12,8 @@ impl Rule for Weights1C {
             && s.cap - c <= 5
             && (1usize << (s.cap - c)) <= s.cap)
     }
-    fn apply(&self, s: &mut NodeState, _: Budget) -> RuleOutcome {
-        sudriter_cert::classes::with_classes(&s.tensor, &[vec![], vec![]], |c| {
+    fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
+        s.classes(b.optimized, &[vec![], vec![]], |c| {
             if s.cap >= c.dim
                 && s.cap - c.dim <= 5
                 && c.initial.len + c.upper(0, (1 << (s.cap - c.dim)) - 1) < s.cap

@@ -130,8 +130,21 @@ pub struct NodeState {
     tensor: TensorF2,
     cap: usize,
     ranks: OnceCell<[usize; 3]>,
+    classes: OnceCell<ClassLease>,
     pub(crate) grid: Option<Grid>,
     pub(crate) lifted: Option<(u32, Vec<Term>)>,
+}
+// A class table belongs to exactly one unchanged tensor. Retain at most one
+// empty workspace per worker. The verifier has separate storage.
+use sudriter_cert::classes::Classes;
+thread_local! {
+    static TABLE: std::cell::RefCell<Classes> = std::cell::RefCell::default();
+}
+struct ClassLease(Classes);
+impl Drop for ClassLease {
+    fn drop(&mut self) {
+        TABLE.with_borrow_mut(|free| *free = std::mem::take(&mut self.0));
+    }
 }
 impl NodeState {
     pub fn new(t: TensorF2, cap: usize) -> Self {
@@ -139,6 +152,7 @@ impl NodeState {
             tensor: t,
             cap,
             ranks: OnceCell::new(),
+            classes: OnceCell::new(),
             grid: None,
             lifted: None,
         }
@@ -148,6 +162,17 @@ impl NodeState {
     }
     pub fn cap(&self) -> usize {
         self.cap
+    }
+    fn classes<T>(&self, cache: bool, deny: &[Vec<u32>; 2], f: impl FnOnce(&Classes) -> T) -> T {
+        if !cache || deny.iter().any(|v| !v.is_empty()) {
+            return sudriter_cert::classes::with_classes(&self.tensor, deny, f);
+        }
+        let c = self.classes.get_or_init(|| {
+            let mut table = TABLE.with_borrow_mut(std::mem::take);
+            table.build(&self.tensor, deny);
+            ClassLease(table)
+        });
+        f(&c.0)
     }
     pub fn ranks(&self) -> [usize; 3] {
         *self.ranks.get_or_init(|| {
@@ -162,6 +187,7 @@ impl NodeState {
         let change = if t != self.tensor {
             self.tensor = t;
             self.ranks.take();
+            self.classes.take();
             EventMask::ROOT
         } else {
             EventMask::CAP

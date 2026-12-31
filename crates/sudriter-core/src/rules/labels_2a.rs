@@ -1,7 +1,7 @@
 //! Partition by the next occupied normal form in a fixed order. Only
 //! complete partitions have negative force. Undo restores one pivot at a time.
 use super::*;
-use sudriter_cert::classes::{Basis, Classes, Slot, with_classes};
+use sudriter_cert::classes::{Basis, Classes, Slot};
 pub struct Labels2A;
 impl Rule for Labels2A {
     fn id(&self) -> RuleId {
@@ -28,7 +28,7 @@ pub(super) fn decide(
     for &(a, x, _) in bans {
         deny[a as usize].push(x)
     }
-    with_classes(t, &deny, |c| {
+    s.classes(b.optimized, &deny, |c| {
         let r = if bans.is_empty() {
             s.cap
         } else {
@@ -128,6 +128,7 @@ impl Search<'_> {
     fn visit(&mut self, old: usize, start: usize) -> bool {
         let current = self.piv.len;
         let mut end = start;
+        let mut hits = [Slot::default(); 16];
         if old == self.full {
             if current >= self.r {
                 return false;
@@ -150,10 +151,16 @@ impl Search<'_> {
             }
             let x = self.c.choices[i];
             let outside = self.c.upper(i + 1, self.full - 2 * old);
-            let mut hits = [Slot::default(); 16];
-            let mut used = 0;
-            let mut upper = current + outside;
-            for j in 0..old {
+            // The first point of the affine half is x itself.
+            self.sub[old] = x.key;
+            hits[0] = x;
+            let mut used = 1;
+            let mut upper = current + outside + x.len as usize;
+            if upper + (old - 1) * (x.len as usize) < self.r {
+                self.interval(33);
+                continue;
+            }
+            for j in 1..old {
                 let q = x.key ^ self.sub[j];
                 self.sub[old + j] = q;
                 if q == 0 {
