@@ -1,2 +1,3 @@
 [alias]
-native = "rustc --release --bin sudriter -- -C target-cpu=native"
+# Compile the complete workspace for the host, isolating non-portable artifacts.
+native = ["build", "--release", "--workspace", "--target-dir", "target/native", "--config", "build.rustflags=['-Ctarget-cpu=native']"]
