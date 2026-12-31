@@ -1,0 +1,232 @@
+//! Bounded, proof-producing binary tensor reduction.
+pub use sudriter_cert::{Grid, Step, TensorF2, Term, directions, ones, parity, rank, valid};
+#[path = "bitops/mod.rs"]
+pub mod bitops;
+#[path = "generate.rs"]
+pub mod generate;
+#[path = "rules.rs"]
+pub mod rules;
+use std::{
+    cell::OnceCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub enum RuleId {
+    Concision,
+    Contraction,
+    Capacity,
+    SpanCut,
+    Weights1C,
+    Labels2A,
+    Q4,
+    RestrictedRQ,
+    Quotient,
+    MixedGrid,
+    Cross,
+    Tight,
+    Profile,
+    Lift,
+    Flag,
+    Multiplicity,
+    TightCover,
+}
+pub const N: usize = 17;
+pub const NAMES: [&str; N] = [
+    "Concision",
+    "Contraction",
+    "Capacity",
+    "SpanCut",
+    "1C",
+    "Labels2A",
+    "Q4",
+    "RQ",
+    "Quotient",
+    "MixedGrid",
+    "Cross",
+    "Tight",
+    "Profile",
+    "Lift",
+    "Flag",
+    "Multiplicity",
+    "TightCover",
+];
+#[derive(Clone, Copy, Debug)]
+pub struct EventMask(pub u8);
+impl EventMask {
+    pub const INPUT: Self = Self(1);
+    pub const CAP: Self = Self(2);
+    pub const GRID: Self = Self(4);
+    pub const MODEL: Self = Self(8);
+    pub const ROOT: Self = Self(3);
+    pub fn has(self, ev: Self) -> bool {
+        self.0 & ev.0 != 0
+    }
+}
+#[derive(PartialEq, Eq, Debug)]
+pub enum Applicability {
+    Skip,
+    Run,
+}
+pub enum RuleOutcome {
+    Open,
+    Excluded(Step),
+    Model(Vec<Term>),
+}
+pub trait Rule: Sync {
+    fn id(&self) -> RuleId;
+    fn probe(&self, state: &NodeState, events: EventMask) -> Applicability;
+    fn apply(&self, state: &mut NodeState, budget: Budget) -> RuleOutcome;
+}
+#[derive(Default)]
+pub struct Counters {
+    pub calls: [AtomicU64; N],
+    pub wins: [AtomicU64; N],
+    pub ns: [AtomicU64; N],
+    pub visited: AtomicU64,
+    pub cells: AtomicU64,
+    pub excluded: AtomicU64,
+    pub planned: AtomicU64,
+    pub cell_rules: [AtomicU64; N],
+    pub masks: [AtomicU64; 3],
+}
+#[derive(Clone)]
+pub struct Budget {
+    pub interrupted: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pub nodes: usize,
+    pub stop: Arc<AtomicBool>,
+    pub until: Instant,
+    pub stats: Arc<Counters>,
+    pub optimized: bool,
+    pub axes: [usize; 3],
+    pub walk_cpus: Arc<Vec<usize>>,
+}
+impl Budget {
+    pub fn new(nodes: usize, limit: Duration) -> Self {
+        Self {
+            interrupted: Default::default(),
+            paused: Default::default(),
+            nodes,
+            stop: Arc::default(),
+            until: Instant::now() + limit,
+            stats: Arc::default(),
+            optimized: true,
+            axes: [0, 1, 2],
+            walk_cpus: Default::default(),
+        }
+    }
+    pub fn expired(&self) -> bool {
+        loop {
+            if self.stop.load(Relaxed)
+                || self.interrupted.load(Relaxed)
+                || Instant::now() >= self.until
+            {
+                return true;
+            }
+            if !self.paused.load(Relaxed) {
+                return false;
+            }
+            std::thread::park_timeout(Duration::from_millis(100));
+        }
+    }
+    pub fn limited(&self, n: usize) -> Self {
+        let mut b = self.clone();
+        b.nodes = b.nodes.min(n);
+        b
+    }
+}
+pub struct NodeState {
+    tensor: TensorF2,
+    cap: usize,
+    ranks: OnceCell<[usize; 3]>,
+    classes: OnceCell<ClassLease>,
+    pub(crate) grid: Option<Grid>,
+    pub(crate) lifted: Option<(u32, Vec<Term>)>,
+}
+// A class table belongs to exactly one unchanged tensor. Retain at most one
+// empty workspace per worker. The verifier has separate storage.
+use sudriter_cert::classes::Classes;
+thread_local! {
+    static TABLE: std::cell::RefCell<Classes> = std::cell::RefCell::default();
+}
+struct ClassLease(Classes);
+impl Drop for ClassLease {
+    fn drop(&mut self) {
+        TABLE.with_borrow_mut(|free| *free = std::mem::take(&mut self.0));
+    }
+}
+impl NodeState {
+    pub fn new(t: TensorF2, cap: usize) -> Self {
+        Self {
+            tensor: t,
+            cap,
+            ranks: OnceCell::new(),
+            classes: OnceCell::new(),
+            grid: None,
+            lifted: None,
+        }
+    }
+    pub fn tensor(&self) -> &TensorF2 {
+        &self.tensor
+    }
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+    fn classes<T>(&self, cache: bool, deny: &[Vec<u32>; 2], f: impl FnOnce(&Classes) -> T) -> T {
+        if !cache || deny.iter().any(|v| !v.is_empty()) {
+            return sudriter_cert::classes::with_classes(&self.tensor, deny, f);
+        }
+        let c = self.classes.get_or_init(|| {
+            let mut table = TABLE.with_borrow_mut(std::mem::take);
+            table.build(&self.tensor, deny);
+            ClassLease(table)
+        });
+        f(&c.0)
+    }
+    pub fn ranks(&self) -> [usize; 3] {
+        *self.ranks.get_or_init(|| {
+            [
+                self.tensor.support(0).len(),
+                self.tensor.support(1).len(),
+                bitops::output_rank(&self.tensor),
+            ]
+        })
+    }
+    pub fn reset(&mut self, t: TensorF2, cap: usize) -> EventMask {
+        let change = if t != self.tensor {
+            self.tensor = t;
+            self.ranks.take();
+            self.classes.take();
+            EventMask::ROOT
+        } else {
+            EventMask::CAP
+        };
+        self.cap = cap;
+        self.grid = None;
+        self.lifted = None;
+        change
+    }
+    pub fn set_lift(&mut self, x: u32, w: Vec<Term>) -> EventMask {
+        self.lifted = Some((x, w));
+        EventMask::MODEL
+    }
+}
+pub fn dispatch(rule: &dyn Rule, state: &mut NodeState, ev: EventMask, b: &Budget) -> RuleOutcome {
+    if b.expired() || rule.probe(state, ev) == Applicability::Skip {
+        return RuleOutcome::Open;
+    }
+    let i = rule.id() as usize;
+    let start = Instant::now();
+    let ans = rule.apply(state, b.clone());
+    b.stats.calls[i].fetch_add(1, Relaxed);
+    b.stats.ns[i].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    if matches!(ans, RuleOutcome::Excluded(_)) {
+        b.stats.wins[i].fetch_add(1, Relaxed);
+    }
+    ans
+}

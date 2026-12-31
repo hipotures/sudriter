@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 sudriter-cert.workspace = true
 rayon.workspace = true
 libc.workspace = true

@@ -2,6 +2,10 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 pub type Term = [u32; 3];
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(
+    try_from = "crate::TensorInput<Vec<u32>>",
+    into = "crate::TensorInput<Vec<u32>>"
+)]
 pub struct TensorF2 {
     pub dims: [usize; 3],
     pub bits: Vec<u32>,

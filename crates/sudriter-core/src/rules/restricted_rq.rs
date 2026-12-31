@@ -25,7 +25,7 @@ impl Rule for RestrictedRQ {
                 if let Excluded(p) = leaf(&mut q, &b.limited(4096)) {
                     bans.push((a as u8, x, p));
                     if x <= 64 {
-                        b.stats.masks[a].fetch_or(1 << (x - 1), Relaxed);
+                        b.stats.masks[b.axes[a]].fetch_or(1 << (x - 1), Relaxed);
                     }
                 }
             }

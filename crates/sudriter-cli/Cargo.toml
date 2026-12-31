@@ -39,3 +39,7 @@ path = "../../tests/contract.rs"
 
 [dev-dependencies]
 libc.workspace = true
+
+[[test]]
+name = "mm"
+path = "../../tests/mm.rs"

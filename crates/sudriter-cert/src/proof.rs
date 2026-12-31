@@ -2,6 +2,9 @@ use super::classes::{Classes, with_classes};
 use crate::{TensorF2, parity, rank, valid};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
+#[path = "support.rs"]
+mod support;
+pub use support::{Multiplicity, TightCover};
 /// One occurrence of each distinguished vector is necessary only conditionally.
 /// A deleted vector always has an explicit local contradiction.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -21,9 +24,13 @@ pub enum Step {
     Labels(Vec<u8>),
     Four(Vec<u8>),
     Restricted(Vec<(u8, u32, Step)>, Vec<u8>),
+    Swap(u8, Box<Step>),
     Project(u8, Vec<u32>, Box<Step>),
     Cover(u8, u32, Vec<Step>),
     Grid(Grid),
+    Flag(u32),
+    Multiplicity(Box<Multiplicity>),
+    TightCover(Box<TightCover>),
 }
 impl Step {
     pub fn name(&self) -> &'static str {
@@ -36,8 +43,12 @@ impl Step {
             Self::Labels(_) => "Labels2A",
             Self::Four(_) => "Q4",
             Self::Restricted(..) => "RQ",
+            Self::Swap(_, child) => child.name(),
             Self::Project(..) => "Projection",
             Self::Cover(..) => "Quotient",
+            Self::Flag(_) => "Flag",
+            Self::Multiplicity(_) => "Multiplicity",
+            Self::TightCover(_) => "TightCover",
             Self::Grid(g) => {
                 if g.conflict >= 2 {
                     "Tight"
@@ -108,6 +119,15 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
     };
     match p {
         Step::Flat(a) => ensure!(t.support(axis(a)?).len() > r, "flattening"),
+        Step::Flag(x) => {
+            ensure!(t.dims[0] > 1 && valid(*x, t.dims[0]), "flag direction");
+            let q = t.quotient(0, *x);
+            let [_, b, c] = t.ranks();
+            let [_, u, v] = q.ranks();
+            ensure!(b + v > r + u || c + u > r + v, "insufficient support loss");
+        }
+        Step::Multiplicity(w) => support::multiplicity(t, r, w, depth)?,
+        Step::TightCover(w) => support::tight_cover(t, r, w, depth)?,
         Step::Contract(a, h) => {
             let a = axis(a)?;
             ensure!(
@@ -146,6 +166,12 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
             };
             ensure!(score > max * r as u64, "dual inequality")
         }
+        Step::Swap(a, child) => {
+            ensure!(*a < 2, "axis swap");
+            let mut order = [0, 1, 2];
+            order.swap(2, *a as usize);
+            check(&t.permute(order), r, child, depth + 1)?
+        }
         Step::Project(a, map, child) => {
             let a = axis(a)?;
             ensure!(
@@ -168,9 +194,10 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
                     && children.len() == 1 << (n - 1),
                 "cover"
             );
-            for (x, child) in directions(n, *h).into_iter().zip(children) {
-                check(&t.quotient(a, x), r - 1, child, depth + 1)?
-            }
+            directions(n, *h)
+                .into_par_iter()
+                .zip(children.par_iter())
+                .try_for_each(|(x, child)| check(&t.quotient(a, x), r - 1, child, depth + 1))?;
         }
         Step::Span(k) => {
             let c = t.dims[2];

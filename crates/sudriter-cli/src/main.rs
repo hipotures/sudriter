@@ -19,9 +19,13 @@ use live::Live;
     about = "Free binary tensor rank with independently checked refutations"
 )]
 struct Cli {
+    /// Arithmetic backend. Other finite-field tags are reserved.
+    #[arg(long, global = true, default_value = "f2")]
+    field: FieldSpec,
     #[command(subcommand)]
     command: Action,
 }
+mod generator;
 #[derive(ValueEnum, Clone, Copy)]
 enum Device {
     Auto,
@@ -63,6 +67,8 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Print a raw, field-tagged tensor or write it with --out.
+    Generate(generator::Generator),
     Rank {
         #[command(flatten)]
         o: Options,
@@ -380,8 +386,11 @@ fn bench(p: &Problem, r: usize, rounds: u16) -> Result<Value> {
     )
 }
 fn main() -> Result<()> {
-    let cmd = Cli::parse().command;
+    let cli = Cli::parse();
+    cli.field.require_binary()?;
+    let cmd = cli.command;
     let (o, cap, warm, task, check, rounds) = match cmd {
+        Action::Generate(g) => return g.run(),
         Action::Rank { o, warmup_secs } => (o, None, warmup_secs, "rank", None, 0),
         Action::Solve {
             o,

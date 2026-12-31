@@ -130,7 +130,7 @@ fn task(t: &TensorF2, k: usize, base: &[Term], r: usize, act: &Activity) -> (Job
 fn allowed(w: &[Term], b: &Budget) -> bool {
     let masks = b.stats.masks.each_ref().map(|x| x.load(Relaxed));
     w.iter()
-        .all(|v| (0..2).all(|a| v[a] > 64 || v[a] == 0 || masks[a] >> (v[a] - 1) & 1 == 0))
+        .all(|v| (0..3).all(|a| v[a] > 64 || v[a] == 0 || masks[a] >> (v[a] - 1) & 1 == 0))
 }
 impl ConstructiveBackend for Cpu {
     fn available(&self) -> bool {

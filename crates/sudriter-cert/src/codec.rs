@@ -1,4 +1,4 @@
-//! SDT v1. One checksummed zstd frame followed by a skippable frame
+//! SDT v2. One checksummed zstd frame followed by a skippable frame
 //! carrying a SHA-256 transport digest. The inner header binds the input.
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
@@ -9,7 +9,7 @@ pub const MAX_BYTES: usize = 16 << 20;
 const TRAILER: [u8; 8] = [0x50, 0x2a, 0x4d, 0x18, 32, 0, 0, 0];
 fn binding(t: &TensorF2, r: usize) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"SuDriTeR-v1");
+    h.update(b"SuDriTeR-v2");
     h.update(t.dims.map(|x| x as u8));
     h.update((r as u64).to_le_bytes());
     for x in &t.bits {
@@ -43,10 +43,53 @@ impl<W: Write> Output<W> {
         self.int(xs.len())?;
         self.put(xs)
     }
+    fn vectors(&mut self, v: &[u32]) -> Result<()> {
+        self.int(v.len())?;
+        for &x in v {
+            self.int(x as usize)?;
+        }
+        Ok(())
+    }
+    fn premises(&mut self, v: &[(u32, Step)], d: usize) -> Result<()> {
+        self.int(v.len())?;
+        for (x, p) in v {
+            self.int(*x as usize)?;
+            self.node(p, d + 1)?;
+        }
+        Ok(())
+    }
     fn node(&mut self, p: &Step, d: usize) -> Result<()> {
         ensure!(d <= 48, "excessive proof depth");
         match p {
             Step::Flat(a) => self.put(&[1, *a])?,
+            Step::Flag(x) => {
+                self.put(&[13])?;
+                self.int(*x as usize)?;
+            }
+            Step::Multiplicity(w) => {
+                self.put(&[14])?;
+                self.premises(&w.units, d)?;
+                self.int(w.conflicts.len())?;
+                for (x, y, p) in &w.conflicts {
+                    self.int(*x as usize)?;
+                    self.int(*y as usize)?;
+                    self.node(p, d + 1)?;
+                }
+                self.vectors(&w.masks)?;
+                self.int(w.price)?;
+            }
+            Step::TightCover(w) => {
+                self.put(&[15])?;
+                self.premises(&w.banned, d)?;
+                self.int(w.images.len())?;
+                for (x, m) in &w.images {
+                    self.int(*x as usize)?;
+                    self.vectors(m)?;
+                }
+                for m in &w.maps {
+                    self.vectors(m)?;
+                }
+            }
             Step::Contract(a, h) => {
                 self.put(&[2, *a])?;
                 self.int(*h as usize)?
@@ -78,6 +121,10 @@ impl<W: Write> Output<W> {
                     self.node(child, d + 1)?
                 }
                 self.list(v)?
+            }
+            Step::Swap(a, child) => {
+                self.put(&[12, *a])?;
+                self.node(child, d + 1)?
             }
             Step::Project(a, map, child) => {
                 self.put(&[9, *a])?;
@@ -126,7 +173,8 @@ pub fn encode(t: &TensorF2, r: usize, p: &Step) -> Result<(Vec<u8>, usize)> {
         out: encoder,
         size: 0,
     };
-    w.put(b"SDT\x01")?;
+    w.put(b"SDT\x02")?;
+    w.put(&[FieldSpec::F2.tag()])?;
     w.put(&binding(t, r))?;
     w.node(p, 0)?;
     let mut bytes = w.out.finish()?;
@@ -165,6 +213,14 @@ impl<'a> Input<'a> {
         let n = self.int(MAX_BYTES as u32)?;
         Ok(self.take(n as usize)?.to_vec())
     }
+    fn vectors(&mut self, limit: u32) -> Result<Vec<u32>> {
+        (0..self.int(limit)?).map(|_| self.int(63)).collect()
+    }
+    fn premises(&mut self, d: usize) -> Result<Vec<(u32, Step)>> {
+        (0..self.int(63)?)
+            .map(|_| Ok((self.int(63)?, self.node(d + 1)?)))
+            .collect()
+    }
     fn node(&mut self, d: usize) -> Result<Step> {
         self.objects += 1;
         ensure!(d <= 48 && self.objects <= 262144, "proof limit");
@@ -184,6 +240,34 @@ impl<'a> Input<'a> {
             5 => Step::Weight(self.byte()?),
             6 => Step::Labels(self.list()?),
             7 => Step::Four(self.list()?),
+            12 => Step::Swap(self.byte()?, Box::new(self.node(d + 1)?)),
+            13 => Step::Flag(self.int(u32::MAX)?),
+            14 => {
+                let units = self.premises(d)?;
+                let mut conflicts = vec![];
+                for _ in 0..self.int(1953)? {
+                    conflicts.push((self.int(63)?, self.int(63)?, self.node(d + 1)?));
+                }
+                Step::Multiplicity(Box::new(Multiplicity {
+                    units,
+                    conflicts,
+                    masks: self.vectors(63)?,
+                    price: self.int(63)? as usize,
+                }))
+            }
+            15 => {
+                let banned = self.premises(d)?;
+                let mut images = vec![];
+                for _ in 0..self.int(63)? {
+                    images.push((self.int(63)?, self.vectors(6)?));
+                }
+                let maps = [self.vectors(6)?, self.vectors(6)?, self.vectors(6)?];
+                Step::TightCover(Box::new(TightCover {
+                    banned,
+                    images,
+                    maps,
+                }))
+            }
             8 => {
                 let mut b = vec![];
                 for _ in 0..self.int(65535)? {
@@ -263,7 +347,9 @@ pub fn decode(t: &TensorF2, r: usize, input: &[u8]) -> Result<(Step, usize)> {
         objects: 0,
     };
     ensure!(
-        c.take(4)? == b"SDT\x01" && c.take(32)? == binding(t, r),
+        c.take(4)? == b"SDT\x02"
+            && c.byte()? == FieldSpec::F2.tag()
+            && c.take(32)? == binding(t, r),
         "wrong tensor, cap or version"
     );
     let proof = c.node(0)?;

@@ -10,19 +10,39 @@ fn app(ok: bool) -> Applicability {
 fn fits(s: &NodeState) -> bool {
     sudriter_cert::valid_classes(&s.tensor) && s.cap < s.tensor.bits.len()
 }
+#[path = "rules/capacity.rs"]
 pub mod capacity;
+#[path = "rules/concision.rs"]
 pub mod concision;
+#[path = "rules/contraction.rs"]
 pub mod contraction;
+#[path = "rules/cross.rs"]
 pub mod cross;
+#[path = "rules/flag.rs"]
+pub mod flag;
+#[path = "rules/labels_2a.rs"]
 pub mod labels_2a;
+#[path = "rules/lift.rs"]
 pub mod lift;
+#[path = "rules/mixed_grid.rs"]
 pub mod mixed_grid;
+#[path = "rules/multiplicity.rs"]
+pub mod multiplicity;
+#[path = "rules/profile.rs"]
 pub mod profile;
+#[path = "rules/q4.rs"]
 pub mod q4;
+#[path = "rules/quotient.rs"]
 pub mod quotient;
+#[path = "rules/restricted_rq.rs"]
 pub mod restricted_rq;
+#[path = "rules/span_cut.rs"]
 pub mod span_cut;
+#[path = "rules/tight.rs"]
 pub mod tight;
+#[path = "rules/tight_cover.rs"]
+pub mod tight_cover;
+#[path = "rules/weights_1c.rs"]
 pub mod weights_1c;
 
 pub fn leaf(s: &mut NodeState, b: &Budget) -> RuleOutcome {
@@ -47,11 +67,34 @@ pub fn leaf(s: &mut NodeState, b: &Budget) -> RuleOutcome {
     Open
 }
 pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
+    // Use the two shortest axes for packed slices. The witness stores the
+    // involution so that the checker always starts in the caller's coordinates.
+    let d = s.tensor.dims;
+    let axis = usize::from(d[1] > d[0]);
+    if d[axis] > d[2] {
+        let mut order = [0, 1, 2];
+        order.swap(2, axis);
+        let mut node = NodeState::new(s.tensor.permute(order), s.cap);
+        let mut child = b.clone();
+        child.axes = order;
+        return match solve(&mut node, &child) {
+            Excluded(p) => Excluded(Step::Swap(axis as u8, Box::new(p))),
+            Model(mut v) => {
+                for w in &mut v {
+                    w.swap(2, axis)
+                }
+                Model(v)
+            }
+            Open => Open,
+        };
+    }
     for rule in [
         &concision::Concision as &dyn Rule,
         &contraction::Contraction,
         &capacity::Capacity,
         &span_cut::SpanCut,
+        &multiplicity::Multiplicity,
+        &tight_cover::TightCover,
         &mixed_grid::MixedGrid,
         &weights_1c::Weights1C,
         &q4::Q4,
