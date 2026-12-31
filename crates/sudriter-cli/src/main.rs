@@ -16,10 +16,17 @@ use live::Live;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Free binary tensor rank with independently checked refutations"
+    about = "Find tensor rank over F2 and verify rank bounds",
+    after_help = r#"Examples (run in order in a fresh directory)
+  export VISUALIS_SPOOL="$(visualis spool)"  # Optional dashboard
+  sudriter generate mm 2 2 2 --out mm222.json
+  sudriter rank mm222.json --gpu auto --warmup-secs 1 --witness best.json
+  sudriter solve mm222.json --cap 6 --cert lower.sdt.zst
+  sudriter verify mm222.json --cap 6 --cert lower.sdt.zst
+  sudriter bench mm222.json --cap 6"#
 )]
 struct Cli {
-    /// Arithmetic backend. Other finite-field tags are reserved.
+    /// Arithmetic field (currently F2 only)
     #[arg(long, global = true, default_value = "f2")]
     field: FieldSpec,
     #[command(subcommand)]
@@ -90,14 +97,16 @@ struct Options {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Print a raw, field-tagged tensor or write it with --out.
+    /// Create a tensor from matrix dimensions or raw data
     Generate(generator::Generator),
+    /// Find a decomposition and try to prove its rank is optimal
     Rank {
         #[command(flatten)]
         o: Options,
         #[arg(long, default_value_t = 60)]
         warmup_secs: u64,
     },
+    /// Decide whether the tensor rank is at most --cap
     Solve {
         #[command(flatten)]
         o: Options,
@@ -106,6 +115,7 @@ enum Action {
         #[arg(long, default_value_t = 0)]
         warmup_secs: u64,
     },
+    /// Check a certificate that the rank is greater than --cap
     Verify {
         tensor: PathBuf,
         #[arg(long)]
@@ -115,6 +125,7 @@ enum Action {
         #[arg(long,default_value_t=16,value_parser=clap::value_parser!(u16).range(1..=256))]
         threads: u16,
     },
+    /// Compare CPU reductions on a target that can be excluded
     Bench {
         #[command(flatten)]
         o: Options,

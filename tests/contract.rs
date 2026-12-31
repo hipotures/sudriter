@@ -14,6 +14,52 @@ fn sandbox() -> PathBuf {
     fs::create_dir_all(dir.join(".a2")).unwrap();
     dir.canonicalize().unwrap()
 }
+#[test]
+fn top_level_examples_run_in_order() {
+    let exe = env!("CARGO_BIN_EXE_sudriter");
+    let help = Command::new(exe).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    let bare = Command::new(exe).output().unwrap();
+    let bare = String::from_utf8([bare.stdout, bare.stderr].concat()).unwrap();
+    let dir = sandbox();
+    let mut commands = Vec::new();
+    for line in text
+        .lines()
+        .filter_map(|s| s.trim().strip_prefix("sudriter "))
+    {
+        assert!(bare.contains(line));
+        let args: Vec<_> = line.split_ascii_whitespace().collect();
+        commands.push(args[0]);
+        let result = Command::new(exe)
+            .current_dir(&dir)
+            .env("VISUALIS_SPOOL", dir.join("spool"))
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{line} failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if args[0] == "generate" {
+            continue;
+        }
+        let out: Value = serde_json::from_slice(&result.stdout).unwrap();
+        match args[0] {
+            "rank" => {
+                assert_eq!(out["verdict"], "EXACT");
+                assert_eq!(out["rank"], 7);
+            }
+            "solve" => assert_eq!(out["verdict"], "UNSAT"),
+            "verify" => assert_eq!(out["verdict"], "OK"),
+            "bench" => assert!(!out["samples"].as_array().unwrap().is_empty()),
+            _ => panic!("unexpected command in help"),
+        }
+    }
+    assert_eq!(commands, ["generate", "rank", "solve", "verify", "bench"]);
+}
 fn job(dir: &Path) -> Command {
     rank_job(dir, "off")
 }
