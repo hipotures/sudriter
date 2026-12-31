@@ -94,7 +94,7 @@ The dashboard shows the shortest checked decomposition (**Best**), the proven **
 
 **Rule totals** lists the most frequently executed rules first. **Calls** counts completed applications, **Hits** counts proven exclusions and **Time** measures inclusive rule time. Totals span all search targets and resumed runs with recorded counters. **Share** uses the sum of rule times as its denominator. The mixed projection chart counts cells in the current grid. An empty chart is expected when no grid was scheduled.
 
-An inconclusive capacity test may still improve the lower bound. Only a dual independently checked on the original tensor can raise the reported bound this way. To export that partial proof separately, run `solve` at one below the new lower bound and verify its certificate at the same cap.
+An inconclusive search can still improve the lower bound. The checker independently verifies a contraction capacity dual or a binary packing bound against the original tensor. To export a partial proof separately, run `solve` at one below the new lower bound and verify its certificate at the same cap.
 
 ## Inputs
 

@@ -38,8 +38,9 @@ pub enum RuleId {
     Flag,
     Multiplicity,
     TightCover,
+    Packing,
 }
-pub const N: usize = 17;
+pub const N: usize = 18;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -58,6 +59,7 @@ pub const NAMES: [&str; N] = [
     "Flag",
     "Multiplicity",
     "TightCover",
+    "Packing",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);
@@ -155,6 +157,7 @@ pub struct NodeState {
     classes: OnceCell<ClassLease>,
     // (proposed lower bound, axis) for this tensor's uniform capacity dual.
     capacity_hint: Option<(usize, usize)>,
+    packing_hint: Option<(usize, usize, u8)>,
     pub(crate) grid: Option<Grid>,
     pub(crate) lifted: Option<(u32, Vec<Term>)>,
 }
@@ -178,6 +181,7 @@ impl NodeState {
             ranks: OnceCell::new(),
             classes: OnceCell::new(),
             capacity_hint: None,
+            packing_hint: None,
             grid: None,
             lifted: None,
         }
@@ -214,6 +218,7 @@ impl NodeState {
             self.ranks.take();
             self.classes.take();
             self.capacity_hint = None;
+            self.packing_hint = None;
             EventMask::ROOT
         } else {
             EventMask::CAP

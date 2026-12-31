@@ -28,6 +28,8 @@ pub mod lift;
 pub mod mixed_grid;
 #[path = "rules/multiplicity.rs"]
 pub mod multiplicity;
+#[path = "rules/packing.rs"]
+pub mod packing;
 #[path = "rules/profile.rs"]
 pub mod profile;
 #[path = "rules/q4.rs"]
@@ -79,6 +81,7 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
         child.axes = order;
         let result = solve(&mut node, &child);
         s.capacity_hint = node.capacity_hint.map(|(bound, a)| (bound, order[a]));
+        s.packing_hint = node.packing_hint.map(|(bound, a, k)| (bound, order[a], k));
         return match result {
             Excluded(p) => Excluded(Step::Swap(axis as u8, Box::new(p))),
             Model(mut v) => {
@@ -103,6 +106,7 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
         &labels_2a::Labels2A,
         &quotient::Quotient,
         &restricted_rq::RestrictedRQ,
+        &packing::Packing,
     ] {
         if rule.id() == RuleId::Labels2A
             && fits(s)

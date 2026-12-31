@@ -41,7 +41,12 @@ impl RuleTotals {
             hits: u64,
         }
         let rows: BTreeMap<String, Counts> = serde_json::from_slice(data).ok()?;
-        if rows.len() != N || NAMES.iter().any(|name| !rows.contains_key(*name)) {
+        // Runs predating the packing rule have all the original counters.
+        if rows.keys().any(|name| !NAMES.contains(&name.as_str()))
+            || NAMES
+                .iter()
+                .any(|name| *name != "Packing" && !rows.contains_key(*name))
+        {
             return None;
         }
         let mut totals = Self {
@@ -88,9 +93,13 @@ impl RuleTotals {
         self
     }
 
+    fn metric(&self, name: &str) -> Metric {
+        self.by_rule.get(name).copied().unwrap_or_default()
+    }
+
     pub fn report(&self) -> Vec<Value> {
         NAMES.iter().map(|name| {
-            let m = self.by_rule[*name];
+            let m = self.metric(name);
             json!({"rule": name, "calls": m.calls, "hits": m.hits, "us": m.ns / 1000, "ns": m.ns})
         }).collect()
     }
@@ -98,11 +107,11 @@ impl RuleTotals {
     pub fn dashboard(&self) -> Vec<Value> {
         let total: u128 = self.by_rule.values().map(|m| u128::from(m.ns)).sum();
         let mut rules = NAMES;
-        rules.sort_by_key(|name| std::cmp::Reverse(self.by_rule[*name].calls));
+        rules.sort_by_key(|name| std::cmp::Reverse(self.metric(name).calls));
         rules
             .iter()
             .map(|name| {
-                let m = self.by_rule[*name];
+                let m = self.metric(name);
                 json!({"rule": name, "calls": m.calls, "hits": m.hits,
                 "time_ms": m.ns as f64 / 1e6,
                 "share": (total > 0).then(|| m.ns as f64 * 100. / total as f64),
@@ -123,7 +132,15 @@ mod tests {
             counts[name] = json!({"calls": 0, "hits": 0});
         }
         counts[NAMES[0]] = json!({"calls": 4, "hits": 3});
+        counts.as_object_mut().unwrap().remove("Packing");
         let old = RuleTotals::from_counts(&serde_json::to_vec(&counts).unwrap()).unwrap();
+        assert_eq!(
+            old.dashboard()
+                .iter()
+                .find(|row| row["rule"] == "Packing")
+                .unwrap()["calls"],
+            0
+        );
         let current = Counters::default();
         current.calls[0].store(2, Relaxed);
         current.wins[0].store(1, Relaxed);

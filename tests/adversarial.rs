@@ -125,6 +125,7 @@ fn small_bits_and_planted() {
         for rule in [
             &concision::Concision as &dyn Rule,
             &capacity::Capacity,
+            &packing::Packing,
             &flag::Flag,
             &multiplicity::Multiplicity,
             &tight_cover::TightCover,

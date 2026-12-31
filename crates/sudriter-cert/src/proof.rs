@@ -17,6 +17,7 @@ pub struct Grid {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Step {
     Flat(u8),
+    Packing(u8, u8),
     Contract(u8, u32),
     Dual(u8, Vec<(u32, u16)>),
     SubspaceDual(u8, Vec<u128>),
@@ -55,6 +56,7 @@ impl Step {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Flat(_) => "Concision",
+            Self::Packing(..) => "Packing",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -138,6 +140,24 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
     };
     match p {
         Step::Flat(a) => ensure!(t.support(axis(a)?).len() > r, "flattening"),
+        Step::Packing(a, k) => {
+            let a = axis(a)?;
+            let n = t.dims[a];
+            let k = *k as usize;
+            ensure!(n <= 16 && k <= r && r - k < 32, "packing shape");
+            // After deleting k coordinates the balls of radius one around
+            // all 2^n words must still be disjoint, even for shorter models.
+            ensure!(
+                (0..=r - k).all(|m| (1u64 << m) < (1u64 << n) * (m + 1) as u64),
+                "packing space"
+            );
+            ensure!(
+                (1..1u32 << n)
+                    .into_par_iter()
+                    .all(|h| rank(t.contraction(a, h)) >= k + 3),
+                "packing distance"
+            );
+        }
         Step::SubspaceDual(..) => crate::wide::verify(&t.clone().into(), r, p)?,
         Step::Flag(x) => {
             ensure!(t.dims[0] > 1 && valid(*x, t.dims[0]), "flag direction");

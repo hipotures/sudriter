@@ -72,6 +72,7 @@ impl<W: Write> Output<W> {
         ensure!(d <= 48, "excessive proof depth");
         match p {
             Step::Flat(a) => self.put(&[1, *a])?,
+            Step::Packing(a, k) => self.put(&[17, *a, *k])?,
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -254,6 +255,7 @@ impl<'a> Input<'a> {
         let key = self.byte()?;
         Ok(match key {
             1 => Step::Flat(self.byte()?),
+            17 => Step::Packing(self.byte()?, self.byte()?),
             16 => {
                 let a = self.byte()?;
                 let n = self.byte()?;

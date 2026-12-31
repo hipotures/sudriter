@@ -73,6 +73,25 @@ Resume looks up this optional count file by the SHA-256 digest of the original c
 
 For an axis of dimension n, each nonzero direction is active for exactly 2^(n−1) binary masks. Summing all contraction ranks and dividing by that count, rounded upward, gives a lower bound. A scan that fails to exclude the requested target retains just its strongest uniform bound and axis. A permutation maps the axis back. A tensor change clears the hint. On an open root the independent checker evaluates the corresponding unit-weight dual against the original input at one below the proposed bound. Only a successful check can raise the displayed lower bound. Projections and candidate decompositions cannot publish a root bound. This uses the existing Capacity proof format. No partial result publishes a certificate for the outstanding target.
 
+### Binary packing
+
+The root pass can strengthen a lower bound even when the target is out of
+reach of the finite label or grid searches. Contract along a full axis of
+dimension n. A hypothetical decomposition assigns a binary word to every
+mask, one bit per active term. Differences of words correspond to sums of
+masks. If every nonzero contraction has matrix rank at least k + 3, then any
+two words differ in at least k + 3 places. Removing k coordinates leaves
+disjoint radius-one balls. At some remaining length m at most cap − k we
+would therefore need 2^n (m + 1) ≤ 2^m. A contradiction at all such lengths
+also rules out shorter decompositions.
+
+The producer scans axes up to dimension 16 in Gray order. A distance below
+three or an interrupted scan supplies no bound. Opcode 17 stores just the
+axis and k. The checker recomputes the distance inequalities in parallel
+directly from the original tensor and checks every possible remaining
+length. The same check protects a partial lower bound on resume. This is
+a sufficient exclusion criterion. Exhausting it leaves the target open.
+
 ## Formal boundary
 
 Lean defines Tensor, RankOne, Fits, TensorRank, Exclusion, Contraction, Quotient and Substitution over an arbitrary field. ProofTree is proposition-polymorphic and refutation specializes it to bounded decompositions over any field. Binary label counts and the finite reduction lemmas use ZMod 2. The inventory checker enforces one Rust Rule implementation per file and one corresponding Lean module. It runs Lean's dependency printer on every named theorem, allowing only propext, Classical.choice and Quot.sound. The formal layer proves mathematical implications. The Rust decoder, SIMD, scheduling and derivation of their premises from bytecode remain outside Lean. Reproducible tests and independent proof replay check that implementation boundary.

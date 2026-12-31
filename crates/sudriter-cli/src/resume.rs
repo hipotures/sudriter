@@ -100,8 +100,7 @@ fn check_bounds(t: &wide::Tensor, meta: &Value, saved: &Checkpoint) -> Result<()
     validate_witness(t, meta, &saved.model).context("invalid checkpoint decomposition")?;
     let lower = saved.lower;
     ensure!(lower <= saved.model.len(), "inconsistent checkpoint bounds");
-    // Open runs report only flattening and checked uniform capacity bounds.
-    // Rebuild the latter independently. An integer read from disk is not a proof.
+    // Rebuild each possible source of a root lower bound independently.
     if lower > t.ranks().into_iter().max().unwrap() {
         let checked = if let Some(t) = t.narrow() {
             t.dims.iter().enumerate().any(|(axis, &n)| {
@@ -112,7 +111,7 @@ fn check_bounds(t: &wide::Tensor, meta: &Value, saved: &Checkpoint) -> Result<()
                         &Step::Dual(axis as u8, (1..1 << n).map(|h| (h, 1)).collect()),
                     )
                     .is_ok()
-            })
+            }) || rules::packing::recheck(&t, lower)
         } else {
             (0..3).any(|axis| {
                 rules::capacity::Capacity::projected(t, axis)

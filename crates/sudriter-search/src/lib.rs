@@ -383,7 +383,7 @@ impl Race<'_> {
             let p = self.pool.install(|| rules::solve(&mut s, &self.budget));
             if matches!(p, RuleOutcome::Open)
                 && !self.budget.expired()
-                && let Some(lower) = s.checked_capacity_lower()
+                && let Some(lower) = self.pool.install(move || s.checked_root_lower())
             {
                 self.budget
                     .stats
