@@ -1,0 +1,75 @@
+# Sudriter
+
+Subspace-Driven Tensor Reduction is a zero-seed-capable decision and rank engine for three-way tensors over the binary field. It takes raw coefficients and a rank cap. Rectangular multiplication, structured multiplication and unrelated inputs use exactly the same decision path.
+
+A verified decomposition establishes an upper bound. An accepted binary refutation of cap r establishes a lower bound of r + 1. The engine reports EXACT only when these bounds meet. A search timeout or an unsupported reduction leaves the problem UNKNOWN. This is a bounded solver.
+
+## Build and run
+
+Use Rust 1.90 or later with Cargo, a C toolchain for the zstd dependency, and Linux for the supervision tests. The default release build is portable across baseline machines of its target architecture. The verifier can be built separately with `cargo build --release --locked -p sudriter-cert`.
+
+```sh
+cargo build --release --workspace --locked
+mkdir -p runs/demo
+export VISUALIS_SPOOL="$PWD/runs/demo/spool"
+export SUDRITER_REV="$(git rev-parse --short HEAD)"
+bin=target/release/sudriter
+"$bin" generate mm 2 3 3 --out runs/demo/input.json
+"$bin" solve runs/demo/input.json --field f2 --cap 15 --gpu off --witness runs/demo/model.json
+"$bin" solve runs/demo/input.json --cap 14 --threads 16 --cert runs/demo/bound.sdt.zst
+"$bin" verify runs/demo/input.json --cap 14 --cert runs/demo/bound.sdt.zst
+target/release/sdt-check runs/demo/input.json 14 runs/demo/bound.sdt.zst
+"$bin" rank tests/canonical.json --warmup-secs 2 --threads 16 --cert runs/demo/rank.sdt.zst
+```
+
+A generator refuses to replace an input. Use a fresh directory for a new example. Proof and model destinations are atomically replaced on success. Use a separate proof filename for each problem. The default proof destination is `boundary.sdt.zst`. An earlier file at that path is not a verdict for another run.
+
+* `solve` starts the boundary race immediately by default. `--seed PATH` accepts a JSON array of triples only after entrywise checking. The negative procedure receives only the tensor, cap and budgets.
+* `rank` defaults to 60 seconds of constructive warmup, with optional `--plateau-secs N`. It then races at the current upper bound minus one. Its JSON `cap` is the last decision threshold and `rank` is the verified optimum on EXACT.
+* `--time-limit` bounds the search in seconds, including warmup. Cancellation is cooperative. Encoding, checking and atomic publication can add time after a proof wins. `--nodes` bounds individual finite searches. `--threads` controls the compute budget. `--gpu auto` selects the CPU when the CUDA hook is unavailable. The leaf SAT adapter is disabled.
+* `--pin physical` prefers one thread per physical core. `--pin cache` prefers the largest last-level cache group. Both respect the Linux cpuset. `cargo native --locked` builds the entire workspace with host-specific instructions under `target/native/release`.
+* `bench INPUT --cap N --rounds 2` requires a refutable target. It reports separate search, emission and verification timings for alternating pipeline variants.
+
+## Inputs
+
+A raw example for elementwise multiplication on two coordinates is
+
+```json
+{"field":"f2","dims":[2,2,2],"bits":[1,0,0,2]}
+```
+
+For dimensions a, b, c, bit k of word `bits[i*b+j]` is T(i,j,k). Every dimension must be between 1 and 32. Each term is an array of three nonzero word masks. The solver works on independent binary coefficients. The field tag is mandatory. Prime and extension field families are reserved. Selecting an unimplemented backend is an error.
+
+| Generator | Coordinates |
+|---|---|
+| `generate mm m n p` | Row-major entries of the m by n input, n by p input, and m by p output |
+| `generate ss n` | Two symmetric inputs, both indexed by upper triangle, full output |
+| `generate us n` | Upper triangular and symmetric inputs, full output |
+| `generate uu n` | Two upper triangular inputs and upper triangular output |
+| `generate masked m n p LEFT RIGHT OUT` | Three row-major strings. A one selects a free matrix entry. A zero fixes an input entry to zero or omits an output entry. |
+| `generate raw PATH` | Validate a raw tensor and emit its coefficient representation |
+
+Generators write JSON to stdout unless given `--out PATH`. Add `--gl 0x5353335f474c2026` for three independently drawn dense invertible coordinate changes. This requires at least three coordinates per mode. The output includes both maps and inverses. The solver never infers rank from a generator name. The library exposes these constructors in `sudriter_core::f2::generate`.
+
+## Reproduction
+
+The Visualis protocol validator and A2 are optional external tools. A normal Cargo test does not require either service. With a local spool, the small gate wrapper gives test and audit commands unique experiment IDs.
+
+```sh
+export VISUALIS_SPOOL="$PWD/runs/spool"
+export SUDRITER_REV="$(git rev-parse --short HEAD)"
+cargo build --locked --bin sdt-gate
+gate="$PWD/target/debug/sdt-gate"
+"$gate" "Proof build" sh -c 'cd lean && lake build'
+"$gate" "Rule inventory and Lean dependencies" cargo run --locked --example formal-audit
+export SUDRITER_LEAN_PERCENT=100
+export SUDRITER_VALIDATE=1
+"$gate" "Full test suite" cargo test --workspace --locked -- --test-threads=1
+"$gate" "Low-rank scan" cargo bench --locked --bench pipelines
+cargo build --release --workspace --locked
+"$gate" "Release acceptance" cargo run --locked --release --example scorecard -- runs/reproduction
+```
+
+Use the toolchain in `lean/lean-toolchain`. On first use, fetch mathlib dependencies and the compiled cache with `lake exe cache get` from the Lean directory. Set the coverage variable only after the inventory audit passes for the same sources. Leave `SUDRITER_VALIDATE` unset on machines without `visualis-protocol`. The scorecard creates a fresh destination and keeps all inputs, models, proofs and checks. It expects the workspace release binaries to be built next to the example directory.
+
+[Architecture and proofs](docs/ARCHITECTURE.md) · [Release scorecard](docs/Sudriter-v1.md) · [Measured results and reproducibility](docs/BENCHMARKS.md) · [Licenses](NOTICE)
