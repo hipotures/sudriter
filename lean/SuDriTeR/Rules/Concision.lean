@@ -30,4 +30,16 @@ theorem concision [Fintype A] [Fintype B] {T : TensorF2 A B C} {r : ℕ}
   exact h.not_ge ((Submodule.finrank_mono (slices_le s p)).trans
     ((familyBound s _).trans hs))
 
+theorem swapLast {F : Type} [Field F] {T : Tensor F A B C} {r : ℕ}
+    (h : Fits T r) : Fits (fun i k j => T i j k) r := by
+  obtain ⟨s,p,w,rfl⟩ := h
+  refine ⟨s,fun i => ⟨(p i).x,(p i).z,(p i).y⟩, w, ?_⟩
+  funext i k j
+  simp [expand, mul_right_comm]
+theorem reverseAxes {F : Type} [Field F] {T : Tensor F A B C} {r : ℕ}
+    (h : Fits T r) : Fits (fun k j i => T i j k) r := by
+  obtain ⟨s,p,w,rfl⟩ := h
+  refine ⟨s,fun i => ⟨(p i).z,(p i).y,(p i).x⟩, w, ?_⟩
+  funext k j i
+  simp [expand, mul_comm, mul_assoc]
 end SuDriTeR
