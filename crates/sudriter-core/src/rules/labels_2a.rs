@@ -8,7 +8,7 @@ impl Rule for Labels2A {
         RuleId::Labels2A
     }
     fn probe(&self, s: &NodeState, e: EventMask) -> Applicability {
-        app(e.has(EventMask::ROOT) && fits(s))
+        app(e.has(EventMask::ROOT) && fits(s) && s.cap <= s.tensor.dims[2] + 5)
     }
     fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
         decide(s, &b, &[], RuleId::Labels2A)
@@ -21,7 +21,7 @@ pub(super) fn decide(
     rule: RuleId,
 ) -> RuleOutcome {
     let t = &s.tensor;
-    if !sudriter_cert::valid_classes(t) {
+    if !fits(s) {
         return Open;
     }
     let mut deny = [vec![], vec![]];

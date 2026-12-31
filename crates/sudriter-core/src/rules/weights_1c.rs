@@ -13,6 +13,9 @@ impl Rule for Weights1C {
             && (1usize << (s.cap - c)) <= s.cap)
     }
     fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
+        if !fits(s) {
+            return Open;
+        }
         s.classes(b.optimized, &[vec![], vec![]], |c| {
             if s.cap >= c.dim
                 && s.cap - c.dim <= 5

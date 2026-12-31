@@ -11,3 +11,4 @@ sha2.workspace = true
 anyhow.workspace = true
 rayon.workspace = true
 zstd = "0.13"
+serde_json.workspace = true

@@ -59,6 +59,14 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
         &quotient::Quotient,
         &restricted_rq::RestrictedRQ,
     ] {
+        if rule.id() == RuleId::Labels2A
+            && fits(s)
+            && s.cap == s.tensor.dims[2] + 4
+            && s.ranks()[2] == s.tensor.dims[2]
+        {
+            // The four-generator partition already spent its budget here.
+            continue;
+        }
         let result = dispatch(rule, s, EventMask::ROOT, b);
         if !matches!(result, Open) {
             return result;

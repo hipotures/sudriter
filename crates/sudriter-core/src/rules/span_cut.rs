@@ -8,6 +8,7 @@ impl Rule for SpanCut {
         let c = s.tensor.dims[2];
         app(e.has(EventMask::ROOT)
             && c <= 18
+            && s.cap < s.tensor.bits.len()
             && s.cap >= c
             && s.cap - c <= 5
             && s.tensor.bits.len() <= 128)

@@ -221,3 +221,124 @@ fn hardcoding_check() {
             .as_path(),
     )
 }
+
+#[test]
+fn explicit_rule_evidence_and_limits() {
+    let matrix = TensorF2 {
+        dims: [2, 2, 1],
+        bits: vec![1, 0, 0, 1],
+    };
+    for rule in [
+        &contraction::Contraction as &dyn Rule,
+        &weights_1c::Weights1C,
+        &labels_2a::Labels2A,
+    ] {
+        let RuleOutcome::Excluded(p) = evaluate(rule, &matrix, 1) else {
+            panic!("missing {:?}", rule.id())
+        };
+        let (bytes, _) = encode(&matrix, 1, &p).unwrap();
+        verify_bytes(&matrix, 1, &bytes).unwrap();
+    }
+    let solid = TensorF2 {
+        dims: [3, 3, 1],
+        bits: vec![1, 0, 0, 0, 1, 0, 0, 0, 1],
+    };
+    assert!(matches!(
+        evaluate(&span_cut::SpanCut, &solid, 1),
+        RuleOutcome::Excluded(Step::Span(_))
+    ));
+    // At gap four a single matrix of rank six cannot have a five-term cover.
+    let mut pencil = TensorF2::zero([6, 6, 1]);
+    for i in 0..6 {
+        pencil.add([1 << i, 1 << i, 1]);
+    }
+    let mut root = NodeState::new(pencil.clone(), 5);
+    let expired = Budget::new(0, Duration::ZERO);
+    assert!(matches!(
+        dispatch(&q4::Q4, &mut root, EventMask::ROOT, &expired),
+        RuleOutcome::Open
+    ));
+    assert!(matches!(
+        dispatch(&q4::Q4, &mut root, EventMask::ROOT, &b().limited(0)),
+        RuleOutcome::Open
+    ));
+    assert!(verify(&pencil, 5, &Step::Four(vec![])).is_err());
+    // At twelve independent slices the entire 15-point quotient can
+    // be rejected by the joint difference bound.
+    let mut random = TensorF2::zero([7, 7, 12]);
+    let mut x = 912457u32;
+    for word in &mut random.bits {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *word = x & 4095;
+    }
+    let RuleOutcome::Excluded(q @ Step::Four(_)) = evaluate(&q4::Q4, &random, 16) else {
+        panic!()
+    };
+    let (z, _) = encode(&random, 16, &q).unwrap();
+    verify_bytes(&random, 16, &z).unwrap();
+    assert!(verify(&random, 16, &Step::Four(vec![7])).is_err());
+    // The full four-dimensional quotient is attained by this short cover.
+    let mut short = TensorF2::zero([3, 3, 1]);
+    short.add([1, 1, 1]);
+    root.reset(short.clone(), 5);
+    assert!(
+        matches!(dispatch(&q4::Q4,&mut root,EventMask::ROOT,&b()),RuleOutcome::Model(w) if short.verified(&w) && w.len()<=5)
+    );
+    let _ = dispatch(&weights_1c::Weights1C, &mut root, EventMask::CAP, &b());
+    root.reset(matrix, 1);
+    assert!(matches!(
+        dispatch(&weights_1c::Weights1C, &mut root, EventMask::ROOT, &b()),
+        RuleOutcome::Excluded(_)
+    ));
+    root.reset(short, 5);
+    assert!(matches!(
+        dispatch(&weights_1c::Weights1C, &mut root, EventMask::GRID, &b()),
+        RuleOutcome::Open
+    ));
+}
+
+#[test]
+fn backend_models_are_untrusted() {
+    use sudriter_search::Race;
+    struct Mock;
+    impl ConstructiveBackend for Mock {
+        fn available(&self) -> bool {
+            true
+        }
+        fn search(&self, _: Request<'_>) -> Option<Vec<Term>> {
+            Some(vec![[1, 1, 1]])
+        }
+    }
+    let input = diagonal(3);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let activity = Activity::default();
+    let race = Race {
+        pool: &pool,
+        backend: &Mock,
+        workers: 1,
+        budget: b(),
+        activity: &activity,
+    };
+    assert!(race.backend.available());
+    assert_eq!(race.warmup(&input, None, Duration::ZERO), input.terms());
+    let RuleOutcome::Excluded(p) = race.run(&input, 2, None) else {
+        panic!()
+    };
+    verify(&input, 2, &p).unwrap();
+    assert!(race.budget.stop.load(std::sync::atomic::Ordering::Relaxed));
+    let race = Race {
+        budget: b(),
+        workers: 0,
+        backend: &sudriter_search::Cpu,
+        ..race
+    };
+    assert!(matches!(race.run(&input,3,None),RuleOutcome::Model(v) if check_entries(&input,&v)));
+    assert!(race.budget.stop.load(std::sync::atomic::Ordering::Relaxed));
+    use sudriter_sat::{Disabled, LeafBackend};
+    assert!(Disabled.candidate(&input, 3).is_none());
+}
