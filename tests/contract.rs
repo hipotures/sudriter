@@ -22,17 +22,29 @@ fn top_level_examples_run_in_order() {
     let text = String::from_utf8(help.stdout).unwrap();
     let bare = Command::new(exe).output().unwrap();
     let bare = String::from_utf8([bare.stdout, bare.stderr].concat()).unwrap();
+    let (examples, resume) = text.split_once("Resume an unfinished search").unwrap();
+    for example in [
+        "rank input.json --resume",
+        "solve input.json --cap 20 --resume ID --time-limit",
+    ] {
+        assert!(resume.contains(example) && bare.contains(example));
+    }
     let dir = sandbox();
     let mut commands = Vec::new();
-    for line in text
+    for line in examples
         .lines()
         .filter_map(|s| s.trim().strip_prefix("sudriter "))
     {
         assert!(bare.contains(line));
         let args: Vec<_> = line.split_ascii_whitespace().collect();
+        if args[0] == "solve" {
+            assert!(args.contains(&"--time-limit"));
+        }
         commands.push(args[0]);
         let result = Command::new(exe)
             .current_dir(&dir)
+            .env_remove("A2_SESSION")
+            .env_remove("A2_RUN_ID")
             .env("VISUALIS_SPOOL", dir.join("spool"))
             .env("CUDA_VISIBLE_DEVICES", "")
             .args(&args)
@@ -51,6 +63,7 @@ fn top_level_examples_run_in_order() {
             "rank" => {
                 assert_eq!(out["verdict"], "EXACT");
                 assert_eq!(out["rank"], 7);
+                assert_eq!(out["name"], "MM222");
             }
             "solve" => assert_eq!(out["verdict"], "UNSAT"),
             "verify" => assert_eq!(out["verdict"], "OK"),
@@ -154,6 +167,9 @@ fn runner_rank() {
     assert_eq!(out["cpu_flips"], out["flips"]);
     let batch = inspect(&dir, "completed");
     assert_eq!(read(&dir.join("heartbeat"))["verified"], true);
+    validate_spool(&batch);
+}
+fn validate_spool(batch: &Path) {
     if std::env::var_os("SUDRITER_VALIDATE").is_some() {
         let r = Command::new("visualis-protocol")
             .arg("--check-layout")
@@ -286,4 +302,252 @@ fn stop_and_signals() {
         assert!(!dir.join(".a2/stop").exists());
         assert!(!dir.join("boundary.sdt.zst").exists());
     }
+}
+
+fn segment(dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sudriter"));
+    c.current_dir(dir)
+        .env_remove("SUDRITER_STATE_DIR")
+        .env_remove("A2_RUN_ID")
+        .env("A2_SESSION", "segment-contract")
+        .env("VISUALIS_SPOOL", dir.join("spool"))
+        .args(args)
+        .args(["--gpu", "off", "--time-limit", "1", "--threads", "2"]);
+    c
+}
+
+fn success(c: &mut Command) -> Value {
+    let r = c.output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    serde_json::from_slice(&r.stdout).unwrap()
+}
+
+fn rejected(c: &mut Command, reason: &str) {
+    let r = c.output().unwrap();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(!r.status.success() && err.contains(reason), "{err}");
+}
+
+#[test]
+fn rank_resume_rechecks_bounds_and_continues_one_session() {
+    let dir = sandbox();
+    let tensor = sudriter_core::generate::mm(6, 2, 2).unwrap();
+    let input = dir.join("input.json");
+    fs::write(&input, serde_json::to_vec(&tensor).unwrap()).unwrap();
+    let terms = serde_json::to_vec(&tensor.terms()).unwrap();
+    fs::write(dir.join("best.json"), &terms).unwrap();
+    rejected(
+        &mut segment(
+            &dir,
+            &["rank", "input.json", "--resume", "--witness", "best.json"],
+        ),
+        "Start the first run without --resume",
+    );
+    assert_eq!(fs::read(dir.join("best.json")).unwrap(), terms);
+    let x = success(
+        segment(
+            &dir,
+            &[
+                "rank",
+                "input.json",
+                "--name",
+                "Private walk",
+                "--session",
+                "Session test",
+                "--warmup-secs",
+                "1",
+                "--witness",
+                "best.json",
+            ],
+        )
+        .env_remove("A2_SESSION"),
+    );
+    assert_eq!(x["verdict"], "UNKNOWN");
+    let id = x["experiment_id"].as_str().unwrap();
+    let checkpoint = dir.join(x["checkpoint"].as_str().unwrap());
+    let saved = read(&checkpoint);
+    assert_eq!(saved["model"], read(&dir.join("best.json")));
+    let explicit = || {
+        let mut c = segment(&dir, &["rank", "input.json", "--resume", id]);
+        c.env_remove("A2_SESSION");
+        c
+    };
+    rejected(
+        explicit().env("A2_SESSION", "different"),
+        "cannot change session",
+    );
+    rejected(
+        explicit().args(["--session", "Other session"]),
+        "cannot change session",
+    );
+    rejected(
+        explicit().args(["--experiment", "Other group"]),
+        "cannot change the experiment group",
+    );
+    rejected(
+        explicit().args(["--seed", "best.json"]),
+        "cannot be used with",
+    );
+    rejected(
+        &mut segment(
+            &dir,
+            &["solve", "input.json", "--cap", "20", "--resume", id],
+        ),
+        "does not match",
+    );
+    let mut wrong = tensor.clone();
+    wrong.bits[0] ^= 1;
+    fs::write(&input, serde_json::to_vec(&wrong).unwrap()).unwrap();
+    rejected(&mut explicit(), "does not match");
+    fs::write(&input, serde_json::to_vec_pretty(&tensor).unwrap()).unwrap();
+    for (field, value, reason) in [
+        (
+            "model",
+            serde_json::json!([]),
+            "invalid checkpoint decomposition",
+        ),
+        (
+            "lower",
+            serde_json::json!(17),
+            "invalid checkpoint lower bound",
+        ),
+    ] {
+        let mut bad = saved.clone();
+        bad[field] = value;
+        fs::write(&checkpoint, serde_json::to_vec(&bad).unwrap()).unwrap();
+        rejected(&mut explicit(), reason);
+    }
+    fs::write(&checkpoint, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let spool = dir.join("spool");
+    assert_eq!(fs::read_dir(&spool).unwrap().count(), 1);
+    let y = success(segment(&dir, &["rank", "input.json", "--resume"]).env_remove("A2_SESSION"));
+    assert_eq!(y["resumed_from"], id);
+    assert_eq!(y["name"], "Private walk");
+    assert_eq!(y["session_id"], x["session_id"]);
+    assert_ne!(x["experiment_id"], y["experiment_id"]);
+    assert_eq!(y["cumulative"]["budget_s"], 2);
+    assert_eq!(
+        y["cumulative"]["flips"],
+        x["flips"].as_u64().unwrap() + y["flips"].as_u64().unwrap()
+    );
+    assert_eq!(read(&checkpoint), saved);
+    let first = spool.join(id);
+    let second = spool.join(y["experiment_id"].as_str().unwrap());
+    validate_spool(&first);
+    validate_spool(&second);
+    let dx = read(&first.join("definitions/00000001.json"));
+    let dy = read(&second.join("definitions/00000001.json"));
+    assert_eq!(dx["session"], dy["session"]);
+    assert!(dy["title"].as_str().unwrap().starts_with("Private walk · "));
+    assert_eq!(dy["session"]["title"], "Session test");
+    assert_eq!(dy["session"]["group_title"], "Private walk");
+    assert_eq!(dx["run"], dy["run"]);
+    assert_eq!(dy["run"]["budget_s"], 1);
+    assert!(dx.get("continuation").is_none());
+    assert_eq!(
+        dy["continuation"],
+        serde_json::json!({"from": id, "elapsed": ["wall"]})
+    );
+    let start = read(
+        &fs::read_dir(second.join("pending"))
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .min()
+            .unwrap(),
+    );
+    let row = &start["datasets"]["progress"][0];
+    assert_eq!(row["phase"], "BOUNDARY_RACE");
+    assert_eq!(row["best"], x["upper"]);
+    assert_eq!(row["lower"], x["lower"]);
+    assert_eq!(row["lifts"], x["cumulative"]["lifts"]);
+}
+
+#[test]
+fn explicit_solve_resume_after_stop_checks_cap_and_inherits_session() {
+    let dir = sandbox();
+    let tensor = sudriter_core::generate::mm(2, 2, 2).unwrap();
+    fs::write(dir.join("input.json"), serde_json::to_vec(&tensor).unwrap()).unwrap();
+    let solve = ["solve", "input.json", "--cap", "6"];
+    fs::write(dir.join(".a2/stop"), "").unwrap();
+    let r = segment(&dir, &solve)
+        .env("A2_RUN_ID", "halt")
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(75));
+    let registration = fs::read_to_string(dir.join(".a2/visualis-experiment")).unwrap();
+    let id = registration.trim().strip_prefix("halt ").unwrap();
+    rejected(
+        &mut segment(&dir, &["solve", "input.json", "--cap", "7", "--resume", id]),
+        "does not match",
+    );
+    let out = success(
+        segment(&dir, &solve)
+            .env_remove("A2_SESSION")
+            .args(["--resume", id]),
+    );
+    assert_eq!(out["resumed_from"], id);
+    assert_eq!(out["verdict"], "UNSAT");
+    sudriter_cert::verify_bytes(&tensor, 6, &fs::read(dir.join("boundary.sdt.zst")).unwrap())
+        .unwrap();
+    let child = dir
+        .join("spool")
+        .join(out["experiment_id"].as_str().unwrap());
+    let def = read(&child.join("definitions/00000001.json"));
+    assert_eq!(def["session"]["id"], "segment-contract");
+    assert_eq!(def["continuation"]["from"], id);
+    validate_spool(&child);
+    rejected(
+        segment(&dir, &solve).arg("--resume"),
+        "already been resolved",
+    );
+}
+
+#[test]
+fn session_title_reuses_metadata_and_ambiguous_titles_need_ids() {
+    let dir = sandbox();
+    let tensor = sudriter_core::generate::mm(2, 2, 2).unwrap();
+    fs::write(dir.join("input.json"), serde_json::to_vec(&tensor).unwrap()).unwrap();
+    let run = |selector: &str, name: &str| {
+        let mut c = segment(&dir, &["solve", "input.json", "--cap", "8"]);
+        c.env_remove("A2_SESSION")
+            .args(["--session", selector, "--experiment", name]);
+        c
+    };
+    let a = success(&mut run("Research trials", "Walk A"));
+    let id = a["session_id"].as_str().unwrap();
+    let b = success(&mut run("Research trials", "Walk B"));
+    assert_eq!(b["session_id"], id);
+    let def = |result: &Value| {
+        read(
+            &dir.join("spool")
+                .join(result["experiment_id"].as_str().unwrap())
+                .join("definitions/00000001.json"),
+        )
+    };
+    let original = def(&a);
+    assert_eq!(original["session"]["title"], "Research trials");
+    assert_eq!(def(&b)["session"]["group_title"], "Walk B");
+    assert_ne!(
+        original["session"]["group_id"],
+        def(&b)["session"]["group_id"]
+    );
+    let other = dir.join("spool/other/definitions");
+    fs::create_dir_all(&other).unwrap();
+    let mut existing = original.clone();
+    existing["experiment_id"] = serde_json::json!("other");
+    existing["session"]["id"] = serde_json::json!("other-id");
+    existing["session"]["planned_trials"] = serde_json::json!(42);
+    fs::write(
+        other.join("00000001.json"),
+        serde_json::to_vec(&existing).unwrap(),
+    )
+    .unwrap();
+    rejected(
+        &mut run("Research trials", "Walk C"),
+        "ambiguous session title",
+    );
+    let c = success(&mut run("other-id", "Walk C"));
+    assert_eq!(def(&c)["session"]["planned_trials"], 42);
+    let d = success(&mut run(id, "Walk A"));
+    assert_eq!(def(&d)["session"], original["session"]);
 }

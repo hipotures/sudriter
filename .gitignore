@@ -3,4 +3,5 @@
 /lean/.lake/
 *.sdt.zst
 /.a2/
+.sudriter/
 /runs/

@@ -30,6 +30,41 @@ A generator refuses to replace an input. Use a fresh directory for a new example
 * `--pin physical` prefers one thread per physical core. `--pin cache` prefers the largest last-level cache group. Both respect the Linux cpuset. `cargo native --locked` builds the entire workspace with host-specific instructions under `target/native/release`.
 * `bench INPUT --cap N --rounds 2` requires a refutable target. It reports separate search, emission and verification timings for alternating pipeline variants.
 
+## Sessions and continuation
+
+Set `VISUALIS_SPOOL` once per shell to publish to the local Visualis source.
+Both naming options are optional. A new session title creates a session on
+first use. Reuse its title or ID to assign another experiment to it. When a
+title matches multiple local sessions, select one of the IDs in the error.
+`--experiment` (alias `--name`) labels the experiment and its group.
+
+```sh
+export VISUALIS_SPOOL="$(visualis spool)"
+sudriter generate mm 6 2 2 --out mm622.json
+sudriter rank mm622.json --session Products --experiment MM622
+# After a timeout, add 120 seconds to the same experiment history.
+sudriter rank mm622.json --resume
+```
+
+The default search budget is 120 seconds per invocation, including warmup.
+Use `--time-limit 600` for ten minutes. An unfinished `rank` or `solve`
+saves a checked decomposition and bounds in `.sudriter/` on timeout or a
+graceful stop. A hard kill cannot publish a final checkpoint. Run from the
+same directory or set `SUDRITER_STATE_DIR` to a shared local directory.
+Keep the same Visualis spool available.
+
+* `--resume` selects the latest matching local checkpoint. An explicit
+  `--resume ID` selects the checkpoint printed by a previous run. For example,
+  `sudriter solve mm622.json --cap 20 --resume ID --time-limit 600` requires a
+  previous `solve` on that input with the same cap.
+* A continuation inherits the session and experiment group. It rechecks the
+  bounds, defaults to zero warmup, starts fresh randomized walks and rebuilds
+  algebraic search at the saved boundary. A partial proof tree and GPU state
+  are not persisted. Visualis adds segment budgets and local elapsed times.
+  The original dashboard keeps its original history.
+* The first run always starts without `--resume`. A `--witness` file is a
+  separate output. It does not replace a checkpoint.
+
 ## Optional CUDA walks
 
 The default build uses CPU walks and needs no GPU toolchain. To enable NVIDIA walks, use a CUDA 12 compatible driver and a GPU with compute capability 7.0 or later. Only the device code needs the pinned Rust nightly. The stable host embeds the resulting PTX.

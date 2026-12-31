@@ -63,6 +63,27 @@ Lean defines Tensor, RankOne, Fits, TensorRank, Exclusion, Contraction, Quotient
 
 ## Supervision and observability
 
+The CLI identifies a problem by a SHA-256 digest of a versioned serialization
+of the field, dimensions, coefficients and optional decision cap. A missing
+cap denotes rank minimization. A checkpoint binds a terminal experiment ID to
+that problem, a session, verified terms and the reported lower bound. On
+resume, the host rechecks every coefficient and reconstructs any lower bound
+stronger than flattening with the uniform capacity verifier. A checkpoint
+cannot assert exclusion. Walks use a fresh per-segment salt. The proof engine
+restarts independently at the resulting boundary.
+
+Only unfinished searches publish immutable checkpoints. Atomic pointers select
+the latest matching checkpoint overall or within an explicitly selected
+session. A resolved continuation marks its parent as closed for automatic
+selection. An explicit ID can still fork an earlier checkpoint. The Visualis
+definition preserves the entire session, uses a new ID and declares only the
+additional budget. Local clocks and rates restart. Work totals and verified
+bounds carry over. The CLI reports both local and cumulative statistics.
+
+Named sessions use the local Visualis spool to resolve IDs and unique titles.
+Stable IDs for new titles allow concurrent launches to select the same
+session. Group IDs follow the ATS title digest convention.
+
 The producer uses the configured VISUALIS_SPOOL root. An experiment gets a fresh ID, a revision and a purpose. Its immutable definition is published under definitions/00000001.json and each timestamped sample under pending/MEASUREMENT_ID.json by atomic rename. The dashboard combines a KPI strip with convergence, mixed cells, inclusive rule timings, constructive targets and residual ranks, and verification costs. Improvements are buffered in memory and published in order at a transition or heartbeat. This preserves a millisecond descent without a disk write per flip. Rule time includes nested invocations. Its normalized share is diagnostic and may overlap with other workers. Lower bounds move only with validated evidence. The proof search writes no rejected branches.
 
 The A2 adapter associates A2_RUN_ID and A2_SESSION with the spool record. It publishes the atomic .a2/visualis-experiment registration, .a2/progress.json and A2_HEARTBEAT. The progress cadence is five seconds. The coordinator handles pause, paused and stop markers and SIGINT or SIGTERM. A stopped job publishes an interrupted state, a checkpoint summary and exit 75. This summary records progress and cannot restore a partial proof. Configurable search time, proof byte limit and minimum and maximum emission rates provide guardrails. Rate alerts are advisory. A size violation prevents publication. For a retained local spool use `sdt-archive SPOOL/ID > archive.json` and `visualis-protocol archive.json`. Check the original spool with `visualis validate --check-layout SPOOL/ID/definitions/*.json SPOOL/ID/pending/*.json`. A connected collector can consume pending files, so only archive from an intact retained copy.

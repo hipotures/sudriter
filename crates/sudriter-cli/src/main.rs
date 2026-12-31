@@ -12,18 +12,33 @@ use sudriter_core::*;
 use sudriter_search::{Activity, ConstructiveBackend, Cpu, Race, check_entries};
 use sudriter_telemetry::{Control, atomic};
 mod live;
+mod resume;
 use live::Live;
 #[derive(Parser)]
 #[command(
     version,
     about = "Find tensor rank over F2 and verify rank bounds",
-    after_help = r#"Examples (run in order in a fresh directory)
-  export VISUALIS_SPOOL="$(visualis spool)"  # Optional dashboard
+    after_help = r#"Quick start (120 s per run, GPU auto)
+  export VISUALIS_SPOOL="$(visualis spool)"  # Optional, once per shell
   sudriter generate mm 2 2 2 --out mm222.json
-  sudriter rank mm222.json --gpu auto --warmup-secs 1 --witness best.json
-  sudriter solve mm222.json --cap 6 --cert lower.sdt.zst
+  sudriter rank mm222.json --session Demo --experiment MM222 --warmup-secs 1
+
+Other commands
+  sudriter solve mm222.json --cap 6 --time-limit 30 --cert lower.sdt.zst
   sudriter verify mm222.json --cap 6 --cert lower.sdt.zst
-  sudriter bench mm222.json --cap 6"#
+  sudriter bench mm222.json --cap 6
+
+Search options (rank and solve)
+  --session NAME    Create or reuse a session by name, or pass its ID.
+  --experiment NAME Name the experiment in that session (alias --name).
+  --time-limit SEC  Total search time, including warmup (120 s by default).
+  --warmup-secs SEC Defaults to 60 for rank, 0 for solve and resumed searches.
+
+Resume an unfinished search (rank or solve only)
+  sudriter rank input.json --resume
+  sudriter solve input.json --cap 20 --resume ID --time-limit 120
+  Start without --resume. On timeout, Sudriter saves a checkpoint in
+  .sudriter/. Omit ID to resume the latest match with an additional budget."#
 )]
 struct Cli {
     /// Arithmetic field (currently F2 only)
@@ -65,6 +80,7 @@ enum Pin {
 #[derive(Args, Clone)]
 struct Options {
     tensor: PathBuf,
+    /// Compute threads. CUDA uses one of these to drive the GPU.
     #[arg(long,default_value_t=16,value_parser=clap::value_parser!(u16).range(1..=256))]
     threads: u16,
     /// Auto tries CUDA when compiled in. On requires a usable NVIDIA device.
@@ -75,7 +91,8 @@ struct Options {
     device: usize,
     #[arg(long,default_value_t=Pin::Off,value_enum)]
     pin: Pin,
-    #[arg(long,default_value_t=120,value_parser=clap::value_parser!(u64).range(1..=31536000))]
+    /// Total search budget for this run, including warmup. Proof I/O and checks can add time.
+    #[arg(long,value_name="SECONDS",default_value_t=120,value_parser=clap::value_parser!(u64).range(1..=31536000))]
     time_limit: u64,
     #[arg(long, default_value_t = 500_000)]
     nodes: usize,
@@ -90,10 +107,24 @@ struct Options {
     /// Save a verified decomposition. Rank also saves a checked upper bound on timeout.
     #[arg(long)]
     witness: Option<PathBuf>,
+    /// Start a new search from a verified decomposition without linking dashboards.
     #[arg(long)]
     seed: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
     plateau_secs: u64,
+}
+#[derive(Args)]
+struct Experiment {
+    /// Experiment name in Visualis. Inherited on resume.
+    #[arg(long = "experiment", visible_alias = "name", value_name = "NAME")]
+    name: Option<String>,
+    /// Join a session by ID or title. A new title creates a session on first use.
+    #[arg(long, value_name = "NAME_OR_ID")]
+    session: Option<String>,
+    /// Continue the latest matching checkpoint or a specific experiment ID.
+    /// Recheck the best model, start new walks and restart the proof search.
+    #[arg(long, value_name="ID", num_args=0..=1, conflicts_with="seed")]
+    resume: Option<Option<String>>,
 }
 #[derive(Subcommand)]
 enum Action {
@@ -103,7 +134,14 @@ enum Action {
     Rank {
         #[command(flatten)]
         o: Options,
-        #[arg(long, default_value_t = 60)]
+        #[command(flatten)]
+        experiment: Experiment,
+        /// Constructive warmup within the time limit. Defaults to zero on resume.
+        #[arg(
+            long,
+            default_value_t = 60,
+            default_value_if("resume", clap::builder::ArgPredicate::IsPresent, "0")
+        )]
         warmup_secs: u64,
     },
     /// Decide whether the tensor rank is at most --cap
@@ -112,6 +150,9 @@ enum Action {
         o: Options,
         #[arg(long)]
         cap: usize,
+        #[command(flatten)]
+        experiment: Experiment,
+        /// Constructive warmup within the time limit.
         #[arg(long, default_value_t = 0)]
         warmup_secs: u64,
     },
@@ -301,25 +342,29 @@ impl Problem {
             "Open"
         };
         let mut out = self.report("UNKNOWN", cap, None, rule)?;
+        let v = self
+            .lock()
+            .activity
+            .best_model()
+            .filter(|v| v.len() < best.len())
+            .unwrap_or_else(|| best.to_vec());
+        validate_witness(&self.t, &self.meta, &v)?;
         if rank_mode && let Some(path) = &self.opt.witness {
-            let v = self
-                .lock()
-                .activity
-                .best_model()
-                .filter(|v| v.len() < best.len())
-                .unwrap_or_else(|| best.to_vec());
-            validate_witness(&self.t, &self.meta, &v)?;
             atomic(path, &serde_json::to_vec(&v)?, true)?;
             out["witness_rank"] = json!(v.len());
         }
+        self.lock().checkpoint = Some(v);
         Ok(out)
     }
-    fn run(&self, direct: Option<usize>, warm: u64) -> Result<Value> {
+    fn run(&self, direct: Option<usize>, warm: u64, restored: Option<&[Term]>) -> Result<Value> {
         let start = Instant::now();
         let n = self.opt.threads as usize;
         let backend = self.backend.as_ref();
         let activity = self.lock().activity.clone();
         let mut best = self.t.terms();
+        if let Some(model) = restored.filter(|model| model.len() <= best.len()) {
+            best = model.to_vec();
+        }
         if let Some(path) = &self.opt.seed {
             let seed: Vec<Term> = serde_json::from_slice(&fs::read(path)?)?;
             validate_witness(&self.t, &self.meta, &seed)?;
@@ -449,15 +494,28 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.field.require_binary()?;
     let cmd = cli.command;
-    let (o, cap, warm, task, check, rounds) = match cmd {
+    let (o, cap, warm, task, check, rounds, experiment) = match cmd {
         Action::Generate(g) => return g.run(),
-        Action::Rank { o, warmup_secs } => (o, None, warmup_secs, "rank", None, 0),
+        Action::Rank {
+            o,
+            warmup_secs,
+            experiment,
+        } => (o, None, warmup_secs, "rank", None, 0, Some(experiment)),
         Action::Solve {
             o,
             warmup_secs,
             cap,
-        } => (o, Some(cap), warmup_secs, "solve", None, 0),
-        Action::Bench { o, cap, rounds } => (o, Some(cap), 0, "ABAB", None, rounds),
+            experiment,
+        } => (
+            o,
+            Some(cap),
+            warmup_secs,
+            "solve",
+            None,
+            0,
+            Some(experiment),
+        ),
+        Action::Bench { o, cap, rounds } => (o, Some(cap), 0, "ABAB", None, rounds, None),
         Action::Verify {
             tensor,
             cap,
@@ -485,6 +543,7 @@ fn main() -> Result<()> {
             "verify",
             Some(cert),
             0,
+            None,
         ),
     };
     if check.is_none() {
@@ -537,6 +596,11 @@ fn main() -> Result<()> {
         t.dims.map(|n| n.to_string()).join("×"),
         cap.map_or("free".into(), |v| format!("≤ {v}"))
     );
+    let history = experiment
+        .as_ref()
+        .map(|request| resume::History::open(&t, &meta, cap, request, &title))
+        .transpose()?;
+    let title = history.as_ref().map_or(title.as_str(), |h| h.name.as_str());
     let n = o.threads as usize;
     let control = Control::install()?;
     let cpus = cpus(o.pin, n);
@@ -559,7 +623,7 @@ fn main() -> Result<()> {
     let pool = pool(n.saturating_sub(walk_workers).max(1), cpus.clone())?;
     let verifier = self::pool(n, cpus.clone())?;
     let until = Instant::now() + Duration::from_secs(o.time_limit);
-    let live = Live::new(&t, basis, n, &title, o.time_limit)?;
+    let live = Live::new(&t, basis, n, title, o.time_limit, history.as_ref())?;
     let p = Problem {
         t,
         meta,
@@ -574,12 +638,12 @@ fn main() -> Result<()> {
         until,
     };
     p.control.tick(&p.lock().summary())?;
-    let result = std::thread::scope(|scope| {
+    let mut result = std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let job = scope.spawn(|| -> Result<Value> {
             // Close the notification channel on any return, including unwind.
             let _notify = tx;
-            if p.control.interrupted.load(Relaxed) {
+            if history.is_none() && p.control.interrupted.load(Relaxed) {
                 return Ok(Value::Null);
             }
             if let Some(path) = check {
@@ -593,7 +657,7 @@ fn main() -> Result<()> {
             } else if rounds > 0 {
                 bench(&p, cap.unwrap(), rounds)
             } else {
-                p.run(cap, warm)
+                p.run(cap, warm, history.as_ref().and_then(resume::History::model))
             }
         });
         let mut next = Instant::now() + Duration::from_secs(5);
@@ -637,6 +701,9 @@ fn main() -> Result<()> {
         },
         "end",
     )?;
+    if let (Some(h), Ok(out)) = (&history, &mut result) {
+        h.finish(&mut p.lock(), p.opt.time_limit, out)?;
+    }
     if stopped {
         std::process::exit(75)
     }

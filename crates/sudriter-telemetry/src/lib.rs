@@ -62,7 +62,7 @@ pub struct View {
     pub epoch: Instant,
     sequence: std::sync::atomic::AtomicU64,
 }
-fn ident(id: &str) -> bool {
+pub fn ident(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
         && id
@@ -70,10 +70,59 @@ fn ident(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
 }
 impl View {
+    pub fn default_session() -> Result<Value> {
+        let id = env::var("A2_SESSION").unwrap_or_else(|_| "sudriter-development".into());
+        ensure!(ident(&id), "invalid session ID");
+        Ok(
+            json!({"id":id,"title":"Sudriter","group_id":"free-rank","group_title":"Binary tensor rank"}),
+        )
+    }
+
+    /// Resolve an explicit selector against the local spool without contacting the server.
+    pub fn find_session(selector: &str) -> Result<Option<Value>> {
+        let Some(root) = env::var_os("VISUALIS_SPOOL")
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+        else {
+            return Ok(None);
+        };
+        let mut matched = std::collections::BTreeMap::new();
+        for dir in fs::read_dir(root)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            let path = dir.path().join("definitions/00000001.json");
+            let Some(def) = fs::read(path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            else {
+                continue;
+            };
+            let prior = &def["session"];
+            let Some(id) = prior["id"].as_str().filter(|id| ident(id)) else {
+                continue;
+            };
+            if id == selector {
+                return Ok(Some(prior.clone()));
+            }
+            if prior["title"] == selector {
+                matched.insert(id.to_owned(), prior.clone());
+            }
+        }
+        ensure!(
+            matched.len() <= 1,
+            "ambiguous session title. Use --session with one of these IDs: {}",
+            matched.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+        Ok(matched.into_values().next())
+    }
+
     pub fn open(title: &str, mut desc: Value) -> Result<Self> {
         let id = uid()?;
-        let session = env::var("A2_SESSION").unwrap_or_else(|_| "sudriter-development".into());
-        ensure!(ident(&session), "bad session id");
+        if desc.get("session").is_none() {
+            desc["session"] = Self::default_session()?;
+        }
         let root = env::var_os("VISUALIS_SPOOL").context("configure VISUALIS_SPOOL")?;
         let dir = PathBuf::from(root).join(&id);
         for d in ["definitions", "pending"] {
@@ -92,7 +141,6 @@ impl View {
         desc["protocol_version"] = json!(1);
         desc["experiment_id"] = json!(id);
         desc["version"] = json!(1);
-        desc["session"] = json!({"id":session,"title":"Sudriter","group_id":"free-rank","group_title":"Binary tensor rank"});
         desc["title"] = json!(format!("{title} · {rev} · {}", &id[..6]));
         let v = Self {
             dir,

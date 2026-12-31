@@ -1,0 +1,314 @@
+//! Between runs we keep the verified mathematical frontier, never a partial
+//! refutation. Only a terminal run can become a continuation's predecessor.
+use super::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::env;
+use sudriter_telemetry::{View, ident};
+
+fn label(value: &str) -> Result<&str> {
+    let value = value.trim();
+    ensure!(
+        (1..=256).contains(&value.len()) && !value.chars().any(char::is_control),
+        "titles must contain 1 to 256 UTF-8 bytes with no control characters"
+    );
+    Ok(value)
+}
+
+fn label_id(kind: &str, name: &str) -> String {
+    let hash = format!("{:x}", Sha256::digest(name.as_bytes()));
+    format!("{kind}-{}", &hash[..32])
+}
+
+impl Experiment {
+    fn membership(&self) -> Result<Value> {
+        let mut session = View::default_session()?;
+        if let Some(selector) = &self.session {
+            let selector = label(selector)?;
+            if let Some(prior) = View::find_session(selector)? {
+                session["id"] = prior["id"].clone();
+                session["title"] = prior["title"].clone();
+                if let Some(count) = prior.get("planned_trials") {
+                    session["planned_trials"] = count.clone();
+                }
+            } else if selector != session["id"] && selector != session["title"] {
+                // Stable across concurrent first launches, including offline launches.
+                ensure!(
+                    !selector
+                        .strip_prefix("session-")
+                        .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit())),
+                    "unknown session ID. Use the original local spool or a new title"
+                );
+                session["id"] = json!(label_id("session", selector));
+                session["title"] = json!(selector);
+            }
+            if let Ok(assigned) = env::var("A2_SESSION") {
+                ensure!(
+                    assigned == session["id"],
+                    "--session conflicts with A2_SESSION"
+                );
+            }
+        }
+        if let Some(name) = &self.name {
+            let name = label(name)?;
+            session["group_id"] = json!(label_id("group", name));
+            session["group_title"] = json!(name);
+        }
+        Ok(session)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Totals {
+    budget_s: u64,
+    wall_ms: f64,
+    flips: u64,
+    gpu_flips: u64,
+    lifts: u64,
+    attempts: [u64; 3],
+    histogram: [u64; 32],
+}
+
+#[derive(Deserialize, Serialize)]
+struct Checkpoint {
+    id: String,
+    work_id: String,
+    name: String,
+    session: Value,
+    visualis: bool,
+    model: Vec<Term>,
+    lower: usize,
+    totals: Totals,
+}
+
+pub struct History {
+    pub name: String,
+    dir: PathBuf,
+    work_id: String,
+    session: Value,
+    parent: Option<Checkpoint>,
+}
+
+fn check_bounds(t: &TensorF2, meta: &Value, saved: &Checkpoint) -> Result<()> {
+    ensure!(
+        saved.model.len() <= t.bits.len(),
+        "oversized checkpoint model"
+    );
+    validate_witness(t, meta, &saved.model).context("invalid checkpoint decomposition")?;
+    let lower = saved.lower;
+    ensure!(lower <= saved.model.len(), "inconsistent checkpoint bounds");
+    // Open runs report only flattening and checked uniform capacity bounds.
+    // Rebuild the latter independently. An integer read from disk is not a proof.
+    if lower > t.ranks().into_iter().max().unwrap() {
+        let checked = t.dims.iter().enumerate().any(|(axis, &n)| {
+            n <= 10
+                && sudriter_cert::verify(
+                    t,
+                    lower - 1,
+                    &Step::Dual(axis as u8, (1..1 << n).map(|h| (h, 1)).collect()),
+                )
+                .is_ok()
+        });
+        ensure!(checked, "invalid checkpoint lower bound");
+    }
+    Ok(())
+}
+
+impl History {
+    fn latest(&self, session: Option<&str>) -> PathBuf {
+        self.dir.join(format!(
+            "latest-{}-{}",
+            session.unwrap_or_default(),
+            self.work_id
+        ))
+    }
+
+    pub fn open(
+        t: &TensorF2,
+        meta: &Value,
+        cap: Option<usize>,
+        experiment: &Experiment,
+        fallback: &str,
+    ) -> Result<Self> {
+        // Tensor serialization includes the field, shape and all coefficients.
+        // None identifies rank, Some(r) identifies solve with exactly cap r.
+        let key = Sha256::digest(serde_json::to_vec(&("sudriter-v1", t, cap))?);
+        let name = label(experiment.name.as_deref().unwrap_or(fallback))?;
+        let mut history = Self {
+            name: name.to_owned(),
+            dir: env::var_os("SUDRITER_STATE_DIR")
+                .map_or_else(|| ".sudriter".into(), PathBuf::from),
+            work_id: format!("{key:x}"),
+            session: experiment.membership()?,
+            parent: None,
+        };
+        let Some(request) = &experiment.resume else {
+            return Ok(history);
+        };
+        let scoped = experiment.session.is_some() || env::var_os("A2_SESSION").is_some();
+        let session = if scoped {
+            history.session["id"].as_str()
+        } else {
+            None
+        };
+        let id = match request {
+            Some(id) => id.clone(),
+            None => fs::read_to_string(history.latest(session)).with_context(|| format!(
+                "no checkpoint for this tensor, command, cap and session in {}. Start the first run without --resume",
+                history.dir.display()
+            ))?,
+        };
+        ensure!(
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected the full Sudriter checkpoint ID"
+        );
+        if request.is_none() {
+            ensure!(
+                !history.dir.join(format!("{id}.resolved")).exists(),
+                "the last matching search has already been resolved"
+            );
+        }
+        let path = history.dir.join(format!("{id}.json"));
+        let saved: Checkpoint = serde_json::from_slice(
+            &fs::read(&path)
+                .with_context(|| format!("cannot read checkpoint {}", path.display()))?,
+        )?;
+        ensure!(
+            saved.id == id && saved.work_id == history.work_id,
+            "checkpoint does not match the tensor, command or cap"
+        );
+        let prior = saved.session["id"]
+            .as_str()
+            .context("missing checkpoint session")?;
+        ensure!(
+            ident(prior) && session.is_none_or(|id| id == prior),
+            "cannot change session on resume"
+        );
+        ensure!(
+            experiment.name.is_none() || history.session["group_id"] == saved.session["group_id"],
+            "cannot change the experiment group on resume"
+        );
+        history.session.clone_from(&saved.session);
+        history.name = label(&saved.name)?.to_owned();
+        let spool = env::var_os("VISUALIS_SPOOL");
+        ensure!(
+            saved.visualis == spool.is_some(),
+            "keep the same VISUALIS_SPOOL setting on resume"
+        );
+        if let Some(root) = spool {
+            let path = PathBuf::from(root)
+                .join(&id)
+                .join("definitions/00000001.json");
+            let def: Value = serde_json::from_slice(
+                &fs::read(path).context("missing predecessor definition in VISUALIS_SPOOL")?,
+            )?;
+            ensure!(
+                def["experiment_id"] == id
+                    && def["session"] == saved.session
+                    && def["run"]["work_id"] == saved.work_id,
+                "predecessor definition mismatch"
+            );
+        }
+        check_bounds(t, meta, &saved)?;
+        history.parent = Some(saved);
+        Ok(history)
+    }
+
+    pub fn annotate(&self, def: &mut Value) {
+        def["session"] = self.session.clone();
+        def["run"]["work_id"] = json!(self.work_id);
+        if let Some(parent) = &self.parent {
+            def["continuation"] = json!({"from":parent.id, "elapsed":["wall"]});
+        }
+    }
+
+    pub fn model(&self) -> Option<&[Term]> {
+        self.parent.as_ref().map(|p| p.model.as_slice())
+    }
+
+    pub fn restore(&self, live: &mut Live) -> Result<()> {
+        let Some(parent) = &self.parent else {
+            return Ok(());
+        };
+        live.lower = live.lower.max(parent.lower);
+        live.upper = Some(parent.model.len());
+        let a = Activity::with_walk_salt(u64::from_str_radix(&live.id[..16], 16)?);
+        // Accumulate only work counters. Rates and GPU activation are local.
+        let prev = &parent.totals;
+        a.lifts.store(prev.lifts, Relaxed);
+        for (counter, value) in [&a.full, &a.residuals, &a.quotients]
+            .into_iter()
+            .zip(prev.attempts)
+        {
+            counter.store(value, Relaxed);
+        }
+        for (counter, value) in a.histogram.iter().zip(prev.histogram) {
+            counter.store(value, Relaxed);
+        }
+        live.activity = Arc::new(a);
+        eprintln!(
+            "Resumed {} at bounds {}..{}",
+            parent.id,
+            live.lower,
+            parent.model.len()
+        );
+        Ok(())
+    }
+
+    pub fn finish(&self, live: &mut Live, budget_s: u64, out: &mut Value) -> Result<()> {
+        let a = &live.activity;
+        let mut totals = Totals {
+            budget_s,
+            wall_ms: ms(live.started),
+            flips: a.flips.load(Relaxed),
+            gpu_flips: a.gpu_flips.load(Relaxed),
+            lifts: a.lifts.load(Relaxed),
+            attempts: [&a.full, &a.residuals, &a.quotients].map(|x| x.load(Relaxed)),
+            histogram: a.histogram.each_ref().map(|x| x.load(Relaxed)),
+        };
+        if let Some(parent) = &self.parent {
+            let prev = &parent.totals;
+            totals.budget_s = totals.budget_s.saturating_add(prev.budget_s);
+            totals.wall_ms += prev.wall_ms;
+            totals.flips = totals.flips.saturating_add(prev.flips);
+            totals.gpu_flips = totals.gpu_flips.saturating_add(prev.gpu_flips);
+            out["resumed_from"] = json!(parent.id);
+        }
+        out["experiment_id"] = json!(live.id);
+        out["name"] = json!(self.name);
+        out["session_id"] = self.session["id"].clone();
+        out["cumulative"] = json!(&totals);
+        if let Some(model) = live.checkpoint.take() {
+            let saved = Checkpoint {
+                id: live.id.clone(),
+                work_id: self.work_id.clone(),
+                name: self.name.clone(),
+                session: self.session.clone(),
+                visualis: live.view.is_some(),
+                model,
+                lower: live.current_lower(),
+                totals,
+            };
+            fs::create_dir_all(&self.dir)?;
+            let path = self.dir.join(format!("{}.json", saved.id));
+            atomic(&path, &serde_json::to_vec(&saved)?, false)?;
+            atomic(
+                &self.latest(self.session["id"].as_str()),
+                saved.id.as_bytes(),
+                true,
+            )?;
+            atomic(&self.latest(None), saved.id.as_bytes(), true)?;
+            eprintln!(
+                "Checkpoint {} (continue with --resume {})",
+                path.display(),
+                saved.id
+            );
+            out["checkpoint"] = json!(path);
+        } else if let Some(parent) = &self.parent {
+            // An explicit ID may still fork the historical checkpoint.
+            let marker = self.dir.join(format!("{}.resolved", parent.id));
+            atomic(&marker, live.id.as_bytes(), true)?;
+        }
+        Ok(())
+    }
+}

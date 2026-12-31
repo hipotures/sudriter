@@ -2,7 +2,9 @@ use super::*;
 use sudriter_core::Counters;
 use sudriter_telemetry::{CUTS, View, timestamp};
 pub struct Live {
+    pub id: String,
     pub view: Option<View>,
+    pub checkpoint: Option<Vec<Term>>,
     pub shape: String,
     pub basis: String,
     pub nnz: u32,
@@ -34,16 +36,26 @@ impl Live {
         threads: usize,
         title: &str,
         secs: u64,
+        history: Option<&resume::History>,
     ) -> Result<Self> {
         let view = if std::env::var_os("VISUALIS_SPOOL").is_some() {
-            Some(View::open(title, sudriter_telemetry::definition(5, secs))?)
+            let mut def = sudriter_telemetry::definition(5, secs);
+            if let Some(h) = history {
+                h.annotate(&mut def);
+            }
+            Some(View::open(title, def)?)
         } else {
             None
         };
         let [a, b, c] = t.dims;
         let lower = t.ranks().into_iter().max().unwrap();
-        Ok(Self {
+        let mut live = Self {
+            id: match &view {
+                Some(v) => v.id.clone(),
+                None => sudriter_telemetry::uid()?,
+            },
             view,
+            checkpoint: None,
             shape: format!("{a}×{b}×{c}"),
             basis,
             nnz: t.bits.iter().map(|x| x.count_ones()).sum(),
@@ -67,7 +79,12 @@ impl Live {
             prev_gpu_flips: 0,
             reported: 0,
             prev: Instant::now(),
-        })
+        };
+        if let Some(h) = history {
+            h.restore(&mut live)?;
+            live.previous_lower = live.lower;
+        }
+        Ok(live)
     }
     pub fn best(&self) -> Option<usize> {
         match self.activity.best.load(Relaxed) {
