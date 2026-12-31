@@ -12,6 +12,7 @@ pub struct Live {
     pub target: Option<usize>,
     pub upper: Option<usize>,
     pub lower: usize,
+    previous_lower: usize,
     pub raw: Option<usize>,
     pub bytes: Option<usize>,
     pub solve: Option<f64>,
@@ -22,6 +23,7 @@ pub struct Live {
     pub verified: bool,
     pub checked_cells: usize,
     prev_flips: u64,
+    prev_gpu_flips: u64,
     reported: usize,
     prev: Instant,
 }
@@ -39,6 +41,7 @@ impl Live {
             None
         };
         let [a, b, c] = t.dims;
+        let lower = t.ranks().into_iter().max().unwrap();
         Ok(Self {
             view,
             shape: format!("{a}×{b}×{c}"),
@@ -49,7 +52,8 @@ impl Live {
             phase: "BOUNDARY_RACE",
             target: None,
             upper: None,
-            lower: t.ranks().into_iter().max().unwrap(),
+            lower,
+            previous_lower: lower,
             raw: None,
             bytes: None,
             solve: None,
@@ -60,6 +64,7 @@ impl Live {
             verified: false,
             checked_cells: 0,
             prev_flips: 0,
+            prev_gpu_flips: 0,
             reported: 0,
             prev: Instant::now(),
         })
@@ -80,27 +85,51 @@ impl Live {
     pub fn summary(&self) -> Value {
         json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.best(),"lower":self.current_lower(),"cells":self.stats.cells.load(Relaxed),"verified":self.verified,"wall_s":self.started.elapsed().as_secs_f64()})
     }
+
+    // Keep the mathematical conclusion separate from the reason work stopped.
+    fn decision(&self, best: Option<usize>, lower: usize) -> Value {
+        let (verdict, stage) = match self.phase {
+            "TIME LIMIT" => ("UNKNOWN", "TIMEOUT"),
+            "UNKNOWN" => ("UNKNOWN", "DONE"),
+            "STOPPED" | "FAILED" => ("UNKNOWN", self.phase),
+            "BOUNDARY_RACE" => ("OPEN", "RACE"),
+            "EMIT_CERT" => ("OPEN", "EMIT"),
+            "VERIFIED" => ("OK", "CHECKED"),
+            "EXACT" | "SAT" | "UNSAT" => (self.phase, "CHECKED"),
+            "DONE" => ("OK", "DONE"),
+            _ => ("OPEN", self.phase),
+        };
+        json!({"gap":best.and_then(|r| r.checked_sub(lower)), "verdict":verdict, "stage":stage})
+    }
     pub fn publish(&mut self, status: &str, event: &str) -> Result<()> {
         let Some(v) = &self.view else { return Ok(()) };
         let c = &self.stats;
         let a = &self.activity;
+        let gpu = a.gpu_flips.load(Relaxed);
         let f = a.flips.load(Relaxed);
-        let rate =
-            f.saturating_sub(self.prev_flips) as f64 / self.prev.elapsed().as_secs_f64().max(1e-8);
-        self.prev = Instant::now();
+        let now = Instant::now();
+        let seconds = (now - self.prev).as_secs_f64().max(1e-8);
+        let delta = f.saturating_sub(self.prev_flips);
+        let gpu_delta = gpu.saturating_sub(self.prev_gpu_flips);
+        let rate = delta as f64 / seconds;
+        self.prev = now;
         self.prev_flips = f;
+        self.prev_gpu_flips = gpu;
         let descent = a.descent.lock().unwrap();
         let mut history: Vec<Value> = descent[self.reported..].iter().map(|(instant,rank)| {
             json!({"wall":instant.saturating_duration_since(self.started).as_secs_f64(),
-                "best":rank, "lower":self.current_lower(), "warmup_end":null,"sat_hit":null,"unsat_proven":null})
+                "best":rank, "lower":self.previous_lower, "warmup_end":null,"sat_hit":null,"unsat_proven":null})
         }).collect();
         self.reported = descent.len();
         let best = self.best();
+        let lower = self.current_lower();
+        self.previous_lower = lower;
         let wall = self.started.elapsed().as_secs_f64();
         drop(descent);
         let total = c.ns.iter().map(|x| x.load(Relaxed)).sum::<u64>();
         let mut row = json!({"time":timestamp(),"shape":self.shape,"basis":self.basis,"nnz":self.nnz,"phase":self.phase,"target":self.target,
- "best":best,"lower":self.current_lower(),"wall":self.started.elapsed().as_secs_f64(),"threads":self.threads,"gpu":if a.gpu_batches.load(Relaxed)>0{"on"}else{"off"},"check":if self.verified{"OK"}else if status=="running"{"pending"}else{"unproved"},
+ "best":best,"lower":lower,"wall":wall,"threads":self.threads,"gpu":if a.gpu_batches.load(Relaxed)>0{"on"}else{"off"},
+ "check":if self.verified{"OK"}else if status=="running"{"pending"}else{"unproved"},
  "raw":self.raw.map(|x|x as f64/1000.),"zstd":self.bytes.map(|x|x as f64/1000.),"solve_ms":self.solve,"verify_ms":self.verify,
  "event":event,"lifts":a.lifts.load(Relaxed),"flip_rate":rate});
         for k in ["warmup_end", "sat_hit", "unsat_proven"] {
@@ -133,8 +162,15 @@ impl Live {
  "emit_rate":self.bytes.zip(self.emit).filter(|x|x.1>0.).map(|(x,y)|x as f64/(1000.*y)),
  "verify_rate":self.verify.filter(|x|*x>0.&&self.checked_cells>0).map(|x|1000.*self.checked_cells as f64/x),
  "lean":option_env!("SUDRITER_LEAN_PERCENT").and_then(|v|v.parse::<f64>().ok())});
-        history.push(json!({"wall":wall, "best":best,"lower":self.current_lower(),
+        history.push(json!({"wall":wall, "best":best,"lower":lower,
             "warmup_end":row["warmup_end"],"sat_hit":row["sat_hit"],"unsat_proven":row["unsat_proven"]}));
-        v.sample(status,json!({"history":history,"progress":[row],"rules":rules,"targets":targets,"histogram":hist,"proof":[proof]}))
+        let walks = json!({"wall":wall,"lifts":row["lifts"],
+            "cpu":(f > gpu).then(||delta.saturating_sub(gpu_delta) as f64/1e6/seconds),
+            "cuda":(gpu > 0).then(||gpu_delta as f64/1e6/seconds)});
+        v.sample(
+            status,
+            json!({"history":history,"progress":[row],"rules":rules,"targets":targets,
+            "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]}),
+        )
     }
 }

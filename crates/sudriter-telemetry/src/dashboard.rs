@@ -1,18 +1,12 @@
 //! Dataset declarations double as a type contract for the dashboard.
 use super::*;
 const KPI: &[(&str, &str)] = &[
-    ("shape", "Shape"),
-    ("nnz", "Nonzero"),
-    ("basis", "Basis"),
-    ("phase", "Phase"),
-    ("target", "Target"),
-    ("best", "Upper"),
+    ("best", "Best"),
     ("lower", "Lower"),
-    ("wall", "Seconds"),
-    ("threads", "Workers"),
-    ("gpu", "GPU"),
-    ("zstd", "Proof kB"),
-    ("check", "Verified"),
+    ("gap", "Gap"),
+    ("target", "Target"),
+    ("verdict", "Verdict"),
+    ("stage", "Stage"),
 ];
 fn dataset(id: &str, mode: &str, fields: &str) -> Value {
     let dimensions = fields
@@ -21,9 +15,11 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             let ty = match name {
                 "time" => "time",
                 "shape" | "basis" | "phase" | "gpu" | "check" | "event" | "kind" | "rule"
-                | "residual_rank" => "string",
+                | "verdict" | "stage" | "residual_rank" => "string",
                 "wall" | "solve_ms" | "verify_ms" | "raw" | "zstd" | "share" | "yield_sec"
-                | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean" => "number",
+                | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean" | "cpu" | "cuda" => {
+                    "number"
+                }
                 _ => "integer",
             };
             let mut d = json!({"id":name,"type":ty});
@@ -42,6 +38,9 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             if matches!(
                 name,
                 "warmup_end"
+                    | "gap"
+                    | "cpu"
+                    | "cuda"
                     | "sat_hit"
                     | "unsat_proven"
                     | "ratio"
@@ -66,6 +65,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "share" | "lean" => "%",
                 "yield_sec" => "cuts/s",
                 "flip_rate" => "flips/s",
+                "cpu" | "cuda" => "M/s",
                 "verify_rate" => "cells/s",
                 "emit_rate" => "MB/s",
                 _ => "",
@@ -116,7 +116,7 @@ fn chart(
         if id == "bounds" && !marker {
             s["step"] = json!("end")
         }
-        if !right.is_empty() && i > 0 {
+        if !right.is_empty() && i + 1 == ys.len() {
             s["yAxisIndex"] = json!(1)
         }
         series.push(s)
@@ -136,14 +136,20 @@ fn chart(
     json!({"id":id,"title":title,"kind":"chart","datasets":[data],"option":{"xAxis":axis,"yAxis":axes,"series":series}})
 }
 pub fn definition(cadence: u64, seconds: u64) -> Value {
-    let mut widgets:Vec<_>=KPI.iter().map(|&(field,title)|json!({"id":field,"kind":"kpi","title":title,"datasets":["progress"],"field":field,"reduce":"last"})).collect();
+    let mut widgets: Vec<_> = KPI.iter().map(|&(field,title)| {
+        let data = match field {
+            "gap" | "verdict" | "stage" => "decision",
+            _ => "progress",
+        };
+        json!({"id":field,"kind":"kpi","title":title,"datasets":[data],"field":field,"reduce":"last"})
+    }).collect();
     let mut fields = vec!["open"];
     fields.extend(CUTS);
     widgets.extend([
- chart("bounds","Verified bounds and phase events","history","wall","Rank","",&["best","lower","warmup_end","sat_hit","unsat_proven"]),
+ chart("bounds","Best verified decomposition and proven lower bound","history","wall","Rank","",&["best","lower","warmup_end","sat_hit","unsat_proven"]),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),
  chart("cost","Inclusive rule time and yield","rules","rule","Share %","Cuts/s",&["share","yield_sec"]),
- chart("walk","CPU portfolio and lifts","progress","wall","Flips/s","Lifts",&["flip_rate","lifts"]),
+ chart("walk","Flip rate and cumulative lifts","walks","wall","M flips/s","Lifts",&["cpu","cuda","lifts"]),
  chart("hist","Best residual rank per lift","histogram","residual_rank","Lifts","",&["hits"]),
  chart("sizes","Certificate transport","progress","wall","kB","",&["raw","zstd"]),
  chart("timing","Search and checking time","progress","wall","ms","",&["solve_ms","verify_ms"]),
@@ -155,13 +161,15 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     if seconds > 0 {
         run["budget_s"] = json!(seconds)
     }
-    json!({"run":run,"description":"Unrestricted binary rank. Only validated improvements lower the upper bound. Rule shares are normalized inclusive invocation time. Open includes pending cells. Lean coverage counts rule files with checked theorems, not binary verification.",
+    json!({"run":run,"description":"Best is the length of the shortest verified decomposition. Lower is the proven rank bound. Gap is their difference. EXACT means the bounds meet. SAT and UNSAT decide only the requested target. A timeout leaves the target unresolved. Flip rates use elapsed time between samples. Rule shares use inclusive invocation time. Open includes pending cells. Lean coverage counts rule files with checked theorems.",
  "datasets":[dataset("progress","append",&format!("time shape nnz basis phase event target best lower wall threads gpu raw zstd check solve_ms verify_ms flip_rate lifts warmup_end sat_hit unsat_proven {}",fields.join(" "))),
  dataset("history","append","wall best lower warmup_end sat_hit unsat_proven"),
+ dataset("decision","snapshot","gap verdict stage"),
+ dataset("walks","append","wall cpu cuda lifts"),
  dataset("rules","snapshot","rule calls hits share yield_sec"),dataset("histogram","snapshot","residual_rank hits"),
  dataset("proof","snapshot","ratio emit_rate verify_rate lean"),dataset("targets","snapshot","kind attempts")],
  "widgets":widgets,"layout":[{"title":"Sudriter","panels":[
- {"title":"Live boundary","columns":4,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
+ {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
  {"title":"Convergence","columns":1,"widgets":["bounds"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},
  {"title":"Rule efficiency","columns":2,"widgets":["cost","breakdown"]},
