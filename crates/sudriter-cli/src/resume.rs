@@ -85,6 +85,7 @@ struct Checkpoint {
 
 pub struct History {
     pub name: String,
+    pub completed: Option<Value>,
     dir: PathBuf,
     work_id: String,
     session: Value,
@@ -138,6 +139,7 @@ impl History {
         let name = label(experiment.name.as_deref().unwrap_or(fallback))?;
         let mut history = Self {
             name: name.to_owned(),
+            completed: None,
             dir: env::var_os("SUDRITER_STATE_DIR")
                 .map_or_else(|| ".sudriter".into(), PathBuf::from),
             work_id: format!("{key:x}"),
@@ -155,24 +157,48 @@ impl History {
         };
         let id = match request {
             Some(id) => id.clone(),
-            None => fs::read_to_string(history.latest(session)).with_context(|| format!(
-                "no checkpoint for this tensor, command, cap and session in {}. Start the first run without --resume",
-                history.dir.display()
-            ))?,
+            None => match fs::read_to_string(history.latest(session)) {
+                Ok(id) => id,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+                    "No unfinished search or saved result for this tensor, command, cap and session in {}. Older completed runs have no checkpoint. Start the first run without --resume only if you want a new search.",
+                    history.dir.display()
+                ),
+                Err(e) => return Err(e).context("cannot read the local search index"),
+            },
         };
         ensure!(
             id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "expected the full Sudriter checkpoint ID"
         );
-        if request.is_none() {
-            ensure!(
-                !history.dir.join(format!("{id}.resolved")).exists(),
-                "the last matching search has already been resolved"
+        let marker = history.dir.join(format!("{id}.resolved"));
+        let path = history.dir.join(format!("{id}.json"));
+        if marker.try_exists()? && (request.is_none() || !path.try_exists()?) {
+            // A receipt is only a UI hint. Never import it as a proof or a bound.
+            let data = fs::read(marker)?;
+            if let Ok(receipt) = serde_json::from_slice::<Value>(&data) {
+                ensure!(
+                    receipt["work_id"] == history.work_id
+                        && receipt["experiment_id"] == id
+                        && session.is_none_or(|s| receipt["session_id"] == s),
+                    "saved result does not match the requested search"
+                );
+                history.completed = Some(receipt);
+                return Ok(history);
+            }
+            bail!(
+                "The last matching search has already been resolved. There is nothing to resume."
             );
         }
-        let path = history.dir.join(format!("{id}.json"));
-        let bytes = fs::read(&path)
-            .with_context(|| format!("cannot read checkpoint {}", path.display()))?;
+        let bytes = match fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+                "No local checkpoint for {id} in {}. Only unfinished searches can be resumed.",
+                history.dir.display()
+            ),
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot read checkpoint {}", path.display()));
+            }
+        };
         let mut saved: Checkpoint = serde_json::from_slice(&bytes)?;
         ensure!(
             saved.id == id && saved.work_id == history.work_id,
@@ -322,6 +348,7 @@ impl History {
         out["session_id"] = self.session["id"].clone();
         out["cumulative"] = json!(&totals);
         out["cumulative"]["cpu_flips"] = json!(flips.cpu);
+        fs::create_dir_all(&self.dir)?;
         if let Some(model) = live.checkpoint.take() {
             let saved = Checkpoint {
                 id: live.id.clone(),
@@ -333,26 +360,30 @@ impl History {
                 lower: live.current_lower(),
                 totals,
             };
-            fs::create_dir_all(&self.dir)?;
             let path = self.dir.join(format!("{}.json", saved.id));
             atomic(&path, &serde_json::to_vec(&saved)?, false)?;
-            atomic(
-                &self.latest(self.session["id"].as_str()),
-                saved.id.as_bytes(),
-                true,
-            )?;
-            atomic(&self.latest(None), saved.id.as_bytes(), true)?;
             eprintln!(
                 "Checkpoint {} (continue with --resume {})",
                 path.display(),
                 saved.id
             );
             out["checkpoint"] = json!(path);
-        } else if let Some(parent) = &self.parent {
-            // An explicit ID may still fork the historical checkpoint.
-            let marker = self.dir.join(format!("{}.resolved", parent.id));
-            atomic(&marker, live.id.as_bytes(), true)?;
+        } else if matches!(out["verdict"].as_str(), Some("EXACT" | "SAT" | "UNSAT")) {
+            let receipt = json!({"experiment_id":live.id,"session_id":self.session["id"],
+                "work_id":self.work_id,"prior_verdict":out["verdict"],"prior_rank":out["rank"],
+                "prior_cap":out["cap"]});
+            let marker = self.dir.join(format!("{}.resolved", live.id));
+            atomic(&marker, &serde_json::to_vec(&receipt)?, false)?;
+        } else {
+            return Ok(());
         }
+        // Keep older checkpoint IDs valid as explicit branches.
+        atomic(
+            &self.latest(self.session["id"].as_str()),
+            live.id.as_bytes(),
+            true,
+        )?;
+        atomic(&self.latest(None), live.id.as_bytes(), true)?;
         Ok(())
     }
 }

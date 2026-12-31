@@ -39,7 +39,8 @@ Resume an unfinished search (rank or solve only)
   sudriter rank input.json --resume
   sudriter solve input.json --cap 20 --resume ID --time-limit 120
   Start without --resume. On timeout, Sudriter saves a checkpoint in
-  .sudriter/. Omit ID to resume the latest match with an additional budget."#
+  .sudriter/. Omit ID to resume the latest match with an additional budget.
+  A finished search prints its saved result and performs no more work."#
 )]
 struct Cli {
     /// Arithmetic field (currently F2 only)
@@ -596,6 +597,23 @@ fn main() -> Result<()> {
         .as_ref()
         .map(|request| resume::History::open(&t, &meta, cap, request, &title))
         .transpose()?;
+    if let Some(receipt) = history.as_ref().and_then(|h| h.completed.as_ref()) {
+        let rank = receipt["prior_rank"]
+            .as_u64()
+            .map(|r| format!(", rank {r}"))
+            .unwrap_or_default();
+        eprintln!(
+            "Already finished ({}{}, cap {}). Nothing to resume. No new search started.",
+            receipt["prior_verdict"].as_str().unwrap_or("unknown"),
+            rank,
+            receipt["prior_cap"]
+        );
+        println!(
+            "{}",
+            json!({"status":"already_resolved","previous":receipt})
+        );
+        return Ok(());
+    }
     let title = history.as_ref().map_or(title.as_str(), |h| h.name.as_str());
     let n = o.threads as usize;
     let control = Control::install()?;

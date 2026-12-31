@@ -594,6 +594,32 @@ fn rank_resume_rechecks_bounds_and_continues_one_session() {
 }
 
 #[test]
+fn resolved_rank_is_a_noop_on_resume() {
+    let dir = sandbox();
+    let tensor = sudriter_core::generate::mm(2, 2, 2).unwrap();
+    fs::write(dir.join("input.json"), serde_json::to_vec(&tensor).unwrap()).unwrap();
+    let initial = success(&mut segment(
+        &dir,
+        &["rank", "input.json", "--warmup-secs", "0"],
+    ));
+    assert_eq!(initial["verdict"], "EXACT");
+    let id = initial["experiment_id"].as_str().unwrap();
+    let samples = || fs::read_dir(dir.join("spool")).unwrap().count();
+    let before = samples();
+    for args in [
+        vec!["rank", "input.json", "--resume"],
+        vec!["rank", "input.json", "--resume", id],
+    ] {
+        let out = success(&mut segment(&dir, &args));
+        assert_eq!(out["status"], "already_resolved");
+        assert_eq!(out["previous"]["prior_verdict"], "EXACT");
+        assert_eq!(out["previous"]["prior_rank"], 7);
+        assert_eq!(out["previous"]["experiment_id"], id);
+        assert_eq!(samples(), before);
+    }
+}
+
+#[test]
 fn explicit_solve_resume_after_stop_checks_cap_and_inherits_session() {
     let dir = sandbox();
     let tensor = sudriter_core::generate::mm(2, 2, 2).unwrap();
@@ -627,10 +653,10 @@ fn explicit_solve_resume_after_stop_checks_cap_and_inherits_session() {
     assert_eq!(def["session"]["id"], "segment-contract");
     assert_eq!(def["continuation"]["from"], id);
     validate_spool(&child);
-    rejected(
-        segment(&dir, &solve).arg("--resume"),
-        "already been resolved",
-    );
+    let done = success(segment(&dir, &solve).arg("--resume"));
+    assert_eq!(done["status"], "already_resolved");
+    assert_eq!(done["previous"]["prior_verdict"], "UNSAT");
+    assert_eq!(done["previous"]["prior_cap"], 6);
 }
 
 #[test]
