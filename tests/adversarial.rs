@@ -1,7 +1,7 @@
 use std::time::Duration;
 use sudriter_cert::{encode, verify, verify_bytes};
 use sudriter_core::{bitops::*, rules::*, *};
-use sudriter_search::{Activity, ConstructiveBackend, CudaHook, Request, check_entries};
+use sudriter_search::{Activity, ConstructiveBackend, Request, check_entries};
 
 fn b() -> Budget {
     Budget::new(20000, Duration::from_secs(3))
@@ -70,6 +70,7 @@ fn wide_and_simd() {
             plateau: Duration::ZERO,
             activity: &act,
         })
+        .unwrap()
         .unwrap();
     assert!(check_entries(&wide, &v));
 }
@@ -170,7 +171,7 @@ fn guards_and_lift() {
     assert_eq!(s.ranks(), [4; 3]);
     s.reset(diagonal(5), 6);
     assert_eq!(s.ranks(), [5; 3]);
-    assert!(!CudaHook.available());
+    assert_eq!(sudriter_search::Cpu.device(), None);
     assert!(!matches!(
         evaluate(&weights_1c::Weights1C, &diagonal(2), 5),
         RuleOutcome::Excluded(_)
@@ -203,6 +204,33 @@ fn partial_capacity_bound_is_checked_on_the_original_axes() {
         assert_eq!(node.checked_capacity_lower(), None);
     }
 }
+
+#[test]
+fn open_decision_keeps_the_partial_bound_without_claiming_a_proof() {
+    struct NoCandidate;
+    impl ConstructiveBackend for NoCandidate {
+        fn search(&self, _: Request<'_>) -> anyhow::Result<Option<Vec<Term>>> {
+            Ok(None)
+        }
+    }
+    let t = generate::mm(4, 3, 3).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let race = sudriter_search::Race {
+        pool: &pool,
+        backend: &NoCandidate,
+        workers: 1,
+        budget: b(),
+        activity: &Activity::default(),
+    };
+    assert!(matches!(race.run(&t, 28, None).unwrap(), RuleOutcome::Open));
+    let order = std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(race.budget.stats.root_lower.load(order), 18);
+    assert!(!race.budget.stop.load(order));
+}
+
 #[test]
 fn dual_mutation() {
     let t = diagonal(3);
@@ -325,11 +353,8 @@ fn backend_models_are_untrusted() {
     use sudriter_search::Race;
     struct Mock;
     impl ConstructiveBackend for Mock {
-        fn available(&self) -> bool {
-            true
-        }
-        fn search(&self, _: Request<'_>) -> Option<Vec<Term>> {
-            Some(vec![[1, 1, 1]])
+        fn search(&self, _: Request<'_>) -> anyhow::Result<Option<Vec<Term>>> {
+            Ok(Some(vec![[1, 1, 1]]))
         }
     }
     let input = diagonal(3);
@@ -345,9 +370,11 @@ fn backend_models_are_untrusted() {
         budget: b(),
         activity: &activity,
     };
-    assert!(race.backend.available());
-    assert_eq!(race.warmup(&input, None, Duration::ZERO), input.terms());
-    let RuleOutcome::Excluded(p) = race.run(&input, 2, None) else {
+    assert_eq!(
+        race.warmup(&input, None, Duration::ZERO).unwrap(),
+        input.terms()
+    );
+    let RuleOutcome::Excluded(p) = race.run(&input, 2, None).unwrap() else {
         panic!()
     };
     verify(&input, 2, &p).unwrap();
@@ -358,8 +385,33 @@ fn backend_models_are_untrusted() {
         backend: &sudriter_search::Cpu,
         ..race
     };
-    assert!(matches!(race.run(&input,3,None),RuleOutcome::Model(v) if check_entries(&input,&v)));
+    assert!(
+        matches!(race.run(&input,3,None).unwrap(),RuleOutcome::Model(v) if check_entries(&input,&v))
+    );
     assert!(race.budget.stop.load(std::sync::atomic::Ordering::Relaxed));
     use sudriter_sat::{Disabled, LeafBackend};
     assert!(Disabled.candidate(&input, 3).is_none());
+}
+
+#[test]
+fn backend_failure_cancels_the_race() {
+    struct Fault;
+    impl ConstructiveBackend for Fault {
+        fn search(&self, _: Request<'_>) -> anyhow::Result<Option<Vec<Term>>> {
+            anyhow::bail!("device error")
+        }
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let race = sudriter_search::Race {
+        pool: &pool,
+        backend: &Fault,
+        workers: 1,
+        budget: b(),
+        activity: &Activity::default(),
+    };
+    assert!(race.run(&diagonal(3), 2, None).is_err());
+    assert!(race.budget.stop.load(std::sync::atomic::Ordering::Relaxed));
 }

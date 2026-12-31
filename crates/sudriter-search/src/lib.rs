@@ -1,7 +1,10 @@
 //! Constructive portfolio and boundary race. The proof worker receives
 //! only the problem and its own budgets. In particular it never reads a seed.
+#[cfg(feature = "cuda")]
+pub mod cuda;
 mod rng;
 pub mod walk;
+use anyhow::Result;
 use std::{
     sync::{
         Mutex,
@@ -15,15 +18,40 @@ use walk::{WalkParams, Walker};
 #[derive(Default)]
 pub struct Activity {
     pub flips: AtomicU64,
+    pub gpu_flips: AtomicU64,
+    pub gpu_batches: AtomicU64,
+    pub gpu_ns: AtomicU64,
     pub lifts: AtomicU64,
     pub residuals: AtomicU64,
     pub quotients: AtomicU64,
     pub full: AtomicU64,
     pub histogram: [AtomicU64; 32],
     pub best: AtomicU64,
+    // Per input. Only constructive workers may read this witness.
+    incumbent: Mutex<Option<Vec<Term>>>,
     /// Strictly decreasing verified bounds. Recorded only on improvements,
     /// never on individual flips.
     pub descent: Mutex<Vec<(Instant, usize)>>,
+}
+impl Activity {
+    pub fn best_model(&self) -> Option<Vec<Term>> {
+        self.incumbent.lock().unwrap().clone()
+    }
+
+    // Only call after entrywise verification. The lock orders concurrent
+    // improvements from the host and the device across boundary restarts.
+    fn publish(&self, v: &[Term]) {
+        let mut current = self.incumbent.lock().unwrap();
+        if current.as_ref().is_some_and(|w| w.len() <= v.len()) {
+            return;
+        }
+        let mut history = self.descent.lock().unwrap();
+        if current.is_some() {
+            history.push((Instant::now(), v.len()));
+        }
+        *current = Some(v.to_vec());
+        self.best.store(v.len() as u64, Relaxed);
+    }
 }
 pub struct Request<'a> {
     pub input: &'a TensorF2,
@@ -34,18 +62,21 @@ pub struct Request<'a> {
     pub plateau: Duration,
     pub activity: &'a Activity,
 }
-pub trait ConstructiveBackend: Sync {
-    fn available(&self) -> bool;
-    fn search(&self, request: Request<'_>) -> Option<Vec<Term>>;
-}
-pub struct CudaHook;
-impl ConstructiveBackend for CudaHook {
-    fn available(&self) -> bool {
-        false
+impl Request<'_> {
+    fn start(&self) -> Vec<Term> {
+        let first = self
+            .seed
+            .filter(|w| check_entries(self.input, w))
+            .map_or_else(|| self.input.terms(), |w| w.to_vec());
+        self.activity.publish(&first);
+        first
     }
-    fn search(&self, _: Request<'_>) -> Option<Vec<Term>> {
+}
+pub trait ConstructiveBackend: Sync {
+    fn device(&self) -> Option<&str> {
         None
     }
+    fn search(&self, request: Request<'_>) -> Result<Option<Vec<Term>>>;
 }
 pub struct Cpu;
 struct Random(u64);
@@ -109,10 +140,33 @@ pub fn check_entries(t: &TensorF2, v: &[Term]) -> bool {
         })
     })
 }
+#[derive(Clone, Copy)]
 enum Job {
     Full,
     Residual(Term),
     Quotient(u32),
+}
+impl Job {
+    // Both backends return candidates to the same host-side bridge. A
+    // quotient alone never establishes an upper bound on the parent.
+    fn recover(&self, req: &Request<'_>, mut terms: Vec<Term>) -> Option<Vec<Term>> {
+        match *self {
+            Self::Full => Some(terms),
+            Self::Residual(term) => {
+                terms.push(term);
+                Some(terms)
+            }
+            Self::Quotient(x) if terms.len() < req.target => {
+                req.activity.lifts.fetch_add(1, Relaxed);
+                let (model, k) = lift(req.input, x, &terms, req.target, &req.budget.limited(256))?;
+                if k <= 32 {
+                    req.activity.histogram[k.min(31)].fetch_add(1, Relaxed);
+                }
+                model
+            }
+            _ => None,
+        }
+    }
 }
 fn task(t: &TensorF2, k: usize, base: &[Term], r: usize, act: &Activity) -> (Job, TensorF2, usize) {
     if k % 8 == 6 && r > 1 && t.dims[0] > 1 {
@@ -136,18 +190,11 @@ fn allowed(w: &[Term], b: &Budget) -> bool {
         .all(|v| (0..3).all(|a| v[a] > 64 || v[a] == 0 || masks[a] >> (v[a] - 1) & 1 == 0))
 }
 impl ConstructiveBackend for Cpu {
-    fn available(&self) -> bool {
-        true
-    }
-    fn search(&self, req: Request<'_>) -> Option<Vec<Term>> {
+    fn search(&self, req: Request<'_>) -> Result<Option<Vec<Term>>> {
         let t = req.input;
         let start = Instant::now();
-        let first = req
-            .seed
-            .filter(|w| check_entries(t, w))
-            .map_or_else(|| t.terms(), |w| w.to_vec());
+        let first = req.start();
         let best = Mutex::new((first.clone(), start));
-        req.activity.best.store(first.len() as u64, Relaxed);
         let done = AtomicBool::new(first.len() <= req.target);
         std::thread::scope(|scope| {
             for worker in 0..req.workers {
@@ -170,7 +217,7 @@ impl ConstructiveBackend for Cpu {
                         let salt = 0xa44b10u64
                             .wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(k as u64 + 1));
                         let init = if matches!(kind, Job::Full) && k % 5 == 0 {
-                            best.lock().unwrap().0.clone()
+                            req.activity.best_model().unwrap_or_else(|| first.clone())
                         } else {
                             seed(&job, k % 3, &mut Random(salt))
                         };
@@ -199,32 +246,11 @@ impl ConstructiveBackend for Cpu {
                             }
                             if local.len() < seen {
                                 seen = local.len();
-                                let mut v = local
+                                let v = local
                                     .iter()
                                     .map(|w| w.map(|x| x as u32))
                                     .collect::<Vec<_>>();
-                                let candidate = match kind {
-                                    Job::Full => Some(v),
-                                    Job::Residual(term) => {
-                                        v.push(term);
-                                        Some(v)
-                                    }
-                                    Job::Quotient(x) if v.len() <= target => {
-                                        req.activity.lifts.fetch_add(1, Relaxed);
-                                        if let Some((model, k)) =
-                                            lift(t, x, &v, req.target, &req.budget.limited(256))
-                                        {
-                                            if k <= 32 {
-                                                req.activity.histogram[k.min(31)]
-                                                    .fetch_add(1, Relaxed);
-                                            }
-                                            model
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    _ => None,
-                                };
+                                let candidate = kind.recover(req, v);
                                 if let Some(v) = candidate
                                     && v.len() < (req.activity.best.load(Relaxed) as usize)
                                     && check_entries(t, &v)
@@ -233,12 +259,7 @@ impl ConstructiveBackend for Cpu {
                                     if v.len() < current.0.len() {
                                         current.0 = v;
                                         current.1 = Instant::now();
-                                        req.activity
-                                            .descent
-                                            .lock()
-                                            .unwrap()
-                                            .push((current.1, current.0.len()));
-                                        req.activity.best.store(current.0.len() as u64, Relaxed);
+                                        req.activity.publish(&current.0);
                                         if current.0.len() <= req.target {
                                             done.store(true, Relaxed)
                                         }
@@ -270,7 +291,7 @@ impl ConstructiveBackend for Cpu {
             }
         });
         let w = best.into_inner().unwrap().0;
-        check_entries(t, &w).then_some(w)
+        Ok(check_entries(t, &w).then_some(w))
     }
 }
 pub struct Race<'a> {
@@ -281,7 +302,7 @@ pub struct Race<'a> {
     pub activity: &'a Activity,
 }
 impl Race<'_> {
-    pub fn run(&self, t: &TensorF2, r: usize, seed: Option<&[Term]>) -> RuleOutcome {
+    pub fn run(&self, t: &TensorF2, r: usize, seed: Option<&[Term]>) -> Result<RuleOutcome> {
         let stop = &self.budget.stop;
         let result = Mutex::new(RuleOutcome::Open);
         let accept = |p: RuleOutcome| {
@@ -297,41 +318,69 @@ impl Race<'_> {
         let reduce = || {
             let mut s = NodeState::new(t.clone(), r);
             let p = self.pool.install(|| rules::solve(&mut s, &self.budget));
+            if matches!(p, RuleOutcome::Open)
+                && !self.budget.expired()
+                && let Some(lower) = s.checked_capacity_lower()
+            {
+                self.budget
+                    .stats
+                    .root_lower
+                    .fetch_max(lower as u64, Relaxed);
+            }
             accept(p)
         };
-        let walk = |budget: Budget| {
-            let v = self.backend.search(Request {
-                input: t,
-                target: r,
-                seed,
-                workers: self.workers.max(1),
-                budget,
-                plateau: Duration::ZERO,
-                activity: self.activity,
-            });
-            if let Some(w) = v {
-                accept(RuleOutcome::Model(w))
-            }
-        };
-        std::thread::scope(|scope| {
-            if self.workers > 0 {
-                scope.spawn(|| walk(self.budget.clone()));
+        let walk =
+            |backend: &dyn ConstructiveBackend, workers: usize, budget: Budget| -> Result<()> {
+                let v = backend
+                    .search(Request {
+                        input: t,
+                        target: r,
+                        seed,
+                        workers: workers.max(1),
+                        budget,
+                        plateau: Duration::ZERO,
+                        activity: self.activity,
+                    })
+                    .inspect_err(|_| stop.store(true, Relaxed))?;
+                if let Some(w) = v {
+                    accept(RuleOutcome::Model(w))
+                }
+                Ok(())
+            };
+        std::thread::scope(|scope| -> Result<()> {
+            let handle = if self.workers > 0 {
+                Some(scope.spawn(|| walk(self.backend, self.workers, self.budget.clone())))
             } else {
                 // A single compute lane time-slices the two procedures.
                 let mut first = self.budget.clone();
                 first.until = first.until.min(Instant::now() + Duration::from_millis(5));
-                walk(first);
-            }
+                walk(self.backend, 1, first)?;
+                None
+            };
             if !self.budget.expired() {
                 reduce()
             }
-            if self.workers == 0 && !self.budget.expired() {
-                walk(self.budget.clone());
+            // Once the proof engine returns Open, the proof pool is idle.
+            // Reuse its compute budget for independent CPU walks until the
+            // GPU or CPU finds a checked model, or the shared deadline wins.
+            if handle.is_some() && self.backend.device().is_some() && !self.budget.expired() {
+                walk(&Cpu, self.pool.current_num_threads(), self.budget.clone())?;
             }
-        });
-        result.into_inner().unwrap()
+            if let Some(handle) = handle {
+                handle.join().unwrap()?;
+            } else if !self.budget.expired() {
+                walk(self.backend, 1, self.budget.clone())?;
+            }
+            Ok(())
+        })?;
+        Ok(result.into_inner().unwrap())
     }
-    pub fn warmup(&self, t: &TensorF2, seed: Option<&[Term]>, plateau: Duration) -> Vec<Term> {
+    pub fn warmup(
+        &self,
+        t: &TensorF2,
+        seed: Option<&[Term]>,
+        plateau: Duration,
+    ) -> Result<Vec<Term>> {
         let req = Request {
             input: t,
             target: t.ranks().into_iter().max().unwrap(),
@@ -341,9 +390,10 @@ impl Race<'_> {
             plateau,
             activity: self.activity,
         };
-        self.backend
-            .search(req)
+        Ok(self
+            .backend
+            .search(req)?
             .filter(|v| check_entries(t, v))
-            .unwrap_or_else(|| t.terms())
+            .unwrap_or_else(|| t.terms()))
     }
 }

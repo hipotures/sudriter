@@ -1,6 +1,6 @@
 # Architecture and audit
 
-Sources were read at Nodus 2541d7c, adaptive-tensor-search 35a2d03 and the 2026-12-31 unrestricted three-by-three experiment. Only the binary tensor primitives and the generic CPU walk informed the port. No external checkout, job history or positive data is needed at runtime.
+Sources were read at Nodus 2541d7c, adaptive-tensor-search 35a2d03 and the 2026-12-31 unrestricted three-by-three experiment. The port uses binary tensor primitives and the generic CPU and warp walk algorithms. No external checkout, job history or positive data is needed at runtime.
 
 ## Separation
 
@@ -11,7 +11,7 @@ Sources were read at Nodus 2541d7c, adaptive-tensor-search 35a2d03 and the 2026-
 
 ## CPU audit
 
-The two upstream release profiles used thin LTO and a single codegen unit. Neither had a checked-in Cargo target configuration. The optional device build in the reference walk is unnecessary. The port retains the 32-lane Gray scan from rank_lanes.rs, the aligned parity buffer from sat_xor.rs, the physical/large-L3 ordering from sat_parallel.rs, the labels.rs flat hash, backward normal forms, stack undo and suffix sums, the randomized slice initializer and the intrusive mode index, late acceptance, tabu and neighborhood options of the reference walker. The topology filter honors the current cpuset. The upstream tensor code had no explicit AVX2 or BMI2 dispatch. This project also provides runtime-checked AVX2 row XOR and BMI2 extraction. The compiler lowers count_ones to POPCNT on a suitable native target. No global instruction set is mandatory. Portable results have scalar tests.
+The two upstream release profiles used thin LTO and a single codegen unit. Neither had a checked-in Cargo target configuration. The CPU build is independent of the optional device compiler. The port retains the 32-lane Gray scan from rank_lanes.rs, the aligned parity buffer from sat_xor.rs, the physical/large-L3 ordering from sat_parallel.rs, the labels.rs flat hash, backward normal forms, stack undo and suffix sums, the randomized slice initializer and the intrusive mode index, late acceptance, tabu and neighborhood options of the reference walker. The topology filter honors the current cpuset. The upstream tensor code had no explicit AVX2 or BMI2 dispatch. This project also provides runtime-checked AVX2 row XOR and BMI2 extraction. The compiler lowers count_ones to POPCNT on a suitable native target. No global instruction set is mandatory. Portable results have scalar tests.
 
 ## Refutation
 
@@ -46,6 +46,16 @@ Warmup starts with the coordinate decomposition, changing bases and factoring sl
 A sixteen-thread boundary race normally assigns twelve workers to reduction and four to construction. One lane time-slices a short constructive start, proof work and a remaining walk. A verified model or a completed negative recipe claims a shared atomic stop flag. A model is checked before it can win. A refutation must pass a separate decode and semantic check before publication. After a constructive win in rank mode the driver allows a short additional descent. It then uses a new stop token for the next boundary. A separate checking pool runs after the race. Control and coordinator threads are additional to the compute budget.
 
 The mixed grid uses two short modes of at most nine coordinates each with combined width at most sixteen. Class partitions require at most 64 matrix entries, sum of input dimensions at most sixteen and a gap of at most five. Q4 uses the common finite partition with gap four. The unaudited pair shortcut is absent. Restricted supports may have a smaller available span than the cap. The rank scan supports up to eighteen output basis vectors. Wider slices can still use flattenings, contractions, capacity, projections and construction. Search completeness is limited by rule coverage and budgets. No excluded result is inferred from exhausting a speculative budget.
+
+### Device execution
+
+The optional `cuda` feature compiles the generic F2 walk in Rust for NVPTX. Warp slot layout and pair moves follow the generic ATS walk. The host loads the embedded module through the CUDA driver. Each of 4,096 independent warps holds 32, 64 or 128 triples. Above 124 terms a walk optimizes a sampled subsum and restores its exact complement. XOR flips, temporary expansions, local merges and restarts preserve the represented tensor. Only successful flip moves increment the flip counter.
+
+One host worker coordinates short kernel batches and checks returned sums. It lifts candidates from the previous quotient during the next launch. A GPU warmup uses the device alone for walks. At the boundary, a sixteen-thread run uses fifteen CPU proof workers and one device coordinator. If the reducer returns Open, the remaining CPU budget runs the existing CPU walker concurrently with the device. Both constructive backends share a verified incumbent per input. The CPU proof worker receives neither the incumbent nor its terms. Its exclusion masks can influence restart priority. A device failure cancels the shared race and propagates an error. The search interface returns a fallible candidate, and `device()` identifies an initialized accelerator.
+
+### Partial capacity evidence
+
+For an axis of dimension n, each nonzero direction is active for exactly 2^(n−1) binary masks. Summing all contraction ranks and dividing by that count, rounded upward, gives a lower bound. A scan that fails to exclude the requested target retains just its strongest uniform bound and axis. A permutation maps the axis back. A tensor change clears the hint. On an open root the independent checker evaluates the corresponding unit-weight dual against the original input at one below the proposed bound. Only a successful check can raise the displayed lower bound. Projections and candidate decompositions cannot publish a root bound. This uses the existing Capacity proof format. No partial result publishes a certificate for the outstanding target.
 
 ## Formal boundary
 

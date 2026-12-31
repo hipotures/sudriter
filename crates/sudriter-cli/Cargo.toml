@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+cuda = ["sudriter-search/cuda"]
+
 [dependencies]
 sudriter-core.workspace = true
 sudriter-cert.workspace = true

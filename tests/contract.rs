@@ -27,6 +27,7 @@ fn job(dir: &Path) -> Command {
         .env("VISUALIS_SPOOL", dir.join("spool"))
         .arg("rank")
         .arg(path)
+        .args(["--gpu", "off"])
         .args(["--time-limit", "6", "--threads", "4", "--warmup-secs", "2"]);
     c
 }

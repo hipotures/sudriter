@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use sudriter_core::*;
-use sudriter_search::{Activity, ConstructiveBackend, Cpu, CudaHook, Race, check_entries};
+use sudriter_search::{Activity, ConstructiveBackend, Cpu, Race, check_entries};
 use sudriter_telemetry::{Control, atomic};
 mod live;
 use live::Live;
@@ -30,6 +30,24 @@ mod generator;
 enum Device {
     Auto,
     Off,
+    On,
+}
+fn select_backend(o: &Options) -> Result<Box<dyn ConstructiveBackend>> {
+    if matches!(o.gpu, Device::Off) {
+        return Ok(Box::new(Cpu));
+    }
+    #[cfg(feature = "cuda")]
+    match sudriter_search::cuda::Cuda::open(o.device) {
+        Ok(cuda) => return Ok(Box::new(cuda)),
+        Err(e) if matches!(o.gpu, Device::On) => return Err(e),
+        Err(e) => eprintln!("CUDA unavailable ({e:#}). Using CPU walks."),
+    }
+    #[cfg(not(feature = "cuda"))]
+    ensure!(
+        !matches!(o.gpu, Device::On),
+        "this binary is CPU-only. Rebuild with --features cuda to use --gpu on"
+    );
+    Ok(Box::new(Cpu))
 }
 #[derive(ValueEnum, Clone, Copy)]
 enum Pin {
@@ -42,8 +60,12 @@ struct Options {
     tensor: PathBuf,
     #[arg(long,default_value_t=16,value_parser=clap::value_parser!(u16).range(1..=256))]
     threads: u16,
+    /// Auto tries CUDA when compiled in. On requires a usable NVIDIA device.
     #[arg(long,default_value_t=Device::Auto,value_enum)]
     gpu: Device,
+    /// CUDA ordinal after CUDA_VISIBLE_DEVICES filtering.
+    #[arg(long, default_value_t = 0)]
+    device: usize,
     #[arg(long,default_value_t=Pin::Off,value_enum)]
     pin: Pin,
     #[arg(long,default_value_t=120,value_parser=clap::value_parser!(u64).range(1..=31536000))]
@@ -58,6 +80,7 @@ struct Options {
     min_emit_mbps: f64,
     #[arg(long, default_value_t = 0.)]
     max_emit_mbps: f64,
+    /// Save a verified decomposition. Rank also saves a checked upper bound on timeout.
     #[arg(long)]
     witness: Option<PathBuf>,
     #[arg(long)]
@@ -105,6 +128,8 @@ struct Problem {
     t: TensorF2,
     meta: Value,
     opt: Options,
+    backend: Box<dyn ConstructiveBackend>,
+    walk_workers: usize,
     pool: rayon::ThreadPool,
     check: rayon::ThreadPool,
     cpus: Arc<Vec<usize>>,
@@ -240,24 +265,48 @@ impl Problem {
             l.verified = true;
         }
         let c = &l.stats;
+        let flips = l.activity.flips.load(Relaxed);
+        let gpu_flips = l.activity.gpu_flips.load(Relaxed);
         Ok(
             json!({"verdict":decision,"field":FieldSpec::F2,"cap":r,"rank":w.map(|w|w.len()),"terms":w,"rule":rule,
  "descent":l.activity.descent.lock().unwrap().iter().map(|(t,r)|json!({"ms":t.saturating_duration_since(l.started).as_secs_f64()*1000.,"upper":r})).collect::<Vec<_>>(),
  "solve_ms":l.solve,"verify_ms":l.verify,"model_check_ms":model_ms,"emit_ms":l.emit,"raw_bytes":l.raw,"zstd_bytes":l.bytes,
  "cells_checked":l.checked_cells,"excluded":c.excluded.load(Relaxed),"planned":c.planned.load(Relaxed),"nodes":c.visited.load(Relaxed),
- "sat_calls":0,"gpu":false,"threads":self.opt.threads,"flips":l.activity.flips.load(Relaxed),
+ "sat_calls":0,"gpu":l.activity.gpu_batches.load(Relaxed)>0,"gpu_name":self.backend.device(),
+ "gpu_device":self.backend.device().map(|_| self.opt.device),
+ "cpu_flips":flips-gpu_flips,"gpu_flips":gpu_flips,"gpu_batches":l.activity.gpu_batches.load(Relaxed),
+ "gpu_kernel_ms":l.activity.gpu_ns.load(Relaxed) as f64/1e6,"gpu_kernel_flips_per_s":l.kernel_rate(),
+ "upper":l.best(),"lower":l.current_lower(),"proof_workers":self.pool.current_num_threads(),
+ "threads":self.opt.threads,"flips":flips,
  "wall_ms":ms(l.started),"metrics":(0..N).map(|i|json!({"rule":NAMES[i],"calls":c.calls[i].load(Relaxed),"hits":c.wins[i].load(Relaxed),"us":c.ns[i].load(Relaxed)/1000})).collect::<Vec<_>>()}),
         )
+    }
+    fn inconclusive(&self, cap: usize, rank_mode: bool, best: &[Term]) -> Result<Value> {
+        let rule = if self.control.interrupted.load(Relaxed) {
+            "Interrupted"
+        } else if Instant::now() >= self.until {
+            "TimeLimit"
+        } else {
+            "Open"
+        };
+        let mut out = self.report("UNKNOWN", cap, None, rule)?;
+        if rank_mode && let Some(path) = &self.opt.witness {
+            let v = self
+                .lock()
+                .activity
+                .best_model()
+                .filter(|v| v.len() < best.len())
+                .unwrap_or_else(|| best.to_vec());
+            validate_witness(&self.t, &self.meta, &v)?;
+            atomic(path, &serde_json::to_vec(&v)?, true)?;
+            out["witness_rank"] = json!(v.len());
+        }
+        Ok(out)
     }
     fn run(&self, direct: Option<usize>, warm: u64) -> Result<Value> {
         let start = Instant::now();
         let n = self.opt.threads as usize;
-        let backend: &dyn ConstructiveBackend =
-            if matches!(self.opt.gpu, Device::Auto) && CudaHook.available() {
-                &CudaHook
-            } else {
-                &Cpu
-            };
+        let backend = self.backend.as_ref();
         let activity = self.lock().activity.clone();
         let mut best = self.t.terms();
         if let Some(path) = &self.opt.seed {
@@ -282,7 +331,7 @@ impl Problem {
                 &self.t,
                 Some(&best),
                 Duration::from_secs(self.opt.plateau_secs),
-            );
+            )?;
             self.lock().upper = Some(best.len());
         }
         let mut first = true;
@@ -304,22 +353,25 @@ impl Problem {
             first = false;
             if self.control.interrupted.load(Relaxed) || Instant::now() >= self.until {
                 self.lock().solve = Some(ms(start));
-                return self.report("UNKNOWN", r, None, "Limit");
+                return self.inconclusive(r, direct.is_none(), &best);
             }
             let b = self.budget(self.until);
-            self.lock().stats = b.stats.clone();
-            let workers = if n == 1 { 0 } else { (n / 4).max(1) };
+            {
+                let mut live = self.lock();
+                live.lower = live.current_lower();
+                live.stats = b.stats.clone();
+            }
             let race = Race {
                 pool: &self.pool,
                 backend,
-                workers,
+                workers: self.walk_workers,
                 budget: b,
                 activity: &activity,
             };
             let decision = if best.len() <= r {
                 RuleOutcome::Model(best.clone())
             } else {
-                race.run(&self.t, r, Some(&best))
+                race.run(&self.t, r, Some(&best))?
             };
             self.lock().solve = Some(ms(start));
             match decision {
@@ -345,10 +397,10 @@ impl Problem {
                         budget: self.budget(Instant::now() + Duration::from_millis(3)),
                         activity: &activity,
                     }
-                    .warmup(&self.t, Some(&w), Duration::ZERO);
+                    .warmup(&self.t, Some(&w), Duration::ZERO)?;
                     self.lock().upper = Some(best.len());
                 }
-                RuleOutcome::Open => return self.report("UNKNOWN", r, None, "Limits"),
+                RuleOutcome::Open => return self.inconclusive(r, direct.is_none(), &best),
             }
         }
     }
@@ -405,6 +457,7 @@ fn main() -> Result<()> {
                 tensor,
                 threads,
                 gpu: Device::Off,
+                device: 0,
                 pin: Pin::Off,
                 time_limit: 120,
                 nodes: 0,
@@ -476,19 +529,37 @@ fn main() -> Result<()> {
     let n = o.threads as usize;
     let control = Control::install()?;
     let cpus = cpus(o.pin, n);
-    let pool = pool(n.saturating_sub((n / 4).max(1)).max(1), cpus.clone())?;
+    let backend: Box<dyn ConstructiveBackend> = if rounds > 0 || check.is_some() {
+        ensure!(
+            !matches!(o.gpu, Device::On),
+            "bench measures only the CPU proof engine"
+        );
+        Box::new(Cpu)
+    } else {
+        select_backend(&o)?
+    };
+    let walk_workers = if backend.device().is_some() {
+        1
+    } else if n == 1 {
+        0
+    } else {
+        (n / 4).max(1)
+    };
+    let pool = pool(n.saturating_sub(walk_workers).max(1), cpus.clone())?;
     let verifier = self::pool(n, cpus.clone())?;
     let until = Instant::now() + Duration::from_secs(o.time_limit);
-    let live = Mutex::new(Live::new(&t, basis, n, &title, o.time_limit)?);
+    let live = Live::new(&t, basis, n, &title, o.time_limit)?;
     let p = Problem {
         t,
         meta,
         opt: o,
+        backend,
+        walk_workers,
         pool,
         check: verifier,
         cpus,
         control,
-        live,
+        live: Mutex::new(live),
         until,
     };
     p.control.tick(&p.lock().summary())?;
@@ -528,6 +599,22 @@ fn main() -> Result<()> {
         }
         job.join().unwrap()
     });
+    {
+        let mut live = p.lock();
+        live.phase = match &result {
+            _ if p.control.interrupted.load(Relaxed) => "STOPPED",
+            Err(_) => "FAILED",
+            Ok(v) => match v["verdict"].as_str() {
+                Some("EXACT") => "EXACT",
+                Some("SAT") => "SAT",
+                Some("UNSAT") => "UNSAT",
+                Some("UNKNOWN") if v["rule"] == "TimeLimit" => "TIME LIMIT",
+                Some("UNKNOWN") => "UNKNOWN",
+                Some("OK") => "VERIFIED",
+                _ => "DONE",
+            },
+        };
+    }
     let stopped = p.control.finish(&p.lock().summary())?;
     p.lock().publish(
         if stopped {

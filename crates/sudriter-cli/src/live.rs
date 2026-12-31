@@ -64,14 +64,21 @@ impl Live {
             prev: Instant::now(),
         })
     }
-    fn best(&self) -> Option<usize> {
+    pub fn best(&self) -> Option<usize> {
         match self.activity.best.load(Relaxed) {
             0 => self.upper,
             n => Some(self.upper.unwrap_or(usize::MAX).min(n as usize)),
         }
     }
+    pub fn kernel_rate(&self) -> Option<f64> {
+        let ns = self.activity.gpu_ns.load(Relaxed);
+        (ns > 0).then(|| self.activity.gpu_flips.load(Relaxed) as f64 * 1e9 / ns as f64)
+    }
+    pub fn current_lower(&self) -> usize {
+        self.lower.max(self.stats.root_lower.load(Relaxed) as usize)
+    }
     pub fn summary(&self) -> Value {
-        json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.best(),"lower":self.lower,"cells":self.stats.cells.load(Relaxed),"verified":self.verified,"wall_s":self.started.elapsed().as_secs_f64()})
+        json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.best(),"lower":self.current_lower(),"cells":self.stats.cells.load(Relaxed),"verified":self.verified,"wall_s":self.started.elapsed().as_secs_f64()})
     }
     pub fn publish(&mut self, status: &str, event: &str) -> Result<()> {
         let Some(v) = &self.view else { return Ok(()) };
@@ -85,7 +92,7 @@ impl Live {
         let descent = a.descent.lock().unwrap();
         let mut history: Vec<Value> = descent[self.reported..].iter().map(|(instant,rank)| {
             json!({"wall":instant.saturating_duration_since(self.started).as_secs_f64(),
-                "best":rank, "lower":self.lower, "warmup_end":null,"sat_hit":null,"unsat_proven":null})
+                "best":rank, "lower":self.current_lower(), "warmup_end":null,"sat_hit":null,"unsat_proven":null})
         }).collect();
         self.reported = descent.len();
         let best = self.best();
@@ -93,7 +100,7 @@ impl Live {
         drop(descent);
         let total = c.ns.iter().map(|x| x.load(Relaxed)).sum::<u64>();
         let mut row = json!({"time":timestamp(),"shape":self.shape,"basis":self.basis,"nnz":self.nnz,"phase":self.phase,"target":self.target,
- "best":best,"lower":self.lower,"wall":self.started.elapsed().as_secs_f64(),"threads":self.threads,"gpu":"off","check":if self.verified{"OK"}else{"pending"},
+ "best":best,"lower":self.current_lower(),"wall":self.started.elapsed().as_secs_f64(),"threads":self.threads,"gpu":if a.gpu_batches.load(Relaxed)>0{"on"}else{"off"},"check":if self.verified{"OK"}else if status=="running"{"pending"}else{"unproved"},
  "raw":self.raw.map(|x|x as f64/1000.),"zstd":self.bytes.map(|x|x as f64/1000.),"solve_ms":self.solve,"verify_ms":self.verify,
  "event":event,"lifts":a.lifts.load(Relaxed),"flip_rate":rate});
         for k in ["warmup_end", "sat_hit", "unsat_proven"] {
@@ -126,7 +133,7 @@ impl Live {
  "emit_rate":self.bytes.zip(self.emit).filter(|x|x.1>0.).map(|(x,y)|x as f64/(1000.*y)),
  "verify_rate":self.verify.filter(|x|*x>0.&&self.checked_cells>0).map(|x|1000.*self.checked_cells as f64/x),
  "lean":option_env!("SUDRITER_LEAN_PERCENT").and_then(|v|v.parse::<f64>().ok())});
-        history.push(json!({"wall":wall, "best":best,"lower":self.lower,
+        history.push(json!({"wall":wall, "best":best,"lower":self.current_lower(),
             "warmup_end":row["warmup_end"],"sat_hit":row["sat_hit"],"unsat_proven":row["unsat_proven"]}));
         v.sample(status,json!({"history":history,"progress":[row],"rules":rules,"targets":targets,"histogram":hist,"proof":[proof]}))
     }

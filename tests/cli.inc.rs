@@ -3,7 +3,11 @@ pub fn run(dir: &Path, cmd: &[&str]) -> Value {
     if std::env::var_os("VISUALIS_SPOOL").is_none() {
         c.env("VISUALIS_SPOOL", dir.join("spool"));
     }
-    let result = c.current_dir(dir).args(cmd).output().unwrap();
+    c.current_dir(dir).args(cmd);
+    if matches!(cmd[0], "solve" | "rank") {
+        c.args(["--gpu", "off"]);
+    }
+    let result = c.output().unwrap();
     assert!(
         result.status.success(),
         "{}",

@@ -26,9 +26,30 @@ A generator refuses to replace an input. Use a fresh directory for a new example
 
 * `solve` starts the boundary race immediately by default. `--seed PATH` accepts a JSON array of triples only after entrywise checking. The negative procedure receives only the tensor, cap and budgets.
 * `rank` defaults to 60 seconds of constructive warmup, with optional `--plateau-secs N`. It then races at the current upper bound minus one. Its JSON `cap` is the last decision threshold and `rank` is the verified optimum on EXACT.
-* `--time-limit` bounds the search in seconds, including warmup. Cancellation is cooperative. Encoding, checking and atomic publication can add time after a proof wins. `--nodes` bounds individual finite searches. `--threads` controls the compute budget. `--gpu auto` selects the CPU when the CUDA hook is unavailable. The leaf SAT adapter is disabled.
+* `--time-limit` bounds the search in seconds, including warmup. Cancellation is cooperative. Encoding, checking and atomic publication can add time after a proof wins. `--nodes` bounds individual finite searches. `--threads` controls the compute budget. The leaf SAT adapter is disabled.
 * `--pin physical` prefers one thread per physical core. `--pin cache` prefers the largest last-level cache group. Both respect the Linux cpuset. `cargo native --locked` builds the entire workspace with host-specific instructions under `target/native/release`.
 * `bench INPUT --cap N --rounds 2` requires a refutable target. It reports separate search, emission and verification timings for alternating pipeline variants.
+
+## Optional CUDA walks
+
+The default build uses CPU walks and needs no GPU toolchain. To enable NVIDIA walks, use a CUDA 12 compatible driver and a GPU with compute capability 7.0 or later. Only the device code needs the pinned Rust nightly. The stable host embeds the resulting PTX.
+
+```sh
+rustup toolchain install nightly-2026-10-15 --profile minimal --target nvptx64-nvidia-cuda
+cargo build --release --locked -p sudriter-cli --features cuda
+mkdir -p runs/demo
+export VISUALIS_SPOOL="$(visualis spool)"
+export SUDRITER_REV="$(git rev-parse --short HEAD)"
+target/release/sudriter rank tests/canonical.json --gpu on --device 0 --threads 16 \
+  --warmup-secs 2 --witness runs/demo/best.json --cert runs/demo/lower.sdt.zst
+```
+
+An isolated installation may set `SUDRITER_NV_RUSTC` to the absolute path of the device compiler instead of installing a global toolchain. For host-specific instructions use `cargo native --locked --features cuda`.
+
+* `--gpu auto` is the default. It selects CUDA when compiled in and available, falling back to CPU walks if initialization fails.
+* `--gpu off` always selects the CPU walker. `--gpu on` requires CUDA. Device indices follow `CUDA_VISIBLE_DEVICES`. Execution errors stop the race.
+* The CPU verifies every improvement, lifts quotient solutions, and handles all lower bounds and proofs. In rank mode, `--witness` preserves the best checked decomposition on timeout. A run with `verdict=UNKNOWN` still reports the interval `[lower, upper]`. The requested cap remains unresolved.
+* To test an actual device, run `cargo test --locked --workspace --features cuda -- --include-ignored --test-threads=1`. The two device tests require a working GPU.
 
 ## Inputs
 
