@@ -47,3 +47,7 @@ path = "../../tests/mm.rs"
 name = "pipelines"
 path = "../../tests/pipelines.rs"
 harness = false
+
+[[example]]
+name = "scorecard"
+path = "../../tests/scorecard.rs"
