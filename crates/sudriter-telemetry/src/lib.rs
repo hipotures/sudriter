@@ -161,20 +161,27 @@ impl Control {
             paused: Default::default(),
         })
     }
-    pub fn tick(&self, snapshot: &Value) -> Result<()> {
+    /// Check only control markers between publications.
+    pub fn check_markers(&self) -> Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
         if let Some(d) = &self.dir {
             if d.join("stop").exists() {
                 self.interrupted.store(true, Relaxed)
             }
             let pause = d.join("pause").exists() && !self.interrupted.load(Relaxed);
-            if self.paused.swap(pause, Relaxed) != pause {
-                if pause {
-                    atomic(&d.join("paused"), b"paused\n", true)?
-                } else if d.join("paused").exists() {
-                    fs::remove_file(d.join("paused"))?
-                }
+            self.paused.store(pause, Relaxed);
+            let ack = d.join("paused");
+            if pause && !ack.exists() {
+                atomic(&ack, b"paused\n", true)?;
+            } else if !pause && ack.exists() {
+                fs::remove_file(ack)?;
             }
+        }
+        Ok(())
+    }
+    pub fn tick(&self, snapshot: &Value) -> Result<()> {
+        self.check_markers()?;
+        if let Some(d) = &self.dir {
             let data = serde_json::to_vec(snapshot)?;
             atomic(&d.join("progress.json"), &data, true)?;
             let path = env::var_os("A2_HEARTBEAT")

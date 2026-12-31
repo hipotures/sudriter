@@ -33,3 +33,9 @@ path = "../../tests/adversarial.rs"
 [[example]]
 name = "formal-audit"
 path = "../../tests/formal.rs"
+[[test]]
+name = "contract"
+path = "../../tests/contract.rs"
+
+[dev-dependencies]
+libc.workspace = true

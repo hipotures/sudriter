@@ -339,14 +339,14 @@ impl Walker {
 
     fn remove_term(&mut self, i: u32) {
         let t = self.terms[i as usize];
-        for d in 0..3 {
-            self.idx[d].remove(t[d], i);
+        for (index, factor) in self.idx.iter_mut().zip(t) {
+            index.remove(factor, i);
         }
         let last = (self.terms.len() - 1) as u32;
         if i != last {
             let lt = self.terms[last as usize];
-            for d in 0..3 {
-                self.idx[d].rename(lt[d], last, i);
+            for (index, factor) in self.idx.iter_mut().zip(lt) {
+                index.rename(factor, last, i);
             }
             self.terms[i as usize] = lt;
         }
@@ -373,8 +373,8 @@ impl Walker {
             }
         }
         self.terms.push(t);
-        for d in 0..3 {
-            self.idx[d].insert(t[d], i);
+        for (index, factor) in self.idx.iter_mut().zip(t) {
+            index.insert(factor, i);
         }
         i
     }
@@ -413,7 +413,7 @@ impl Walker {
                 continue;
             }
             let t = self.terms[x as usize];
-            if t.iter().any(|&f| f == 0) {
+            if t.contains(&0) {
                 self.remove_term(x);
                 drops += 1;
                 continue;
@@ -866,8 +866,8 @@ impl Walker {
                 }
             }
             if p.lns
-                && (self.guided_steps % LNS_INTERVAL == 0
-                    || (self.since_reduction > 0 && self.since_reduction % 1024 == 0)
+                && (self.guided_steps.is_multiple_of(LNS_INTERVAL)
+                    || (self.since_reduction > 0 && self.since_reduction.is_multiple_of(1024))
                     || (p.lahc && consecutive_rejects >= 8))
             {
                 consecutive_rejects = 0;
@@ -1004,7 +1004,7 @@ impl Walker {
             }
         }
         for x in 0..self.terms.len() as u32 {
-            if self.terms[x as usize].iter().any(|&f| f == 0) {
+            if self.terms[x as usize].contains(&0) {
                 return Err(format!("term {x} has a zero factor"));
             }
             if let Some((u, _)) = self.find_partner(x) {

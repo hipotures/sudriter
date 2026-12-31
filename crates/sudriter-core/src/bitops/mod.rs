@@ -119,7 +119,12 @@ pub fn xor_row(dst: &mut [u64], src: &[u64]) {
 unsafe fn xor256(dst: &mut [u64], src: &[u64]) {
     use std::arch::x86_64::*;
     let n = dst.len() / 4 * 4;
-    for (a, b) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+    for (a, b) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
         // SAFETY: unaligned load/store on exactly four words each.
         unsafe {
             let x = _mm256_loadu_si256(a.as_ptr().cast());

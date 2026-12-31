@@ -62,8 +62,14 @@ impl Live {
             prev: Instant::now(),
         })
     }
+    fn best(&self) -> Option<usize> {
+        match self.activity.best.load(Relaxed) {
+            0 => self.upper,
+            n => Some(self.upper.unwrap_or(usize::MAX).min(n as usize)),
+        }
+    }
     pub fn summary(&self) -> Value {
-        json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.upper,"lower":self.lower,"cells":self.stats.cells.load(Relaxed),"verified":self.verified,"wall_s":self.started.elapsed().as_secs_f64()})
+        json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.best(),"lower":self.lower,"cells":self.stats.cells.load(Relaxed),"verified":self.verified,"wall_s":self.started.elapsed().as_secs_f64()})
     }
     pub fn publish(&mut self, status: &str, event: &str) -> Result<()> {
         let Some(v) = &self.view else { return Ok(()) };
@@ -74,10 +80,7 @@ impl Live {
             f.saturating_sub(self.prev_flips) as f64 / self.prev.elapsed().as_secs_f64().max(1e-8);
         self.prev = Instant::now();
         self.prev_flips = f;
-        let best = match a.best.load(Relaxed) {
-            0 => self.upper,
-            n => Some(self.upper.unwrap_or(usize::MAX).min(n as usize)),
-        };
+        let best = self.best();
         let total = c.ns.iter().map(|x| x.load(Relaxed)).sum::<u64>();
         let mut row = json!({"time":timestamp(),"shape":self.shape,"basis":self.basis,"nnz":self.nnz,"phase":self.phase,"target":self.target,
  "best":best,"lower":self.lower,"wall":self.started.elapsed().as_secs_f64(),"threads":self.threads,"gpu":"off","check":if self.verified{"OK"}else{"pending"},

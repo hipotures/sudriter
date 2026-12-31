@@ -122,6 +122,9 @@ fn chart(
         series.push(s)
     }
     let mut axes = vec![json!({"type":"value","name":left,"min":0})];
+    if matches!(id, "bounds" | "frontier" | "hist") {
+        axes[0]["minInterval"] = json!(1)
+    }
     if !right.is_empty() {
         axes.push(json!({"type":"value","position":"right","name":right,"min":0}))
     }

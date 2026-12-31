@@ -52,6 +52,8 @@ struct Options {
     max_cert_bytes: usize,
     #[arg(long, default_value_t = 0.)]
     min_emit_mbps: f64,
+    #[arg(long, default_value_t = 0.)]
+    max_emit_mbps: f64,
     #[arg(long)]
     witness: Option<PathBuf>,
     #[arg(long)]
@@ -99,6 +101,7 @@ struct Problem {
     opt: Options,
     pool: rayon::ThreadPool,
     check: rayon::ThreadPool,
+    cpus: Arc<Vec<usize>>,
     live: Mutex<Live>,
     control: Control,
     until: Instant,
@@ -106,18 +109,22 @@ struct Problem {
 fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.
 }
-fn pool(n: usize, pin: Pin) -> Result<rayon::ThreadPool> {
+fn cpus(pin: Pin, n: usize) -> Arc<Vec<usize>> {
     use bitops::affinity::*;
-    let ids = allowed(match pin {
+    let mut ids = allowed(match pin {
         Pin::Off => PinMode::Off,
         Pin::Physical => PinMode::Physical,
         Pin::Cache => PinMode::Ccd0,
     });
+    ids.truncate(n);
+    Arc::new(ids)
+}
+fn pool(n: usize, ids: Arc<Vec<usize>>) -> Result<rayon::ThreadPool> {
     Ok(rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .start_handler(move |i| {
             if let Some(&cpu) = ids.get(i) {
-                pin_current_thread(cpu);
+                bitops::affinity::pin_current_thread(cpu);
             }
         })
         .build()?)
@@ -153,6 +160,7 @@ impl Problem {
         b.until = until.min(self.until);
         b.interrupted = self.control.interrupted.clone();
         b.paused = self.control.paused.clone();
+        b.walk_cpus = self.cpus.clone();
         b
     }
     fn stage(&self, phase: &'static str, target: Option<usize>, event: &str) -> Result<()> {
@@ -193,6 +201,11 @@ impl Problem {
         if (bytes.len() as f64) < self.opt.min_emit_mbps * elapsed * 1000. {
             eprintln!("Warning: emission below configured throughput")
         }
+        if self.opt.max_emit_mbps > 0.
+            && (bytes.len() as f64) > self.opt.max_emit_mbps * elapsed * 1000.
+        {
+            eprintln!("Warning: emission above configured throughput")
+        }
         let name = self.verify(r, &bytes)?;
         let path = self
             .opt
@@ -203,8 +216,11 @@ impl Problem {
         Ok(name)
     }
     fn report(&self, decision: &str, r: usize, w: Option<&[Term]>, rule: &str) -> Result<Value> {
+        let mut model_ms = None;
         if let Some(v) = w {
+            let start = Instant::now();
             validate_witness(&self.t, &self.meta, v)?;
+            model_ms = Some(ms(start));
             ensure!(
                 v.len() <= r + usize::from(decision == "EXACT"),
                 "model exceeds cap"
@@ -216,12 +232,15 @@ impl Problem {
         let mut l = self.lock();
         if let Some(v) = w {
             l.upper = Some(v.len());
+            if l.verify.is_none() {
+                l.verify = model_ms;
+            }
             l.verified = true;
         }
         let c = &l.stats;
         Ok(
             json!({"verdict":decision,"cap":r,"rank":w.map(|w|w.len()),"terms":w,"rule":rule,
- "solve_ms":l.solve,"verify_ms":l.verify,"emit_ms":l.emit,"raw_bytes":l.raw,"zstd_bytes":l.bytes,
+ "solve_ms":l.solve,"verify_ms":l.verify,"model_check_ms":model_ms,"emit_ms":l.emit,"raw_bytes":l.raw,"zstd_bytes":l.bytes,
  "cells_checked":l.checked_cells,"excluded":c.excluded.load(Relaxed),"planned":c.planned.load(Relaxed),"nodes":c.visited.load(Relaxed),
  "sat_calls":0,"gpu":false,"threads":self.opt.threads,"flips":l.activity.flips.load(Relaxed),
  "wall_ms":ms(l.started),"metrics":(0..N).map(|i|json!({"rule":NAMES[i],"calls":c.calls[i].load(Relaxed),"hits":c.wins[i].load(Relaxed),"us":c.ns[i].load(Relaxed)/1000})).collect::<Vec<_>>()}),
@@ -386,6 +405,7 @@ fn main() -> Result<()> {
                 cert: None,
                 max_cert_bytes: sudriter_cert::MAX_BYTES,
                 min_emit_mbps: 0.,
+                max_emit_mbps: 0.,
                 witness: None,
                 seed: None,
                 plateau_secs: 0,
@@ -397,6 +417,37 @@ fn main() -> Result<()> {
             0,
         ),
     };
+    if check.is_none() {
+        let mut paths = vec![o.tensor.canonicalize()?];
+        if let Some(input) = &o.seed {
+            paths.push(input.canonicalize()?)
+        }
+        let proof = o
+            .cert
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("boundary.sdt.zst"));
+        for out in std::iter::once(&proof).chain(o.witness.iter()) {
+            let parent = out
+                .parent()
+                .filter(|x| !x.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let dest = parent
+                .canonicalize()?
+                .join(out.file_name().context("missing output filename")?);
+            ensure!(
+                !paths.contains(&dest),
+                "output would overwrite an input or another result"
+            );
+            paths.push(dest);
+        }
+    }
+    ensure!(
+        o.min_emit_mbps.is_finite()
+            && o.max_emit_mbps.is_finite()
+            && o.min_emit_mbps >= 0.
+            && o.max_emit_mbps >= 0.,
+        "invalid rate guard"
+    );
     let meta: Value = serde_json::from_slice(&fs::read(&o.tensor).context("tensor input")?)?;
     let t: TensorF2 = serde_json::from_value(meta.clone())?;
     t.validate()?;
@@ -418,8 +469,9 @@ fn main() -> Result<()> {
     );
     let n = o.threads as usize;
     let control = Control::install()?;
-    let pool = pool(n.saturating_sub((n / 4).max(1)).max(1), o.pin)?;
-    let verifier = self::pool(n, o.pin)?;
+    let cpus = cpus(o.pin, n);
+    let pool = pool(n.saturating_sub((n / 4).max(1)).max(1), cpus.clone())?;
+    let verifier = self::pool(n, cpus.clone())?;
     let until = Instant::now() + Duration::from_secs(o.time_limit);
     let live = Mutex::new(Live::new(&t, basis, n, &title, o.time_limit)?);
     let p = Problem {
@@ -428,6 +480,7 @@ fn main() -> Result<()> {
         opt: o,
         pool,
         check: verifier,
+        cpus,
         control,
         live,
         until,
@@ -436,6 +489,11 @@ fn main() -> Result<()> {
     let result = std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let job = scope.spawn(|| -> Result<Value> {
+            // Close the notification channel on any return, including unwind.
+            let _notify = tx;
+            if p.control.interrupted.load(Relaxed) {
+                return Ok(Value::Null);
+            }
             if let Some(path) = check {
                 ensure!(
                     fs::metadata(&path)?.len() <= sudriter_cert::MAX_BYTES as u64,
@@ -450,24 +508,19 @@ fn main() -> Result<()> {
                 p.run(cap, warm)
             }
         });
-        let monitor = scope.spawn(move || {
-            let res = job.join();
-            let _ = tx.send(());
-            res
-        });
         let mut next = Instant::now() + Duration::from_secs(5);
         while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
             rx.recv_timeout(Duration::from_millis(250))
         {
-            if p.control.dir.is_some() || Instant::now() >= next {
-                p.control.tick(&p.lock().summary())?;
-            }
             if Instant::now() >= next {
+                p.control.tick(&p.lock().summary())?;
                 p.lock().publish("running", "heartbeat")?;
                 next = Instant::now() + Duration::from_secs(5)
+            } else if !p.control.paused.load(Relaxed) {
+                p.control.check_markers()?;
             }
         }
-        monitor.join().unwrap().unwrap()
+        job.join().unwrap()
     });
     let stopped = p.control.finish(&p.lock().summary())?;
     p.lock().publish(

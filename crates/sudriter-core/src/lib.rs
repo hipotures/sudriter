@@ -93,6 +93,7 @@ pub struct Budget {
     pub until: Instant,
     pub stats: Arc<Counters>,
     pub optimized: bool,
+    pub walk_cpus: Arc<Vec<usize>>,
 }
 impl Budget {
     pub fn new(nodes: usize, limit: Duration) -> Self {
@@ -104,6 +105,7 @@ impl Budget {
             until: Instant::now() + limit,
             stats: Arc::default(),
             optimized: true,
+            walk_cpus: Default::default(),
         }
     }
     pub fn expired(&self) -> bool {

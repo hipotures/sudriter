@@ -92,13 +92,13 @@ pub fn discover_cpus(pin: PinMode) -> Vec<usize> {
         let kb = fs::read_to_string(&size_path)
             .map(|s| parse_cache_size_kb(&s))
             .unwrap_or(0);
-        if kb > best_l3_kb {
-            if let Ok(list_s) = fs::read_to_string(&list_path) {
-                let grp = parse_cpu_list(&list_s);
-                if !grp.is_empty() {
-                    best_l3_kb = kb;
-                    best_group = grp;
-                }
+        if kb > best_l3_kb
+            && let Ok(list_s) = fs::read_to_string(&list_path)
+        {
+            let grp = parse_cpu_list(&list_s);
+            if !grp.is_empty() {
+                best_l3_kb = kb;
+                best_group = grp;
             }
         }
     }

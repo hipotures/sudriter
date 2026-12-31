@@ -64,8 +64,9 @@ fn seed(t: &TensorF2, axis: usize, rng: &mut Random) -> Vec<Term> {
         let (i, j) = (rng.pick(a), rng.pick(a));
         if i != j {
             xs[i] ^= xs[j];
-            for k in 0..b {
-                mats[j][k] ^= mats[i][k]
+            let [dst, src] = mats.get_disjoint_mut([j, i]).unwrap();
+            for (v, w) in dst.iter_mut().zip(src) {
+                *v ^= *w
             }
         }
     }
@@ -152,6 +153,9 @@ impl ConstructiveBackend for Cpu {
                 let done = &done;
                 let first = &first;
                 scope.spawn(move || {
+                    if let Some(&cpu) = req.budget.walk_cpus.iter().rev().nth(worker) {
+                        bitops::affinity::pin_current_thread(cpu);
+                    }
                     let mut k = worker;
                     while !req.budget.expired() && !done.load(Relaxed) {
                         if req.plateau != Duration::ZERO
@@ -235,6 +239,8 @@ impl ConstructiveBackend for Cpu {
                                 // Support masks only prioritize restarts. A conflicting candidate
                                 // never contributes a negative verdict.
                                 if matches!(kind, Job::Full)
+                                    && i >= 4
+                                    && req.budget.stats.masks.iter().any(|m| m.load(Relaxed) != 0)
                                     && !allowed(
                                         &local
                                             .iter()
@@ -242,7 +248,6 @@ impl ConstructiveBackend for Cpu {
                                             .collect::<Vec<_>>(),
                                         &req.budget,
                                     )
-                                    && i >= 4
                                 {
                                     break;
                                 }
@@ -286,13 +291,13 @@ impl Race<'_> {
             let p = self.pool.install(|| rules::solve(&mut s, &self.budget));
             accept(p)
         };
-        let walk = || {
+        let walk = |budget: Budget| {
             let v = self.backend.search(Request {
                 input: t,
                 target: r,
                 seed,
-                workers: self.workers,
-                budget: self.budget.clone(),
+                workers: self.workers.max(1),
+                budget,
                 plateau: Duration::ZERO,
                 activity: self.activity,
             });
@@ -302,9 +307,19 @@ impl Race<'_> {
         };
         std::thread::scope(|scope| {
             if self.workers > 0 {
-                scope.spawn(walk);
+                scope.spawn(|| walk(self.budget.clone()));
+            } else {
+                // A single compute lane time-slices the two procedures.
+                let mut first = self.budget.clone();
+                first.until = first.until.min(Instant::now() + Duration::from_millis(5));
+                walk(first);
             }
-            reduce()
+            if !self.budget.expired() {
+                reduce()
+            }
+            if self.workers == 0 && !self.budget.expired() {
+                walk(self.budget.clone());
+            }
         });
         result.into_inner().unwrap()
     }
