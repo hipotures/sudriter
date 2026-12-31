@@ -90,7 +90,9 @@ An isolated installation may set `SUDRITER_NV_RUSTC` to the absolute path of the
 
 The dashboard shows the shortest checked decomposition (**Best**), the proven **Lower** bound, their **Gap**, the current **Target**, the mathematical **Verdict** and the execution **Stage**. For example, UNKNOWN with TIMEOUT means the budget ended before the target was decided. An exact boundary has gap zero.
 
-**Engine** identifies the flip backend selected after device detection. **Flips** counts successful moves in this run. **Σ Flips** includes the entire chain of resumed runs. The **Exact flip counts** table under **Construction and lifting** separates CPU and GPU contributions for both periods. The chart reports millions of flips per elapsed second. A GPU run can inherit CPU flips from an earlier run without starting a CPU walker.
+**Engine** identifies the flip backend selected after device detection. **Flips** shows successful moves and their average per second for this run. For example, `315B 2.6B/s` means about 315 billion moves at 2.6 billion per second. **Σ Flips** counts moves across the entire chain of resumed runs. The **Exact flip counts** table under **Construction and lifting** separates CPU and GPU contributions for both periods. The rate chart uses the interval between samples. A GPU run can inherit CPU flips without starting a CPU walker.
+
+**Rule totals** lists the most frequently executed rules first. **Calls** counts completed applications, **Hits** counts proven exclusions and **Time** measures inclusive rule time. Totals span all search targets and resumed runs with recorded counters. **Share** uses the sum of rule times as its denominator. The mixed projection chart counts cells in the current grid. An empty chart is expected when no grid was scheduled.
 
 An inconclusive capacity test may still improve the lower bound. Only a dual independently checked on the original tensor can raise the reported bound this way. To export that partial proof separately, run `solve` at one below the new lower bound and verify its certificate at the same cap.
 

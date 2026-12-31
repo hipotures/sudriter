@@ -140,9 +140,14 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         }
         assert!(matches!(progress["gpu"].as_str(), Some("on" | "off")));
         let summary = &sample["datasets"]["flip_summary"][0];
-        for field in ["engine", "flips", "total_flips"] {
+        for field in ["engine", "total_flips"] {
             assert!(summary[field].as_str().unwrap().chars().count() <= 7);
         }
+        let flips = summary["flips"].as_str().unwrap();
+        assert!(
+            flips.len() <= 11 && (flips == "0" || flips.ends_with("/s")),
+            "{flips}"
+        );
         assert_eq!(
             decision["gap"].as_u64(),
             progress["best"]
@@ -352,6 +357,12 @@ fn check_flip_counts(batch: &Path, out: &Value, engine: &str) {
         .unwrap();
     let data = &end["datasets"];
     assert_eq!(data["flip_summary"][0]["engine"], engine);
+    assert!(
+        data["flip_summary"][0]["flips"]
+            .as_str()
+            .unwrap()
+            .ends_with("/s")
+    );
     let rows = data["flip_counts"].as_array().unwrap();
     for (name, field) in [("CPU", "cpu_flips"), ("GPU", "gpu_flips"), ("All", "flips")] {
         let row = rows.iter().find(|row| row["engine"] == name).unwrap();
@@ -360,6 +371,45 @@ fn check_flip_counts(batch: &Path, out: &Value, engine: &str) {
             row["all_runs"],
             out["cumulative"][field].as_u64().unwrap().to_string()
         );
+    }
+}
+
+#[test]
+fn rule_totals_are_cumulative_sorted_and_independent_of_sample_count() {
+    let dir = sandbox();
+    let input = sudriter_core::generate::mm(6, 2, 2).unwrap();
+    fs::write(dir.join("input.json"), serde_json::to_vec(&input).unwrap()).unwrap();
+    let mut previous = 0;
+    for i in 0..3 {
+        let mut args = vec!["solve", "input.json", "--cap", "20"];
+        if i > 0 {
+            args.push("--resume");
+        }
+        let out = success(&mut segment(&dir, &args));
+        let metrics = out["metrics"].as_array().unwrap();
+        let calls: u64 = metrics.iter().map(|r| r["calls"].as_u64().unwrap()).sum();
+        assert!(calls > 0);
+        let batch = dir
+            .join("spool")
+            .join(out["experiment_id"].as_str().unwrap());
+        let mut paths: Vec<_> = fs::read_dir(batch.join("pending"))
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .collect();
+        paths.sort();
+        let mut totals = Vec::new();
+        for file in paths {
+            let sample = read(&file);
+            let rows = sample["datasets"]["rule_totals"].as_array().unwrap();
+            let values: Vec<_> = rows.iter().map(|r| r["calls"].as_u64().unwrap()).collect();
+            assert!(values.windows(2).all(|p| p[0] >= p[1]));
+            totals.push(values.iter().sum::<u64>());
+        }
+        assert_eq!(totals.first(), Some(&previous));
+        previous += calls;
+        assert_eq!(totals.last(), Some(&previous));
+        assert_eq!(out["cumulative"]["rules"]["partial"], false);
+        validate_spool(&batch);
     }
 }
 

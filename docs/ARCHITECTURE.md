@@ -57,6 +57,18 @@ The proof worker receives neither the incumbent nor its terms. The walk backend 
 
 CPU and GPU walks increment separate counters. The CLI adds them at sampling time. The flip engine label follows the resolved backend. Resume loads historical totals into a separate offset so the first rate sample cannot charge earlier work to a new device. The dashboard uses two new snapshot datasets to keep previous append schemas compatible. Compact counts use decimal suffixes. The detailed table stores exact counts as decimal strings to preserve all 64 bits in the browser.
 
+### Rule accounting on resume
+
+The producer publishes a complete `rule_totals` snapshot. It adds the parent's cumulative counters to finished budgets of this run and the current budget. Reading the active counters never changes them. Each budget enters the finished set once when the next budget starts. Calls, exclusions and nanoseconds are additive by rule name. Shares and yield use the combined durations. Current grid cells, stage, verdict and engine are local state. The CLI reports this run in `metrics` and the chain in `cumulative.rules`.
+
+Older checkpoints lack rule counters. Unavailable history is marked partial. For archives containing one proof target per run, the optional offline example recovers each terminal snapshot once. Supply the original checkpoint bytes followed by raw archives in chain order.
+
+```sh
+cargo run --locked --example import_rule_counts -- .sudriter/rule-counts CHECKPOINT.json X.json Y.json
+```
+
+Resume looks up this optional count file by the SHA-256 digest of the original checkpoint in the state directory's `rule-counts` subdirectory or under `../share/sudriter/rule-counts` relative to the binary directory. Checkpoint counters take priority. Historical hits without measured durations are omitted from yield calculations. The view labels the timing coverage. Only local telemetry reads the supplement. It never changes solver input, proof state or the old archives.
+
 ### Partial capacity evidence
 
 For an axis of dimension n, each nonzero direction is active for exactly 2^(n−1) binary masks. Summing all contraction ranks and dividing by that count, rounded upward, gives a lower bound. A scan that fails to exclude the requested target retains just its strongest uniform bound and axis. A permutation maps the axis back. A tensor change clears the hint. On an open root the independent checker evaluates the corresponding unit-weight dual against the original input at one below the proposed bound. Only a successful check can raise the displayed lower bound. Projections and candidate decompositions cannot publish a root bound. This uses the existing Capacity proof format. No partial result publishes a certificate for the outstanding target.

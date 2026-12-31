@@ -1,4 +1,5 @@
 use super::*;
+use metrics::RuleTotals;
 use sudriter_core::Counters;
 use sudriter_telemetry::{CUTS, View, timestamp};
 
@@ -32,21 +33,32 @@ impl Flips {
 }
 
 fn compact_flips(count: u64) -> String {
-    if count < 1000 {
-        return count.to_string();
-    }
     let mut value = count as f64;
-    for suffix in ["K", "M", "B", "T", "P", "E"] {
-        value /= 1000.;
-        if value < 999.995 {
-            let digits = format!("{value:.2}");
-            return format!(
-                "{}{suffix}",
-                digits.trim_end_matches('0').trim_end_matches('.')
-            );
+    let mut suffix = "";
+    for next in ["K", "M", "B", "T", "P", "E"] {
+        if value < 999.5 {
+            break;
         }
+        value /= 1000.;
+        suffix = next;
     }
-    unreachable!("all u64 values fit in exa units")
+    if value >= 9.95 || suffix.is_empty() {
+        return format!("{value:.0}{suffix}");
+    }
+    let digits = format!("{value:.1}");
+    format!(
+        "{}{suffix}",
+        digits.trim_end_matches('0').trim_end_matches('.')
+    )
+}
+
+fn flips_with_rate(count: u64, wall: f64) -> String {
+    let flips = compact_flips(count);
+    if count == 0 || wall <= 0. {
+        return flips;
+    }
+    let average = compact_flips((count as f64 / wall).round() as u64);
+    format!("{flips} {average}/s")
 }
 
 pub struct Live {
@@ -69,6 +81,8 @@ pub struct Live {
     pub verify: Option<f64>,
     pub emit: Option<f64>,
     pub stats: Arc<Counters>,
+    finished: RuleTotals,
+    pub(super) previous_rules: RuleTotals,
     pub activity: Arc<Activity>,
     pub verified: bool,
     pub checked_cells: usize,
@@ -122,6 +136,8 @@ impl Live {
             verify: None,
             emit: None,
             stats: Arc::default(),
+            finished: RuleTotals::default(),
+            previous_rules: RuleTotals::default(),
             activity: Arc::default(),
             verified: false,
             checked_cells: 0,
@@ -143,6 +159,22 @@ impl Live {
         }
         Ok(live)
     }
+    pub(super) fn begin_budget(&mut self, active: Arc<Counters>) {
+        self.lower = self.current_lower();
+        self.finished.include(&self.stats);
+        self.stats = active;
+    }
+
+    pub(super) fn run_rules(&self) -> RuleTotals {
+        let mut totals = self.finished.clone();
+        totals.include(&self.stats);
+        totals
+    }
+
+    pub(super) fn all_rules(&self) -> RuleTotals {
+        self.run_rules().combined(&self.previous_rules)
+    }
+
     pub(super) fn flips(&self) -> Flips {
         Flips {
             cpu: self.activity.cpu_flips.load(Relaxed),
@@ -205,7 +237,6 @@ impl Live {
         self.previous_lower = lower;
         let wall = self.started.elapsed().as_secs_f64();
         drop(descent);
-        let total = c.ns.iter().map(|x| x.load(Relaxed)).sum::<u64>();
         let mut row = json!({"time":timestamp(),"shape":self.shape,"basis":self.basis,"nnz":self.nnz,"phase":self.phase,"target":self.target,
  "best":best,"lower":lower,"wall":wall,"threads":self.threads,"gpu":if a.gpu_batches.load(Relaxed)>0{"on"}else{"off"},
  "check":if self.verified{"OK"}else if status=="running"{"pending"}else{"unproved"},
@@ -222,13 +253,17 @@ impl Live {
             row[name] = json!(0)
         }
         let mut taken = 0;
-        let rules=(0..N).map(|i|{
- let n=c.ns[i].load(Relaxed);let hits=c.wins[i].load(Relaxed);
- let name=NAMES[i];let count=c.cell_rules[i].load(Relaxed);taken+=count;
- let field=match name{"1C"=>"Weights1C","Labels2A"|"SpanCut"|"Capacity"|"Tight"|"Cross"|"Profile"|"RQ"|"Q4"=>name,_=>"LabelCut"};
- let sum=row[field].as_u64().unwrap()+count;row[field]=json!(sum);
- json!({"rule":name,"calls":c.calls[i].load(Relaxed),"hits":hits,"share":if total>0{Some(n as f64*100./total as f64)}else{None},"yield_sec":if n>0{Some(hits as f64*1e9/n as f64)}else{None}})
- }).collect::<Vec<_>>();
+        for (name, counter) in NAMES.into_iter().zip(&c.cell_rules) {
+            let count = counter.load(Relaxed);
+            taken += count;
+            let field = match name {
+                "1C" => "Weights1C",
+                "Labels2A" | "SpanCut" | "Capacity" | "Tight" | "Cross" | "Profile" | "RQ"
+                | "Q4" => name,
+                _ => "LabelCut",
+            };
+            row[field] = json!(row[field].as_u64().unwrap() + count);
+        }
         row["open"] = json!(c.planned.load(Relaxed).saturating_sub(taken));
         let hist=a.histogram.iter().enumerate().map(|(i,x)|json!({"residual_rank":if i==31{"31+".into()}else{i.to_string()},"hits":x.load(Relaxed)})).collect::<Vec<_>>();
         let targets = [
@@ -246,11 +281,11 @@ impl Live {
         let walks = json!({"wall":wall,"lifts":row["lifts"],
             "cpu":(run.cpu > 0).then(||cpu_delta as f64/1e6/seconds),
             "cuda":(run.gpu > 0).then(||gpu_delta as f64/1e6/seconds)});
-        let flips = json!({"engine":self.engine, "flips":compact_flips(run.total()),
+        let flips = json!({"engine":self.engine, "flips":flips_with_rate(run.total(), wall),
             "total_flips":compact_flips(cumulative.total())});
         v.sample(
             status,
-            json!({"history":history,"progress":[row],"rules":rules,"targets":targets,
+            json!({"history":history,"progress":[row],"rule_totals":self.all_rules().dashboard(),"targets":targets,
             "flip_summary":[flips],"flip_counts":run.rows(cumulative),
             "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]}),
         )
@@ -266,13 +301,20 @@ mod tests {
         for (n, expected) in [
             (0, "0"),
             (999, "999"),
-            (1024, "1.02K"),
+            (1024, "1K"),
             (999_999, "1M"),
-            (650_941_255_680, "650.94B"),
-            (u64::MAX, "18.45E"),
+            (100_000_000, "100M"),
+            (999_499_999, "999M"),
+            (999_500_000, "1B"),
+            (650_941_255_680, "651B"),
+            (u64::MAX, "18E"),
         ] {
             assert_eq!(compact_flips(n), expected);
         }
+        assert_eq!(flips_with_rate(0, 0.), "0");
+        assert_eq!(flips_with_rate(315_124_699_136, 120.), "315B 2.6B/s");
+        assert_eq!(flips_with_rate(36_000_000, 30.), "36M 1.2M/s");
+        assert_eq!(flips_with_rate(2_400_000_000, 2.), "2.4B 1.2B/s");
         let run = Flips { cpu: 0, gpu: 10 };
         let history = Flips {
             cpu: 7,

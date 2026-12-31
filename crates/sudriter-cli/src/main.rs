@@ -12,6 +12,7 @@ use sudriter_core::*;
 use sudriter_search::{Activity, ConstructiveBackend, Cpu, Race, check_entries};
 use sudriter_telemetry::{Control, atomic};
 mod live;
+mod metrics;
 mod resume;
 use live::Live;
 #[derive(Parser)]
@@ -329,7 +330,7 @@ impl Problem {
  "gpu_kernel_ms":l.activity.gpu_ns.load(Relaxed) as f64/1e6,"gpu_kernel_flips_per_s":l.kernel_rate(),
  "upper":l.best(),"lower":l.current_lower(),"proof_workers":self.pool.current_num_threads(),
  "threads":self.opt.threads,"flips":flips.total(),
- "wall_ms":ms(l.started),"metrics":(0..N).map(|i|json!({"rule":NAMES[i],"calls":c.calls[i].load(Relaxed),"hits":c.wins[i].load(Relaxed),"us":c.ns[i].load(Relaxed)/1000})).collect::<Vec<_>>()}),
+ "wall_ms":ms(l.started),"metrics":l.run_rules().report()}),
         )
     }
     fn inconclusive(&self, cap: usize, rank_mode: bool, best: &[Term]) -> Result<Value> {
@@ -411,11 +412,7 @@ impl Problem {
                 return self.inconclusive(r, direct.is_none(), &best);
             }
             let b = self.budget(self.until);
-            {
-                let mut live = self.lock();
-                live.lower = live.current_lower();
-                live.stats = b.stats.clone();
-            }
+            self.lock().begin_budget(b.stats.clone());
             let race = Race {
                 pool: &self.pool,
                 backend,
@@ -466,7 +463,7 @@ fn bench(p: &Problem, r: usize, rounds: u16) -> Result<Value> {
         for optimized in [false, true, false, true] {
             let mut b = p.budget(p.until);
             b.optimized = optimized;
-            p.lock().stats = b.stats.clone();
+            p.lock().begin_budget(b.stats.clone());
             p.stage("BOUNDARY_RACE", Some(r), if optimized { "B" } else { "A" })?;
             let mut s = NodeState::new(p.t.clone(), r);
             let st = Instant::now();

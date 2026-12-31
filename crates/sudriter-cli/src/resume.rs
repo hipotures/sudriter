@@ -67,6 +67,8 @@ struct Totals {
     lifts: u64,
     attempts: [u64; 3],
     histogram: [u64; 32],
+    #[serde(default)]
+    rules: Option<metrics::RuleTotals>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -169,10 +171,9 @@ impl History {
             );
         }
         let path = history.dir.join(format!("{id}.json"));
-        let saved: Checkpoint = serde_json::from_slice(
-            &fs::read(&path)
-                .with_context(|| format!("cannot read checkpoint {}", path.display()))?,
-        )?;
+        let bytes = fs::read(&path)
+            .with_context(|| format!("cannot read checkpoint {}", path.display()))?;
+        let mut saved: Checkpoint = serde_json::from_slice(&bytes)?;
         ensure!(
             saved.id == id && saved.work_id == history.work_id,
             "checkpoint does not match the tensor, command or cap"
@@ -210,6 +211,23 @@ impl History {
             );
         }
         check_bounds(t, meta, &saved)?;
+        if saved.totals.rules.is_none() && saved.visualis {
+            let file = format!("{:x}.json", Sha256::digest(&bytes));
+            let installed = env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.parent()?.join("share/sudriter/rule-counts")));
+            let local = history.dir.join("rule-counts");
+            saved.totals.rules = std::iter::once(local).chain(installed).find_map(|dir| {
+                let path = dir.join(&file);
+                if fs::metadata(&path).ok()?.len() > 16384 {
+                    return None;
+                }
+                metrics::RuleTotals::from_counts(&fs::read(path).ok()?)
+            });
+            if saved.totals.rules.is_some() {
+                eprintln!("Loaded archived rule counts. Timing starts with this run.");
+            }
+        }
         history.parent = Some(saved);
         Ok(history)
     }
@@ -219,6 +237,19 @@ impl History {
         def["run"]["work_id"] = json!(self.work_id);
         if let Some(parent) = &self.parent {
             def["continuation"] = json!({"from":parent.id, "elapsed":["wall"]});
+            let qualifier = match &parent.totals.rules {
+                Some(r) if r.partial_time => Some("timing since upgrade"),
+                Some(r) if !r.partial => None,
+                _ => Some("partial history"),
+            };
+            if let Some(note) = qualifier {
+                for widget in def["widgets"].as_array_mut().unwrap() {
+                    if widget["id"] == "breakdown" || widget["id"] == "cost" {
+                        widget["title"] =
+                            json!(format!("{} ({note})", widget["title"].as_str().unwrap()));
+                    }
+                }
+            }
         }
     }
 
@@ -235,6 +266,11 @@ impl History {
         let a = Activity::with_walk_salt(u64::from_str_radix(&live.id[..16], 16)?);
         // Accumulate only work counters. Rates and GPU activation are local.
         let prev = &parent.totals;
+        if let Some(rules) = &prev.rules {
+            live.previous_rules = rules.clone();
+        } else {
+            live.previous_rules.partial = true;
+        }
         live.inherited = live::Flips {
             cpu: prev
                 .flips
@@ -273,6 +309,7 @@ impl History {
             lifts: a.lifts.load(Relaxed),
             attempts: [&a.full, &a.residuals, &a.quotients].map(|x| x.load(Relaxed)),
             histogram: a.histogram.each_ref().map(|x| x.load(Relaxed)),
+            rules: Some(live.all_rules()),
         };
         if let Some(parent) = &self.parent {
             let prev = &parent.totals;

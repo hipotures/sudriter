@@ -1,0 +1,172 @@
+//! Rule counters are scoped to a proof budget. Accumulate each completed
+//! budget once, and only read the active budget when publishing a snapshot.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Metric {
+    pub calls: u64,
+    pub hits: u64,
+    pub ns: u64,
+    #[serde(default)]
+    pub untimed_hits: u64,
+}
+
+impl Metric {
+    fn add(&mut self, other: Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.hits = self.hits.saturating_add(other.hits);
+        self.ns = self.ns.saturating_add(other.ns);
+        self.untimed_hits = self.untimed_hits.saturating_add(other.untimed_hits);
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct RuleTotals {
+    // Persist by name so a change in dispatch order cannot reassign work.
+    pub by_rule: BTreeMap<String, Metric>,
+    pub partial: bool,
+    pub partial_time: bool,
+}
+
+impl RuleTotals {
+    // Older Visualis data contains counts and percentages but no durations.
+    // A read-only count supplement is keyed by the exact checkpoint bytes.
+    // It has no authority over proof inputs, bounds or the selected device.
+    pub fn from_counts(data: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Counts {
+            calls: u64,
+            hits: u64,
+        }
+        let rows: BTreeMap<String, Counts> = serde_json::from_slice(data).ok()?;
+        if rows.len() != N || NAMES.iter().any(|name| !rows.contains_key(*name)) {
+            return None;
+        }
+        let mut totals = Self {
+            partial_time: true,
+            ..Self::default()
+        };
+        for (name, Counts { calls, hits }) in rows {
+            if hits > calls || calls > (1 << 53) - 1 {
+                return None;
+            }
+            totals.by_rule.insert(
+                name,
+                Metric {
+                    calls,
+                    hits,
+                    ns: 0,
+                    untimed_hits: hits,
+                },
+            );
+        }
+        Some(totals)
+    }
+
+    pub fn include(&mut self, counters: &Counters) {
+        for (i, name) in NAMES.iter().enumerate() {
+            self.by_rule
+                .entry(name.to_string())
+                .or_default()
+                .add(Metric {
+                    calls: counters.calls[i].load(Relaxed),
+                    hits: counters.wins[i].load(Relaxed),
+                    ns: counters.ns[i].load(Relaxed),
+                    untimed_hits: 0,
+                });
+        }
+    }
+
+    pub fn combined(mut self, previous: &Self) -> Self {
+        self.partial |= previous.partial;
+        self.partial_time |= previous.partial_time;
+        for (name, value) in &previous.by_rule {
+            self.by_rule.entry(name.clone()).or_default().add(*value);
+        }
+        self
+    }
+
+    pub fn report(&self) -> Vec<Value> {
+        NAMES.iter().map(|name| {
+            let m = self.by_rule[*name];
+            json!({"rule": name, "calls": m.calls, "hits": m.hits, "us": m.ns / 1000, "ns": m.ns})
+        }).collect()
+    }
+
+    pub fn dashboard(&self) -> Vec<Value> {
+        let total: u128 = self.by_rule.values().map(|m| u128::from(m.ns)).sum();
+        let mut rules = NAMES;
+        rules.sort_by_key(|name| std::cmp::Reverse(self.by_rule[*name].calls));
+        rules
+            .iter()
+            .map(|name| {
+                let m = self.by_rule[*name];
+                json!({"rule": name, "calls": m.calls, "hits": m.hits,
+                "time_ms": m.ns as f64 / 1e6,
+                "share": (total > 0).then(|| m.ns as f64 * 100. / total as f64),
+                "yield_sec": (m.ns > 0).then(|| m.hits.saturating_sub(m.untimed_hits) as f64 * 1e9 / m.ns as f64)})
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archived_calls_do_not_inflate_measured_yield() {
+        let mut counts = json!({});
+        for name in NAMES {
+            counts[name] = json!({"calls": 0, "hits": 0});
+        }
+        counts[NAMES[0]] = json!({"calls": 4, "hits": 3});
+        let old = RuleTotals::from_counts(&serde_json::to_vec(&counts).unwrap()).unwrap();
+        let current = Counters::default();
+        current.calls[0].store(2, Relaxed);
+        current.wins[0].store(1, Relaxed);
+        current.ns[0].store(1_000_000, Relaxed);
+        let mut run = RuleTotals::default();
+        run.include(&current);
+        let total = run.combined(&old);
+        assert!(total.partial_time && !total.partial);
+        let rows = total.dashboard();
+        assert_eq!(rows[0]["calls"], 6);
+        assert_eq!(rows[0]["hits"], 4);
+        assert_eq!(rows[0]["yield_sec"], 1000.);
+        counts[NAMES[0]]["hits"] = json!(5);
+        assert!(RuleTotals::from_counts(&serde_json::to_vec(&counts).unwrap()).is_none());
+    }
+
+    #[test]
+    fn cumulative_snapshots_sum_work_once_and_recompute_rates() {
+        let first = Counters::default();
+        first.calls[1].store(7, Relaxed);
+        first.wins[1].store(2, Relaxed);
+        first.ns[1].store(2_000_000, Relaxed);
+        let mut past = RuleTotals::default();
+        past.include(&first);
+        let current = Counters::default();
+        current.calls[0].store(1, Relaxed);
+        current.ns[0].store(1_000_000, Relaxed);
+        current.calls[1].store(3, Relaxed);
+        current.wins[1].store(1, Relaxed);
+        current.ns[1].store(1_000_000, Relaxed);
+        let mut run = RuleTotals::default();
+        run.include(&current);
+        for _ in 0..5 {
+            let rows = run.clone().combined(&past).dashboard();
+            assert_eq!(rows[0]["rule"], NAMES[1]);
+            assert_eq!(rows[0]["calls"], 10);
+            assert_eq!(rows[0]["hits"], 3);
+            assert_eq!(rows[0]["time_ms"], 3.);
+            assert_eq!(rows[0]["share"], 75.);
+            assert_eq!(rows[0]["yield_sec"], 1000.);
+            assert_eq!(rows[1]["calls"], 1);
+            assert_eq!(rows[2]["rule"], NAMES[2]);
+            assert!(rows[2]["yield_sec"].is_null());
+        }
+    }
+}

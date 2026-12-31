@@ -20,13 +20,17 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "shape" | "basis" | "phase" | "gpu" | "check" | "event" | "kind" | "rule"
                 | "verdict" | "stage" | "residual_rank" | "engine" | "flips" | "total_flips"
                 | "this_run" | "all_runs" => "string",
-                "wall" | "solve_ms" | "verify_ms" | "raw" | "zstd" | "share" | "yield_sec"
-                | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean" | "cpu" | "cuda" => {
-                    "number"
-                }
+                "wall" | "solve_ms" | "verify_ms" | "time_ms" | "raw" | "zstd" | "share"
+                | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
+                | "cpu" | "cuda" => "number",
                 _ => "integer",
             };
             let mut d = json!({"id":name,"type":ty});
+            if name == "time_ms" {
+                d["label"] = json!("Time");
+            } else if name == "yield_sec" {
+                d["label"] = json!("Yield");
+            }
             if ty == "time" {
                 d["domain"] = json!("temporal")
             }
@@ -64,7 +68,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             }
             let unit = match name {
                 "wall" => "s",
-                "solve_ms" | "verify_ms" => "ms",
+                "solve_ms" | "verify_ms" | "time_ms" => "ms",
                 "raw" | "zstd" => "kB",
                 "share" | "lean" => "%",
                 "yield_sec" => "cuts/s",
@@ -153,7 +157,7 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     widgets.extend([
  chart("bounds","Best verified decomposition and proven lower bound","history","wall","Rank","",&["best","lower","warmup_end","sat_hit","unsat_proven"]),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),
- chart("cost","Inclusive rule time and yield","rules","rule","Share %","Cuts/s",&["share","yield_sec"]),
+ chart("cost","Inclusive rule time and yield","rule_totals","rule","Share %","Cuts/s",&["share","yield_sec"]),
  chart("walk","Flip rate and cumulative lifts","walks","wall","M flips/s","Lifts",&["cpu","cuda","lifts"]),
  chart("hist","Best residual rank per lift","histogram","residual_rank","Lifts","",&["hits"]),
  chart("sizes","Certificate transport","progress","wall","kB","",&["raw","zstd"]),
@@ -161,20 +165,20 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
  json!({"id":"score","kind":"table","title":"Certificate and formalization","datasets":["proof"]}),
  json!({"id":"jobs","kind":"table","title":"Constructive targets","datasets":["targets"]}),
  json!({"id":"counts","kind":"table","title":"Exact flip counts","datasets":["flip_counts"]}),
- json!({"id":"breakdown","kind":"table","title":"Rule totals","datasets":["rules"]})
+ json!({"id":"breakdown","kind":"table","title":"Rule totals","datasets":["rule_totals"]})
  ]);
     let mut run = json!({"cadence_s":cadence});
     if seconds > 0 {
         run["budget_s"] = json!(seconds)
     }
-    json!({"run":run,"description":"Best is the length of the shortest verified decomposition. Lower is the proven rank bound. Gap is their difference. EXACT means the bounds meet. SAT and UNSAT decide only the requested target. A timeout leaves the target unresolved. Engine and Flips describe this run. Σ Flips includes all previous runs in this chain. K, M, B and T denote thousands, millions, billions and trillions. The exact counts table separates CPU and GPU work. Rates use elapsed time between samples. Rule shares use inclusive invocation time. Open includes pending cells. Lean coverage counts rule files with checked theorems.",
+    json!({"run":run,"description":"Best is the length of the shortest verified decomposition. Lower is the proven rank bound. Gap is their difference. EXACT means the bounds meet. SAT and UNSAT decide only the requested target. A timeout leaves the target unresolved. Engine identifies the flip backend. Flips shows the count and average per second for this run. Σ Flips includes all previous runs in this chain. K, M, B and T denote thousands, millions, billions and trillions. The exact counts table separates CPU and GPU work. The rate chart uses intervals between samples. Rule totals add calls, exclusions and inclusive time across budgets and runs. Shares use the sum of measured rule times. Open includes pending cells. Lean coverage counts rule files with checked theorems.",
  "datasets":[dataset("progress","append",&format!("time shape nnz basis phase event target best lower wall threads gpu raw zstd check solve_ms verify_ms flip_rate lifts warmup_end sat_hit unsat_proven {}",fields.join(" "))),
  dataset("history","append","wall best lower warmup_end sat_hit unsat_proven"),
  dataset("decision","snapshot","gap verdict stage"),
  dataset("walks","append","wall cpu cuda lifts"),
  dataset("flip_summary","snapshot","engine flips total_flips"),
  dataset("flip_counts","snapshot","engine this_run all_runs"),
- dataset("rules","snapshot","rule calls hits share yield_sec"),dataset("histogram","snapshot","residual_rank hits"),
+ dataset("rule_totals","snapshot","rule calls hits time_ms share yield_sec"),dataset("histogram","snapshot","residual_rank hits"),
  dataset("proof","snapshot","ratio emit_rate verify_rate lean"),dataset("targets","snapshot","kind attempts")],
  "widgets":widgets,"layout":[{"title":"Sudriter","panels":[
  {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
