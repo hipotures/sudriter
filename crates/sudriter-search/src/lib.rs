@@ -17,6 +17,8 @@ use walk::{WalkParams, Walker};
 
 #[derive(Default)]
 pub struct Activity {
+    // Independent restarts must not replay the same deterministic walks.
+    walk_salt: u64,
     pub flips: AtomicU64,
     pub gpu_flips: AtomicU64,
     pub gpu_batches: AtomicU64,
@@ -34,6 +36,12 @@ pub struct Activity {
     pub descent: Mutex<Vec<(Instant, usize)>>,
 }
 impl Activity {
+    pub fn with_walk_salt(walk_salt: u64) -> Self {
+        Self {
+            walk_salt,
+            ..Self::default()
+        }
+    }
     pub fn best_model(&self) -> Option<Vec<Term>> {
         self.incumbent.lock().unwrap().clone()
     }
@@ -214,8 +222,10 @@ impl ConstructiveBackend for Cpu {
                             break;
                         }
                         let (kind, job, target) = task(t, k, first, req.target, req.activity);
-                        let salt = 0xa44b10u64
-                            .wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(k as u64 + 1));
+                        let salt = (0xa44b10u64
+                            .wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(k as u64 + 1))
+                            ^ req.activity.walk_salt)
+                            .max(1);
                         let init = if matches!(kind, Job::Full) && k % 5 == 0 {
                             req.activity.best_model().unwrap_or_else(|| first.clone())
                         } else {

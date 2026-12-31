@@ -279,7 +279,9 @@ impl ConstructiveBackend for Cuda {
             .ctx
             .new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
         let mut last = Instant::now();
-        let mut rng = Rng::new(0x73d7_4e53_257f_2199 ^ req.activity.gpu_batches.load(Relaxed));
+        let mut rng = Rng::new(
+            0x73d7_4e53_257f_2199 ^ req.activity.gpu_batches.load(Relaxed) ^ req.activity.walk_salt,
+        );
         let mut epoch = 0;
         let mut steps = 256_u32;
         let mut pending = Vec::<(Job, Vec<Term>)>::new();
