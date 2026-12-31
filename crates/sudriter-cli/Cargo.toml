@@ -1,0 +1,32 @@
+[package]
+name = "sudriter-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sudriter-core.workspace = true
+sudriter-cert.workspace = true
+sudriter-search.workspace = true
+sudriter-sat.workspace = true
+sudriter-telemetry.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+rayon.workspace = true
+clap = {version = "4.6", features = ["derive"]}
+
+[[bin]]
+name = "sudriter"
+path = "src/main.rs"
+
+[[test]]
+name = "oracle"
+path = "../../tests/oracle.rs"
+[[test]]
+name = "ss3"
+path = "../../tests/ss3.rs"
+[[test]]
+name = "adversarial"
+path = "../../tests/adversarial.rs"

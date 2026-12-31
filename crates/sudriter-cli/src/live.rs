@@ -1,0 +1,118 @@
+use super::*;
+use sudriter_core::Counters;
+use sudriter_telemetry::{CUTS, View, timestamp};
+pub struct Live {
+    pub view: Option<View>,
+    pub shape: String,
+    pub basis: String,
+    pub nnz: u32,
+    pub threads: usize,
+    pub started: Instant,
+    pub phase: &'static str,
+    pub target: Option<usize>,
+    pub upper: Option<usize>,
+    pub lower: usize,
+    pub raw: Option<usize>,
+    pub bytes: Option<usize>,
+    pub solve: Option<f64>,
+    pub verify: Option<f64>,
+    pub emit: Option<f64>,
+    pub stats: Arc<Counters>,
+    pub activity: Arc<Activity>,
+    pub verified: bool,
+    pub checked_cells: usize,
+    prev_flips: u64,
+    prev: Instant,
+}
+impl Live {
+    pub fn new(
+        t: &TensorF2,
+        basis: String,
+        threads: usize,
+        title: &str,
+        secs: u64,
+    ) -> Result<Self> {
+        let view = if std::env::var_os("VISUALIS_SPOOL").is_some() {
+            Some(View::open(title, sudriter_telemetry::definition(5, secs))?)
+        } else {
+            None
+        };
+        let [a, b, c] = t.dims;
+        Ok(Self {
+            view,
+            shape: format!("{a}×{b}×{c}"),
+            basis,
+            nnz: t.bits.iter().map(|x| x.count_ones()).sum(),
+            threads,
+            started: Instant::now(),
+            phase: "BOUNDARY_RACE",
+            target: None,
+            upper: None,
+            lower: t.ranks().into_iter().max().unwrap(),
+            raw: None,
+            bytes: None,
+            solve: None,
+            verify: None,
+            emit: None,
+            stats: Arc::default(),
+            activity: Arc::default(),
+            verified: false,
+            checked_cells: 0,
+            prev_flips: 0,
+            prev: Instant::now(),
+        })
+    }
+    pub fn summary(&self) -> Value {
+        json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.upper,"lower":self.lower,"cells":self.stats.cells.load(Relaxed),"verified":self.verified,"wall_s":self.started.elapsed().as_secs_f64()})
+    }
+    pub fn publish(&mut self, status: &str, event: &str) -> Result<()> {
+        let Some(v) = &self.view else { return Ok(()) };
+        let c = &self.stats;
+        let a = &self.activity;
+        let f = a.flips.load(Relaxed);
+        let rate =
+            f.saturating_sub(self.prev_flips) as f64 / self.prev.elapsed().as_secs_f64().max(1e-8);
+        self.prev = Instant::now();
+        self.prev_flips = f;
+        let best = match a.best.load(Relaxed) {
+            0 => self.upper,
+            n => Some(self.upper.unwrap_or(usize::MAX).min(n as usize)),
+        };
+        let total = c.ns.iter().map(|x| x.load(Relaxed)).sum::<u64>();
+        let mut row = json!({"time":timestamp(),"shape":self.shape,"basis":self.basis,"nnz":self.nnz,"phase":self.phase,"target":self.target,
+ "best":best,"lower":self.lower,"wall":self.started.elapsed().as_secs_f64(),"threads":self.threads,"gpu":"off","check":if self.verified{"OK"}else{"pending"},
+ "raw":self.raw.map(|x|x as f64/1000.),"zstd":self.bytes.map(|x|x as f64/1000.),"solve_ms":self.solve,"verify_ms":self.verify,
+ "event":event,"lifts":a.lifts.load(Relaxed),"flip_rate":rate});
+        for k in ["warmup_end", "sat_hit", "unsat_proven"] {
+            row[k] = if event == k {
+                json!(self.target.or(best))
+            } else {
+                Value::Null
+            }
+        }
+        for name in CUTS {
+            row[name] = json!(0)
+        }
+        let mut taken = 0;
+        let rules=(0..N).map(|i|{
+ let n=c.ns[i].load(Relaxed);let hits=c.wins[i].load(Relaxed);
+ let name=NAMES[i];let count=c.cell_rules[i].load(Relaxed);taken+=count;
+ let field=match name{"1C"=>"Weights1C","Labels2A"|"SpanCut"|"Capacity"|"Tight"|"Cross"|"Profile"|"RQ"|"Q4"=>name,_=>"LabelCut"};
+ let sum=row[field].as_u64().unwrap()+count;row[field]=json!(sum);
+ json!({"rule":name,"calls":c.calls[i].load(Relaxed),"hits":hits,"share":if total>0{Some(n as f64*100./total as f64)}else{None},"yield_sec":if n>0{Some(hits as f64*1e9/n as f64)}else{None}})
+ }).collect::<Vec<_>>();
+        row["open"] = json!(c.planned.load(Relaxed).saturating_sub(taken));
+        let hist=a.histogram.iter().enumerate().map(|(i,x)|json!({"residual_rank":if i==31{"31+".into()}else{i.to_string()},"hits":x.load(Relaxed)})).collect::<Vec<_>>();
+        let targets = [
+            ("full", &a.full),
+            ("residual", &a.residuals),
+            ("quotient", &a.quotients),
+        ]
+        .map(|(k, q)| json!({"kind":k,"attempts":q.load(Relaxed)}));
+        let proof = json!({"ratio":self.solve.zip(self.verify).filter(|x|x.1>0.).map(|(x,y)|x/y),
+ "emit_rate":self.bytes.zip(self.emit).filter(|x|x.1>0.).map(|(x,y)|x as f64/(1000.*y)),
+ "verify_rate":self.verify.filter(|x|*x>0.&&self.checked_cells>0).map(|x|1000.*self.checked_cells as f64/x),
+ "lean":option_env!("SUDRITER_LEAN_PERCENT").and_then(|v|v.parse::<f64>().ok())});
+        v.sample(status,json!({"progress":[row],"rules":rules,"targets":targets,"histogram":hist,"proof":[proof]}))
+    }
+}
