@@ -235,6 +235,13 @@ impl History {
         let a = Activity::with_walk_salt(u64::from_str_radix(&live.id[..16], 16)?);
         // Accumulate only work counters. Rates and GPU activation are local.
         let prev = &parent.totals;
+        live.inherited = live::Flips {
+            cpu: prev
+                .flips
+                .checked_sub(prev.gpu_flips)
+                .context("invalid checkpoint flip totals")?,
+            gpu: prev.gpu_flips,
+        };
         a.lifts.store(prev.lifts, Relaxed);
         for (counter, value) in [&a.full, &a.residuals, &a.quotients]
             .into_iter()
@@ -257,11 +264,12 @@ impl History {
 
     pub fn finish(&self, live: &mut Live, budget_s: u64, out: &mut Value) -> Result<()> {
         let a = &live.activity;
+        let flips = live.inherited.plus(live.flips());
         let mut totals = Totals {
             budget_s,
             wall_ms: ms(live.started),
-            flips: a.flips.load(Relaxed),
-            gpu_flips: a.gpu_flips.load(Relaxed),
+            flips: flips.total(),
+            gpu_flips: flips.gpu,
             lifts: a.lifts.load(Relaxed),
             attempts: [&a.full, &a.residuals, &a.quotients].map(|x| x.load(Relaxed)),
             histogram: a.histogram.each_ref().map(|x| x.load(Relaxed)),
@@ -270,14 +278,13 @@ impl History {
             let prev = &parent.totals;
             totals.budget_s = totals.budget_s.saturating_add(prev.budget_s);
             totals.wall_ms += prev.wall_ms;
-            totals.flips = totals.flips.saturating_add(prev.flips);
-            totals.gpu_flips = totals.gpu_flips.saturating_add(prev.gpu_flips);
             out["resumed_from"] = json!(parent.id);
         }
         out["experiment_id"] = json!(live.id);
         out["name"] = json!(self.name);
         out["session_id"] = self.session["id"].clone();
         out["cumulative"] = json!(&totals);
+        out["cumulative"]["cpu_flips"] = json!(flips.cpu);
         if let Some(model) = live.checkpoint.take() {
             let saved = Checkpoint {
                 id: live.id.clone(),

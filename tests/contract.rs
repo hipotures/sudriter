@@ -110,12 +110,22 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
     assert_eq!(def["layout"][0]["panels"].as_array().unwrap().len(), 6);
     assert_eq!(
         def["layout"][0]["panels"][0]["widgets"],
-        serde_json::json!(["best", "lower", "gap", "target", "verdict", "stage"])
+        serde_json::json!([
+            "best",
+            "lower",
+            "gap",
+            "target",
+            "verdict",
+            "stage",
+            "engine",
+            "flips",
+            "total_flips"
+        ])
     );
     let widgets = def["widgets"].as_array().unwrap();
-    assert_eq!(widgets.iter().filter(|w| w["kind"] == "kpi").count(), 6);
+    assert_eq!(widgets.iter().filter(|w| w["kind"] == "kpi").count(), 9);
     for kpi in widgets.iter().filter(|w| w["kind"] == "kpi") {
-        assert!(kpi["title"].as_str().unwrap().len() <= 7);
+        assert!(kpi["title"].as_str().unwrap().chars().count() <= 7);
     }
     let mut terminal = 0;
     for file in fs::read_dir(batch.join("pending")).unwrap() {
@@ -129,6 +139,10 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
             assert!(decision[field].as_str().unwrap().len() <= 7);
         }
         assert!(matches!(progress["gpu"].as_str(), Some("on" | "off")));
+        let summary = &sample["datasets"]["flip_summary"][0];
+        for field in ["engine", "flips", "total_flips"] {
+            assert!(summary[field].as_str().unwrap().chars().count() <= 7);
+        }
         assert_eq!(
             decision["gap"].as_u64(),
             progress["best"]
@@ -166,6 +180,7 @@ fn runner_rank() {
     assert_eq!(out["gpu_flips"], 0);
     assert_eq!(out["cpu_flips"], out["flips"]);
     let batch = inspect(&dir, "completed");
+    check_flip_counts(&batch, &out, "CPU");
     assert_eq!(read(&dir.join("heartbeat"))["verified"], true);
     validate_spool(&batch);
 }
@@ -247,6 +262,7 @@ fn gpu_witness_and_independent_cpu_proof() {
     let compressed = fs::read(dir.join("boundary.sdt.zst")).unwrap();
     sudriter_cert::verify_bytes(&tensor, 14, &compressed).unwrap();
     let batch = inspect(&dir, "completed");
+    check_flip_counts(&batch, &out, "GPU");
     let mut flips_reported = false;
     for file in fs::read_dir(batch.join("pending")).unwrap() {
         let sample = read(&file.unwrap().path());
@@ -307,6 +323,10 @@ fn stop_and_signals() {
 }
 
 fn segment(dir: &Path, args: &[&str]) -> Command {
+    segment_with_engine(dir, args, "off")
+}
+
+fn segment_with_engine(dir: &Path, args: &[&str], engine: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_sudriter"));
     c.current_dir(dir)
         .env_remove("SUDRITER_STATE_DIR")
@@ -314,7 +334,7 @@ fn segment(dir: &Path, args: &[&str]) -> Command {
         .env("A2_SESSION", "segment-contract")
         .env("VISUALIS_SPOOL", dir.join("spool"))
         .args(args)
-        .args(["--gpu", "off", "--time-limit", "1", "--threads", "2"]);
+        .args(["--gpu", engine, "--time-limit", "1", "--threads", "2"]);
     c
 }
 
@@ -322,6 +342,58 @@ fn success(c: &mut Command) -> Value {
     let r = c.output().unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     serde_json::from_slice(&r.stdout).unwrap()
+}
+
+fn check_flip_counts(batch: &Path, out: &Value, engine: &str) {
+    let end = fs::read_dir(batch.join("pending"))
+        .unwrap()
+        .map(|f| read(&f.unwrap().path()))
+        .find(|m| m["status"] == "completed")
+        .unwrap();
+    let data = &end["datasets"];
+    assert_eq!(data["flip_summary"][0]["engine"], engine);
+    let rows = data["flip_counts"].as_array().unwrap();
+    for (name, field) in [("CPU", "cpu_flips"), ("GPU", "gpu_flips"), ("All", "flips")] {
+        let row = rows.iter().find(|row| row["engine"] == name).unwrap();
+        assert_eq!(row["this_run"], out[field].as_u64().unwrap().to_string());
+        assert_eq!(
+            row["all_runs"],
+            out["cumulative"][field].as_u64().unwrap().to_string()
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn gpu_resume_keeps_prior_cpu_flips_out_of_the_active_run() {
+    let dir = sandbox();
+    let input = sudriter_core::generate::mm(6, 2, 2).unwrap();
+    fs::write(dir.join("input.json"), serde_json::to_vec(&input).unwrap()).unwrap();
+    let x = success(&mut segment(
+        &dir,
+        &["rank", "input.json", "--warmup-secs", "1"],
+    ));
+    assert!(x["cpu_flips"].as_u64().unwrap() > 0);
+    let y = success(&mut segment_with_engine(
+        &dir,
+        &["rank", "input.json", "--resume"],
+        "auto",
+    ));
+    assert_eq!(y["resumed_from"], x["experiment_id"]);
+    assert_eq!(y["gpu"], true);
+    assert!(y["gpu_flips"].as_u64().unwrap() > 0);
+    assert_eq!(y["cpu_flips"], 0);
+    assert_eq!(y["cumulative"]["cpu_flips"], x["flips"]);
+    assert_eq!(y["cumulative"]["gpu_flips"], y["flips"]);
+    let batch = dir.join("spool").join(y["experiment_id"].as_str().unwrap());
+    check_flip_counts(&batch, &y, "GPU");
+    validate_spool(&batch);
+    for file in fs::read_dir(batch.join("pending")).unwrap() {
+        let m = read(&file.unwrap().path());
+        assert!(m["datasets"]["walks"][0]["cpu"].is_null());
+        assert_eq!(m["datasets"]["flip_summary"][0]["engine"], "GPU");
+    }
 }
 
 fn rejected(c: &mut Command, reason: &str) {
@@ -435,6 +507,7 @@ fn rank_resume_rechecks_bounds_and_continues_one_session() {
     assert_eq!(read(&checkpoint), saved);
     let first = spool.join(id);
     let second = spool.join(y["experiment_id"].as_str().unwrap());
+    check_flip_counts(&second, &y, "CPU");
     validate_spool(&first);
     validate_spool(&second);
     let dx = read(&first.join("definitions/00000001.json"));
@@ -462,6 +535,12 @@ fn rank_resume_rechecks_bounds_and_continues_one_session() {
     assert_eq!(row["best"], x["upper"]);
     assert_eq!(row["lower"], x["lower"]);
     assert_eq!(row["lifts"], x["cumulative"]["lifts"]);
+    assert_eq!(start["datasets"]["flip_summary"][0]["flips"], "0");
+    let inherited = &start["datasets"]["flip_counts"][2];
+    assert_eq!(
+        inherited["all_runs"],
+        x["flips"].as_u64().unwrap().to_string()
+    );
 }
 
 #[test]

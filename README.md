@@ -84,11 +84,13 @@ An isolated installation may set `SUDRITER_NV_RUSTC` to the absolute path of the
 * `--gpu auto` is the default. It selects CUDA when compiled in and available, falling back to CPU walks if initialization fails.
 * `--gpu off` always selects the CPU walker. `--gpu on` requires CUDA. Device indices follow `CUDA_VISIBLE_DEVICES`. Execution errors stop the race.
 * With CUDA active, all flips run on the GPU, including after an inconclusive reduction. The CPU verifies every improvement, lifts quotient solutions, and handles lower bounds and proofs. In rank mode, `--witness` preserves the best checked decomposition on timeout. A run with `verdict=UNKNOWN` still reports the interval `[lower, upper]`. The requested cap remains unresolved.
-* To test an actual device, run `cargo test --locked --workspace --features cuda -- --include-ignored --test-threads=1`. The two device tests require a working GPU.
+* To test an actual device, run `cargo test --locked --workspace --features cuda -- --include-ignored --test-threads=1`. The device tests require a working GPU.
 
 ## Reading the result
 
-The dashboard shows the shortest checked decomposition (**Best**), the proven **Lower** bound, their **Gap**, the current **Target**, the mathematical **Verdict** and the execution **Stage**. For example, UNKNOWN with TIMEOUT means the budget ended before the target was decided. An exact boundary has gap zero. The construction chart reports successful CPU and CUDA flips in millions per elapsed second. Device inventory and resource graphs belong to Visualis.
+The dashboard shows the shortest checked decomposition (**Best**), the proven **Lower** bound, their **Gap**, the current **Target**, the mathematical **Verdict** and the execution **Stage**. For example, UNKNOWN with TIMEOUT means the budget ended before the target was decided. An exact boundary has gap zero.
+
+**Engine** identifies the flip backend selected after device detection. **Flips** counts successful moves in this run. **Σ Flips** includes the entire chain of resumed runs. The **Exact flip counts** table under **Construction and lifting** separates CPU and GPU contributions for both periods. The chart reports millions of flips per elapsed second. A GPU run can inherit CPU flips from an earlier run without starting a CPU walker.
 
 An inconclusive capacity test may still improve the lower bound. Only a dual independently checked on the original tensor can raise the reported bound this way. To export that partial proof separately, run `solve` at one below the new lower bound and verify its certificate at the same cap.
 

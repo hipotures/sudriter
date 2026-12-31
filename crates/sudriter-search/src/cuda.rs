@@ -255,7 +255,6 @@ fn record(act: &Activity, records: &[u32], ms: f32) {
         .iter()
         .map(|row| row[3] as u64)
         .sum();
-    act.flips.fetch_add(flips, Relaxed);
     act.gpu_flips.fetch_add(flips, Relaxed);
     act.gpu_ns.fetch_add((ms as f64 * 1e6) as u64, Relaxed);
     act.gpu_batches.fetch_add(1, Relaxed);

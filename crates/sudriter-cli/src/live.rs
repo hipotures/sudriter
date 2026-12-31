@@ -1,6 +1,54 @@
 use super::*;
 use sudriter_core::Counters;
 use sudriter_telemetry::{CUTS, View, timestamp};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Flips {
+    pub cpu: u64,
+    pub gpu: u64,
+}
+
+impl Flips {
+    pub fn total(self) -> u64 {
+        self.cpu.saturating_add(self.gpu)
+    }
+
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            cpu: self.cpu.saturating_add(other.cpu),
+            gpu: self.gpu.saturating_add(other.gpu),
+        }
+    }
+
+    fn rows(self, cumulative: Self) -> [Value; 3] {
+        [
+            ("GPU", self.gpu, cumulative.gpu),
+            ("CPU", self.cpu, cumulative.cpu),
+            ("All", self.total(), cumulative.total()),
+        ]
+        // Decimal strings preserve every digit beyond the browser's safe integer range.
+        .map(|(engine, run, total)| json!({"engine":engine, "this_run":run.to_string(), "all_runs":total.to_string()}))
+    }
+}
+
+fn compact_flips(count: u64) -> String {
+    if count < 1000 {
+        return count.to_string();
+    }
+    let mut value = count as f64;
+    for suffix in ["K", "M", "B", "T", "P", "E"] {
+        value /= 1000.;
+        if value < 999.995 {
+            let digits = format!("{value:.2}");
+            return format!(
+                "{}{suffix}",
+                digits.trim_end_matches('0').trim_end_matches('.')
+            );
+        }
+    }
+    unreachable!("all u64 values fit in exa units")
+}
+
 pub struct Live {
     pub id: String,
     pub view: Option<View>,
@@ -24,8 +72,9 @@ pub struct Live {
     pub activity: Arc<Activity>,
     pub verified: bool,
     pub checked_cells: usize,
-    prev_flips: u64,
-    prev_gpu_flips: u64,
+    pub(super) inherited: Flips,
+    previous: Flips,
+    engine: &'static str,
     reported: usize,
     prev: Instant,
 }
@@ -37,6 +86,7 @@ impl Live {
         title: &str,
         secs: u64,
         history: Option<&resume::History>,
+        cuda: bool,
     ) -> Result<Self> {
         let view = if std::env::var_os("VISUALIS_SPOOL").is_some() {
             let mut def = sudriter_telemetry::definition(5, secs);
@@ -75,8 +125,15 @@ impl Live {
             activity: Arc::default(),
             verified: false,
             checked_cells: 0,
-            prev_flips: 0,
-            prev_gpu_flips: 0,
+            inherited: Flips::default(),
+            previous: Flips::default(),
+            engine: if history.is_none() {
+                "—"
+            } else if cuda {
+                "GPU"
+            } else {
+                "CPU"
+            },
             reported: 0,
             prev: Instant::now(),
         };
@@ -85,6 +142,12 @@ impl Live {
             live.previous_lower = live.lower;
         }
         Ok(live)
+    }
+    pub(super) fn flips(&self) -> Flips {
+        Flips {
+            cpu: self.activity.cpu_flips.load(Relaxed),
+            gpu: self.activity.gpu_flips.load(Relaxed),
+        }
     }
     pub fn best(&self) -> Option<usize> {
         match self.activity.best.load(Relaxed) {
@@ -122,16 +185,15 @@ impl Live {
         let Some(v) = &self.view else { return Ok(()) };
         let c = &self.stats;
         let a = &self.activity;
-        let gpu = a.gpu_flips.load(Relaxed);
-        let f = a.flips.load(Relaxed);
+        let run = self.flips();
+        let cumulative = self.inherited.plus(run);
         let now = Instant::now();
         let seconds = (now - self.prev).as_secs_f64().max(1e-8);
-        let delta = f.saturating_sub(self.prev_flips);
-        let gpu_delta = gpu.saturating_sub(self.prev_gpu_flips);
-        let rate = delta as f64 / seconds;
+        let cpu_delta = run.cpu.saturating_sub(self.previous.cpu);
+        let gpu_delta = run.gpu.saturating_sub(self.previous.gpu);
+        let rate = (cpu_delta as f64 + gpu_delta as f64) / seconds;
         self.prev = now;
-        self.prev_flips = f;
-        self.prev_gpu_flips = gpu;
+        self.previous = run;
         let descent = a.descent.lock().unwrap();
         let mut history: Vec<Value> = descent[self.reported..].iter().map(|(instant,rank)| {
             json!({"wall":instant.saturating_duration_since(self.started).as_secs_f64(),
@@ -182,12 +244,43 @@ impl Live {
         history.push(json!({"wall":wall, "best":best,"lower":lower,
             "warmup_end":row["warmup_end"],"sat_hit":row["sat_hit"],"unsat_proven":row["unsat_proven"]}));
         let walks = json!({"wall":wall,"lifts":row["lifts"],
-            "cpu":(f > gpu).then(||delta.saturating_sub(gpu_delta) as f64/1e6/seconds),
-            "cuda":(gpu > 0).then(||gpu_delta as f64/1e6/seconds)});
+            "cpu":(run.cpu > 0).then(||cpu_delta as f64/1e6/seconds),
+            "cuda":(run.gpu > 0).then(||gpu_delta as f64/1e6/seconds)});
+        let flips = json!({"engine":self.engine, "flips":compact_flips(run.total()),
+            "total_flips":compact_flips(cumulative.total())});
         v.sample(
             status,
             json!({"history":history,"progress":[row],"rules":rules,"targets":targets,
+            "flip_summary":[flips],"flip_counts":run.rows(cumulative),
             "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_counters_keep_the_table_exact() {
+        for (n, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1024, "1.02K"),
+            (999_999, "1M"),
+            (650_941_255_680, "650.94B"),
+            (u64::MAX, "18.45E"),
+        ] {
+            assert_eq!(compact_flips(n), expected);
+        }
+        let run = Flips { cpu: 0, gpu: 10 };
+        let history = Flips {
+            cpu: 7,
+            gpu: u64::MAX - 17,
+        };
+        let rows = run.rows(history.plus(run));
+        assert_eq!(rows[1]["this_run"], "0");
+        assert_eq!(rows[1]["all_runs"], "7");
+        assert_eq!(rows[2]["all_runs"], u64::MAX.to_string());
     }
 }

@@ -19,7 +19,9 @@ use walk::{WalkParams, Walker};
 pub struct Activity {
     // Independent restarts must not replay the same deterministic walks.
     walk_salt: u64,
-    pub flips: AtomicU64,
+    // Sample the engines independently. A CUDA batch must never look like
+    // transient CPU work between updates of a total and a device counter.
+    pub cpu_flips: AtomicU64,
     pub gpu_flips: AtomicU64,
     pub gpu_batches: AtomicU64,
     pub gpu_ns: AtomicU64,
@@ -251,7 +253,7 @@ impl ConstructiveBackend for Cpu {
                                 let before = w.stats.flips;
                                 w.run(1024, &p, &mut local, target, |_| {});
                                 req.activity
-                                    .flips
+                                    .cpu_flips
                                     .fetch_add(w.stats.flips - before, Relaxed);
                             }
                             if local.len() < seen {

@@ -317,8 +317,7 @@ impl Problem {
             l.verified = true;
         }
         let c = &l.stats;
-        let flips = l.activity.flips.load(Relaxed);
-        let gpu_flips = l.activity.gpu_flips.load(Relaxed);
+        let flips = l.flips();
         Ok(
             json!({"verdict":decision,"field":FieldSpec::F2,"cap":r,"rank":w.map(|w|w.len()),"terms":w,"rule":rule,
  "descent":l.activity.descent.lock().unwrap().iter().map(|(t,r)|json!({"ms":t.saturating_duration_since(l.started).as_secs_f64()*1000.,"upper":r})).collect::<Vec<_>>(),
@@ -326,10 +325,10 @@ impl Problem {
  "cells_checked":l.checked_cells,"excluded":c.excluded.load(Relaxed),"planned":c.planned.load(Relaxed),"nodes":c.visited.load(Relaxed),
  "sat_calls":0,"gpu":l.activity.gpu_batches.load(Relaxed)>0,"gpu_name":self.backend.device(),
  "gpu_device":self.backend.device().map(|_| self.opt.device),
- "cpu_flips":flips-gpu_flips,"gpu_flips":gpu_flips,"gpu_batches":l.activity.gpu_batches.load(Relaxed),
+ "cpu_flips":flips.cpu,"gpu_flips":flips.gpu,"gpu_batches":l.activity.gpu_batches.load(Relaxed),
  "gpu_kernel_ms":l.activity.gpu_ns.load(Relaxed) as f64/1e6,"gpu_kernel_flips_per_s":l.kernel_rate(),
  "upper":l.best(),"lower":l.current_lower(),"proof_workers":self.pool.current_num_threads(),
- "threads":self.opt.threads,"flips":flips,
+ "threads":self.opt.threads,"flips":flips.total(),
  "wall_ms":ms(l.started),"metrics":(0..N).map(|i|json!({"rule":NAMES[i],"calls":c.calls[i].load(Relaxed),"hits":c.wins[i].load(Relaxed),"us":c.ns[i].load(Relaxed)/1000})).collect::<Vec<_>>()}),
         )
     }
@@ -623,7 +622,15 @@ fn main() -> Result<()> {
     let pool = pool(n.saturating_sub(walk_workers).max(1), cpus.clone())?;
     let verifier = self::pool(n, cpus.clone())?;
     let until = Instant::now() + Duration::from_secs(o.time_limit);
-    let live = Live::new(&t, basis, n, title, o.time_limit, history.as_ref())?;
+    let live = Live::new(
+        &t,
+        basis,
+        n,
+        title,
+        o.time_limit,
+        history.as_ref(),
+        backend.device().is_some(),
+    )?;
     let p = Problem {
         t,
         meta,

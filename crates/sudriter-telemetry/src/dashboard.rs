@@ -7,6 +7,9 @@ const KPI: &[(&str, &str)] = &[
     ("target", "Target"),
     ("verdict", "Verdict"),
     ("stage", "Stage"),
+    ("engine", "Engine"),
+    ("flips", "Flips"),
+    ("total_flips", "Σ Flips"),
 ];
 fn dataset(id: &str, mode: &str, fields: &str) -> Value {
     let dimensions = fields
@@ -15,7 +18,8 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             let ty = match name {
                 "time" => "time",
                 "shape" | "basis" | "phase" | "gpu" | "check" | "event" | "kind" | "rule"
-                | "verdict" | "stage" | "residual_rank" => "string",
+                | "verdict" | "stage" | "residual_rank" | "engine" | "flips" | "total_flips"
+                | "this_run" | "all_runs" => "string",
                 "wall" | "solve_ms" | "verify_ms" | "raw" | "zstd" | "share" | "yield_sec"
                 | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean" | "cpu" | "cuda" => {
                     "number"
@@ -139,6 +143,7 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     let mut widgets: Vec<_> = KPI.iter().map(|&(field,title)| {
         let data = match field {
             "gap" | "verdict" | "stage" => "decision",
+            "engine" | "flips" | "total_flips" => "flip_summary",
             _ => "progress",
         };
         json!({"id":field,"kind":"kpi","title":title,"datasets":[data],"field":field,"reduce":"last"})
@@ -155,17 +160,20 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
  chart("timing","Search and checking time","progress","wall","ms","",&["solve_ms","verify_ms"]),
  json!({"id":"score","kind":"table","title":"Certificate and formalization","datasets":["proof"]}),
  json!({"id":"jobs","kind":"table","title":"Constructive targets","datasets":["targets"]}),
+ json!({"id":"counts","kind":"table","title":"Exact flip counts","datasets":["flip_counts"]}),
  json!({"id":"breakdown","kind":"table","title":"Rule totals","datasets":["rules"]})
  ]);
     let mut run = json!({"cadence_s":cadence});
     if seconds > 0 {
         run["budget_s"] = json!(seconds)
     }
-    json!({"run":run,"description":"Best is the length of the shortest verified decomposition. Lower is the proven rank bound. Gap is their difference. EXACT means the bounds meet. SAT and UNSAT decide only the requested target. A timeout leaves the target unresolved. Flip rates use elapsed time between samples. Rule shares use inclusive invocation time. Open includes pending cells. Lean coverage counts rule files with checked theorems.",
+    json!({"run":run,"description":"Best is the length of the shortest verified decomposition. Lower is the proven rank bound. Gap is their difference. EXACT means the bounds meet. SAT and UNSAT decide only the requested target. A timeout leaves the target unresolved. Engine and Flips describe this run. Σ Flips includes all previous runs in this chain. K, M, B and T denote thousands, millions, billions and trillions. The exact counts table separates CPU and GPU work. Rates use elapsed time between samples. Rule shares use inclusive invocation time. Open includes pending cells. Lean coverage counts rule files with checked theorems.",
  "datasets":[dataset("progress","append",&format!("time shape nnz basis phase event target best lower wall threads gpu raw zstd check solve_ms verify_ms flip_rate lifts warmup_end sat_hit unsat_proven {}",fields.join(" "))),
  dataset("history","append","wall best lower warmup_end sat_hit unsat_proven"),
  dataset("decision","snapshot","gap verdict stage"),
  dataset("walks","append","wall cpu cuda lifts"),
+ dataset("flip_summary","snapshot","engine flips total_flips"),
+ dataset("flip_counts","snapshot","engine this_run all_runs"),
  dataset("rules","snapshot","rule calls hits share yield_sec"),dataset("histogram","snapshot","residual_rank hits"),
  dataset("proof","snapshot","ratio emit_rate verify_rate lean"),dataset("targets","snapshot","kind attempts")],
  "widgets":widgets,"layout":[{"title":"Sudriter","panels":[
@@ -173,6 +181,6 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
  {"title":"Convergence","columns":1,"widgets":["bounds"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},
  {"title":"Rule efficiency","columns":2,"widgets":["cost","breakdown"]},
- {"title":"Construction and lifting","columns":3,"widgets":["walk","hist","jobs"]},
+ {"title":"Construction and lifting","columns":2,"widgets":["walk","hist","counts","jobs"]},
  {"title":"Evidence","columns":2,"widgets":["timing","sizes","score"]}]}]})
 }

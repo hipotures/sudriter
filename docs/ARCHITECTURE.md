@@ -55,6 +55,8 @@ One host worker coordinates short kernel batches and checks returned sums. It li
 
 The proof worker receives neither the incumbent nor its terms. The walk backend chooses full, residual and quotient targets on a rotating schedule. Support exclusions from restricted quotient search can change the priority of full-tensor restart seeds. The proof tree is private to the reducer. Only independently checked full decompositions improve the upper bound.
 
+CPU and GPU walks increment separate counters. The CLI adds them at sampling time. The flip engine label follows the resolved backend. Resume loads historical totals into a separate offset so the first rate sample cannot charge earlier work to a new device. The dashboard uses two new snapshot datasets to keep previous append schemas compatible. Compact counts use decimal suffixes. The detailed table stores exact counts as decimal strings to preserve all 64 bits in the browser.
+
 ### Partial capacity evidence
 
 For an axis of dimension n, each nonzero direction is active for exactly 2^(n−1) binary masks. Summing all contraction ranks and dividing by that count, rounded upward, gives a lower bound. A scan that fails to exclude the requested target retains just its strongest uniform bound and axis. A permutation maps the axis back. A tensor change clears the hint. On an open root the independent checker evaluates the corresponding unit-weight dual against the original input at one below the proposed bound. Only a successful check can raise the displayed lower bound. Projections and candidate decompositions cannot publish a root bound. This uses the existing Capacity proof format. No partial result publishes a certificate for the outstanding target.
