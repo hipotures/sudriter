@@ -22,6 +22,7 @@ pub struct Live {
     pub verified: bool,
     pub checked_cells: usize,
     prev_flips: u64,
+    reported: usize,
     prev: Instant,
 }
 impl Live {
@@ -59,6 +60,7 @@ impl Live {
             verified: false,
             checked_cells: 0,
             prev_flips: 0,
+            reported: 0,
             prev: Instant::now(),
         })
     }
@@ -80,7 +82,15 @@ impl Live {
             f.saturating_sub(self.prev_flips) as f64 / self.prev.elapsed().as_secs_f64().max(1e-8);
         self.prev = Instant::now();
         self.prev_flips = f;
+        let descent = a.descent.lock().unwrap();
+        let mut history: Vec<Value> = descent[self.reported..].iter().map(|(instant,rank)| {
+            json!({"wall":instant.saturating_duration_since(self.started).as_secs_f64(),
+                "best":rank, "lower":self.lower, "warmup_end":null,"sat_hit":null,"unsat_proven":null})
+        }).collect();
+        self.reported = descent.len();
         let best = self.best();
+        let wall = self.started.elapsed().as_secs_f64();
+        drop(descent);
         let total = c.ns.iter().map(|x| x.load(Relaxed)).sum::<u64>();
         let mut row = json!({"time":timestamp(),"shape":self.shape,"basis":self.basis,"nnz":self.nnz,"phase":self.phase,"target":self.target,
  "best":best,"lower":self.lower,"wall":self.started.elapsed().as_secs_f64(),"threads":self.threads,"gpu":"off","check":if self.verified{"OK"}else{"pending"},
@@ -116,6 +126,8 @@ impl Live {
  "emit_rate":self.bytes.zip(self.emit).filter(|x|x.1>0.).map(|(x,y)|x as f64/(1000.*y)),
  "verify_rate":self.verify.filter(|x|*x>0.&&self.checked_cells>0).map(|x|1000.*self.checked_cells as f64/x),
  "lean":option_env!("SUDRITER_LEAN_PERCENT").and_then(|v|v.parse::<f64>().ok())});
-        v.sample(status,json!({"progress":[row],"rules":rules,"targets":targets,"histogram":hist,"proof":[proof]}))
+        history.push(json!({"wall":wall, "best":best,"lower":self.lower,
+            "warmup_end":row["warmup_end"],"sat_hit":row["sat_hit"],"unsat_proven":row["unsat_proven"]}));
+        v.sample(status,json!({"history":history,"progress":[row],"rules":rules,"targets":targets,"histogram":hist,"proof":[proof]}))
     }
 }

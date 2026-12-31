@@ -21,6 +21,9 @@ pub struct Activity {
     pub full: AtomicU64,
     pub histogram: [AtomicU64; 32],
     pub best: AtomicU64,
+    /// Strictly decreasing verified bounds. Recorded only on improvements,
+    /// never on individual flips.
+    pub descent: Mutex<Vec<(Instant, usize)>>,
 }
 pub struct Request<'a> {
     pub input: &'a TensorF2,
@@ -230,6 +233,11 @@ impl ConstructiveBackend for Cpu {
                                     if v.len() < current.0.len() {
                                         current.0 = v;
                                         current.1 = Instant::now();
+                                        req.activity
+                                            .descent
+                                            .lock()
+                                            .unwrap()
+                                            .push((current.1, current.0.len()));
                                         req.activity.best.store(current.0.len() as u64, Relaxed);
                                         if current.0.len() <= req.target {
                                             done.store(true, Relaxed)

@@ -361,3 +361,25 @@ pub fn verify_bytes(t: &TensorF2, r: usize, input: &[u8]) -> Result<(Step, usize
     verify(t, r, &p)?;
     Ok((p, n))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_reserved_header_even_with_valid_digests() -> Result<()> {
+        let t = TensorF2 {
+            dims: [1, 1, 1],
+            bits: vec![1],
+        };
+        let (proof, _) = encode(&t, 0, &Step::Flat(0))?;
+        verify_bytes(&t, 0, &proof)?;
+        let mut bytes = zstd::decode_all(&proof[..proof.len() - 40])?;
+        bytes[4] = FieldSpec::Fp(3).tag();
+        let mut bad = zstd::encode_all(&bytes[..], 1)?;
+        let sha = Sha256::digest(&bad);
+        bad.extend(TRAILER);
+        bad.extend(sha);
+        assert!(verify_bytes(&t, 0, &bad).is_err());
+        Ok(())
+    }
+}

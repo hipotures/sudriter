@@ -185,11 +185,7 @@ impl Problem {
         l.verify = Some(ms(start));
         l.verified = true;
         l.lower = l.lower.max(r + 1);
-        l.checked_cells = if let Step::Grid(g) = &p {
-            g.cells.iter().flatten().count()
-        } else {
-            0
-        };
+        l.checked_cells = p.cells();
         l.raw = Some(raw);
         l.bytes = Some(bytes.len());
         Ok(p.name().into())
@@ -245,7 +241,8 @@ impl Problem {
         }
         let c = &l.stats;
         Ok(
-            json!({"verdict":decision,"cap":r,"rank":w.map(|w|w.len()),"terms":w,"rule":rule,
+            json!({"verdict":decision,"field":FieldSpec::F2,"cap":r,"rank":w.map(|w|w.len()),"terms":w,"rule":rule,
+ "descent":l.activity.descent.lock().unwrap().iter().map(|(t,r)|json!({"ms":t.saturating_duration_since(l.started).as_secs_f64()*1000.,"upper":r})).collect::<Vec<_>>(),
  "solve_ms":l.solve,"verify_ms":l.verify,"model_check_ms":model_ms,"emit_ms":l.emit,"raw_bytes":l.raw,"zstd_bytes":l.bytes,
  "cells_checked":l.checked_cells,"excluded":c.excluded.load(Relaxed),"planned":c.planned.load(Relaxed),"nodes":c.visited.load(Relaxed),
  "sat_calls":0,"gpu":false,"threads":self.opt.threads,"flips":l.activity.flips.load(Relaxed),

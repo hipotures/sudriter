@@ -180,12 +180,24 @@ impl Rule for TightCover {
             else {
                 continue;
             };
+            let total = 1u64 << (n - 1);
+            b.stats.planned.fetch_add(total, Relaxed);
             let children: Option<Vec<_>> = directions(n, h)
                 .into_par_iter()
                 .map(|y| {
                     let mut cell = NodeState::new(q.quotient(1, y), r - 2);
-                    match leaf(&mut cell, &small) {
-                        Excluded(p) => Some(p),
+                    let result = leaf(&mut cell, &small);
+                    b.stats.cells.fetch_add(1, Relaxed);
+                    match result {
+                        Excluded(p) => {
+                            let id = NAMES
+                                .iter()
+                                .position(|&s| s == p.name())
+                                .unwrap_or(RuleId::Concision as usize);
+                            b.stats.cell_rules[id].fetch_add(1, Relaxed);
+                            b.stats.excluded.fetch_add(1, Relaxed);
+                            Some(p)
+                        }
                         _ => None,
                     }
                 })

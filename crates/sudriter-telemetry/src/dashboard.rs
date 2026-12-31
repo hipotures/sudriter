@@ -140,7 +140,7 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     let mut fields = vec!["open"];
     fields.extend(CUTS);
     widgets.extend([
- chart("bounds","Verified bounds and phase events","progress","wall","Rank","",&["best","lower","warmup_end","sat_hit","unsat_proven"]),
+ chart("bounds","Verified bounds and phase events","history","wall","Rank","",&["best","lower","warmup_end","sat_hit","unsat_proven"]),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),
  chart("cost","Inclusive rule time and yield","rules","rule","Share %","Cuts/s",&["share","yield_sec"]),
  chart("walk","CPU portfolio and lifts","progress","wall","Flips/s","Lifts",&["flip_rate","lifts"]),
@@ -157,6 +157,7 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     }
     json!({"run":run,"description":"Unrestricted binary rank. Only validated improvements lower the upper bound. Rule shares are normalized inclusive invocation time. Open includes pending cells. Lean coverage counts rule files with checked theorems, not binary verification.",
  "datasets":[dataset("progress","append",&format!("time shape nnz basis phase event target best lower wall threads gpu raw zstd check solve_ms verify_ms flip_rate lifts warmup_end sat_hit unsat_proven {}",fields.join(" "))),
+ dataset("history","append","wall best lower warmup_end sat_hit unsat_proven"),
  dataset("rules","snapshot","rule calls hits share yield_sec"),dataset("histogram","snapshot","residual_rank hits"),
  dataset("proof","snapshot","ratio emit_rate verify_rate lean"),dataset("targets","snapshot","kind attempts")],
  "widgets":widgets,"layout":[{"title":"SuDriTeR","panels":[

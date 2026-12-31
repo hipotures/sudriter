@@ -43,3 +43,7 @@ libc.workspace = true
 [[test]]
 name = "mm"
 path = "../../tests/mm.rs"
+[[bench]]
+name = "pipelines"
+path = "../../tests/pipelines.rs"
+harness = false

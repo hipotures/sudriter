@@ -33,6 +33,24 @@ pub enum Step {
     TightCover(Box<TightCover>),
 }
 impl Step {
+    /// Counts verified grid and cover premises, excluding transported copies.
+    pub fn cells(&self) -> usize {
+        match self {
+            Self::Swap(_, p) | Self::Project(_, _, p) => p.cells(),
+            Self::Cover(_, _, v) => v.iter().map(|p| 1 + p.cells()).sum(),
+            Self::Grid(g) => g.cells.iter().flatten().map(|p| 1 + p.cells()).sum(),
+            Self::TightCover(w) => w.banned.iter().map(|(_, p)| p.cells()).sum(),
+            Self::Restricted(v, _) => v.iter().map(|(_, _, p)| p.cells()).sum(),
+            Self::Multiplicity(w) => w
+                .units
+                .iter()
+                .map(|(_, p)| p.cells())
+                .chain(w.conflicts.iter().map(|(_, _, p)| p.cells()))
+                .sum(),
+            _ => 0,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Flat(_) => "Concision",
