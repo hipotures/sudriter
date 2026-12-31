@@ -68,6 +68,7 @@ impl EventMask {
     pub const CAP: Self = Self(2);
     pub const GRID: Self = Self(4);
     pub const MODEL: Self = Self(8);
+    pub const EXCLUSION_ADDED: Self = Self(16);
     pub const ROOT: Self = Self(3);
     pub fn has(self, ev: Self) -> bool {
         self.0 & ev.0 != 0
@@ -111,6 +112,7 @@ pub struct Budget {
     pub paused: Arc<AtomicBool>,
     pub nodes: usize,
     pub stop: Arc<AtomicBool>,
+    pub(crate) branch_stop: Option<Arc<AtomicBool>>,
     pub until: Instant,
     pub stats: Arc<Counters>,
     pub optimized: bool,
@@ -124,6 +126,7 @@ impl Budget {
             paused: Default::default(),
             nodes,
             stop: Arc::default(),
+            branch_stop: None,
             until: Instant::now() + limit,
             stats: Arc::default(),
             optimized: true,
@@ -133,7 +136,8 @@ impl Budget {
     }
     pub fn expired(&self) -> bool {
         loop {
-            if self.stop.load(Relaxed)
+            if self.stop.load(std::sync::atomic::Ordering::Acquire)
+                || self.branch_stop.as_ref().is_some_and(|s| s.load(Relaxed))
                 || self.interrupted.load(Relaxed)
                 || Instant::now() >= self.until
             {

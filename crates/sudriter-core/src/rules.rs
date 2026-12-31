@@ -63,7 +63,7 @@ const ROOTS: [&dyn Rule; 13] = [
     &packing::Packing,
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum RootAction {
     Entered,
     Filtered,
@@ -211,4 +211,51 @@ pub fn solve_wide(t: &wide::Tensor, cap: usize, b: &Budget) -> Option<Step> {
         }
     }
     None
+}
+
+impl RootPass {
+    pub(crate) fn saved(&self) -> ([usize; 3], [Option<RootAction>; N]) {
+        (self.dims, self.actions.each_ref().map(|a| a.get().copied()))
+    }
+    pub(crate) fn from_saved(
+        dims: [usize; 3],
+        cap: usize,
+        actions: [Option<RootAction>; N],
+    ) -> Self {
+        Self {
+            dims,
+            cap,
+            actions: actions.map(|x| {
+                let cell = std::sync::OnceLock::new();
+                if let Some(action) = x {
+                    let _ = cell.set(action);
+                }
+                cell
+            }),
+        }
+    }
+}
+
+/// Replay the exclusion-dependent part of the local fixpoint. Each ban
+/// carries a complete proof in this node's own quotient coordinates.
+pub(crate) fn revisit(
+    node: &NodeState,
+    budget: &Budget,
+    events: EventMask,
+    bans: &[(u8, u32, Step)],
+) -> RuleOutcome {
+    if !events.has(EventMask::EXCLUSION_ADDED)
+        || bans.is_empty()
+        || !fits(node)
+        || node.cap == 0
+        || budget.expired()
+    {
+        return Open;
+    }
+    measured(
+        budget,
+        RuleId::RestrictedRQ,
+        || labels_2a::decide(node, budget, bans, RuleId::RestrictedRQ),
+        |p| matches!(p, Excluded(_)),
+    )
 }

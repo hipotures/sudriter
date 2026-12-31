@@ -1,0 +1,160 @@
+//! Persistent quotient DAG. Only the coordinator writes nodes. Rayon workers
+//! own local rule state and return immutable answers tagged with a revision.
+mod geometry;
+mod graph;
+mod lifting;
+mod scheduler;
+#[cfg(feature = "replay-fixtures")]
+pub mod testing;
+use crate::*;
+use anyhow::{Result, ensure};
+pub use graph::Snapshot;
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
+use std::time::Instant;
+
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Metrics {
+    pub idle: bool,
+    pub expanded: u64,
+    pub open: u64,
+    pub closed: u64,
+    pub max_depth: u64,
+    pub cache_hits: u64,
+    pub exclusions: u64,
+    pub dispatched: u64,
+    pub candidates: u64,
+    pub lifted: u64,
+    pub gpu_lifts: u64,
+    pub lift_hits: u64,
+    pub proof_limits: u64,
+    pub restored: u64,
+    pub restored_closed: u64,
+    pub restored_exclusions: u64,
+    pub reopened: u64,
+    pub bytes: u64,
+    pub limited: u64,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+struct Totals {
+    calls: [u64; N],
+    cuts: [u64; N],
+    ns: [u64; N],
+}
+impl Totals {
+    fn include(&mut self, c: &Counters) {
+        for i in 0..N {
+            self.calls[i] = self.calls[i].saturating_add(c.calls[i].load(Relaxed));
+            self.cuts[i] = self.cuts[i].saturating_add(c.wins[i].load(Relaxed));
+            self.ns[i] = self.ns[i].saturating_add(c.ns[i].load(Relaxed));
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct RuleRow {
+    pub rule: &'static str,
+    pub ran_count: u64,
+    pub prunes: u64,
+    pub time_ms: f64,
+}
+
+/// A candidate plus the number of new hints the CPU sent back during analysis.
+pub struct Incoming {
+    pub id: usize,
+    pub terms: Vec<Term>,
+    pub posted: u64,
+}
+
+/// All calls are scoped to one target, including the node numbers. Only a
+/// checked model may enter the DAG. Task hints cannot exclude any factor.
+pub trait Exchange: Sync {
+    /// Validate and publish a terminal answer before joining cancelled tasks.
+    fn decide(&self, answer: RuleOutcome) -> Result<()>;
+    fn enabled(&self) -> bool;
+    fn observe(&self, start: Instant, end: Instant, nodes: u64, rules: u64);
+    fn send(&self, id: usize, t: &TensorF2, cap: usize, seed: Vec<Term>) -> bool;
+    fn receive(&self) -> Option<Incoming>;
+    fn exclude(&self, masks: [Vec<u32>; 3]);
+    fn lift(&self, residual: usize);
+}
+pub struct FrontierState {
+    limit: AtomicUsize,
+    saved: Mutex<Option<Snapshot>>,
+    progress: Mutex<(Metrics, Totals)>,
+}
+impl Default for FrontierState {
+    fn default() -> Self {
+        Self {
+            limit: AtomicUsize::new(1 << 30),
+            saved: Mutex::default(),
+            progress: Mutex::default(),
+        }
+    }
+}
+impl FrontierState {
+    pub fn configure(&self, mib: usize) {
+        self.limit
+            .store(mib.max(1).saturating_mul(1 << 20), Relaxed);
+    }
+    pub fn metrics(&self) -> Metrics {
+        self.progress.lock().unwrap().0
+    }
+    pub fn rule_totals(&self) -> Vec<RuleRow> {
+        let totals = self.progress.lock().unwrap().1;
+        (0..N)
+            .map(|i| RuleRow {
+                rule: NAMES[i],
+                ran_count: totals.calls[i],
+                prunes: totals.cuts[i],
+                time_ms: totals.ns[i] as f64 / 1e6,
+            })
+            .collect()
+    }
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        self.saved.lock().unwrap().clone()
+    }
+    pub fn take_snapshot(&self) -> Option<Snapshot> {
+        self.saved.lock().unwrap().take()
+    }
+    pub fn reset(&self) {
+        *self.saved.lock().unwrap() = None;
+        *self.progress.lock().unwrap() = Default::default();
+    }
+    pub fn restore(&self, mut saved: Snapshot, t: &TensorF2, cap: usize) -> Result<()> {
+        saved.validate(t, cap, self.limit.load(Relaxed))?;
+        let m = &mut saved.metrics;
+        m.restored = m.open + m.closed;
+        m.restored_closed = m.closed;
+        m.restored_exclusions = m.exclusions;
+        self.publish(&saved);
+        *self.saved.lock().unwrap() = Some(saved);
+        Ok(())
+    }
+    fn publish(&self, s: &Snapshot) {
+        *self.progress.lock().unwrap() = (s.metrics, s.totals);
+    }
+    pub fn run(
+        &self,
+        t: &TensorF2,
+        cap: usize,
+        b: &Budget,
+        pool: &rayon::ThreadPool,
+        exchange: &dyn Exchange,
+        seed: Option<&[Term]>,
+    ) -> Result<()> {
+        let snapshot = self
+            .take_snapshot()
+            .unwrap_or_else(|| Snapshot::new(t.clone(), cap));
+        ensure!(snapshot.matches(t, cap), "frontier target mismatch");
+        let mut engine = scheduler::Scheduler::new(snapshot, self.limit.load(Relaxed), seed);
+        engine.run(self, b, pool, exchange)?;
+        self.publish(&engine.graph);
+        if !engine.graph.nodes[0].closed() && engine.graph.metrics.open > 0 {
+            *self.saved.lock().unwrap() = Some(engine.graph);
+        }
+        Ok(())
+    }
+}

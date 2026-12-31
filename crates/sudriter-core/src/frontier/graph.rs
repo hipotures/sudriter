@@ -1,0 +1,611 @@
+use super::*;
+use anyhow::Context;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub(super) type Id = usize;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Edge {
+    pub axis: usize,
+    pub x: u32,
+    pub to: Id,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) enum Recipe {
+    /// An independent SDT v2 certificate bound to the exact subproblem.
+    Local(Vec<u8>),
+    /// The edges store child ids. Expand in checker order only on demand.
+    Cover(usize, u32),
+}
+
+// SDT v2 budgets count expanded occurrences, even for shared DAG nodes.
+const HEADER: usize = 4 + 1 + 32;
+const MAX_DEPTH: usize = 48;
+const MAX_OBJECTS: usize = 262_144;
+pub(super) fn varint(x: usize) -> usize {
+    (usize::BITS - x.leading_zeros()).max(1).div_ceil(7) as usize
+}
+
+#[derive(Clone, Copy)]
+struct Cost {
+    bytes: usize,
+    objects: usize,
+    depth: usize,
+}
+impl Cost {
+    fn root(bytes: usize) -> Self {
+        Self {
+            bytes,
+            objects: 1,
+            depth: 0,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(self.depth <= MAX_DEPTH, "proof depth limit");
+        ensure!(self.objects <= MAX_OBJECTS, "proof object limit");
+        ensure!(
+            self.bytes <= sudriter_cert::MAX_BYTES - HEADER,
+            "proof byte limit"
+        );
+        Ok(())
+    }
+
+    // Every premise is nested one level below its rule. A chain of
+    // coordinate changes contributes one additional level per wrapper.
+    fn add(&mut self, child: Self, (wrappers, bytes): (usize, usize)) -> Result<()> {
+        self.bytes += child.bytes + bytes;
+        self.objects += child.objects + wrappers;
+        self.depth = self.depth.max(1 + wrappers + child.depth);
+        self.check()
+    }
+
+    // Byte size comes from the actual codec. Account for nested local
+    // premises here, including empty slots occupying a Step in a grid.
+    fn local(p: &Step, depth: usize) -> Result<Self> {
+        ensure!(depth <= MAX_DEPTH, "proof depth limit");
+        let mut cost = Self::root(0);
+        let mut visit = |child: &Step| cost.add(Self::local(child, depth + 1)?, (0, 0));
+        match p {
+            Step::Swap(_, child) | Step::Project(_, _, child) => visit(child)?,
+            Step::Cover(_, _, xs) => {
+                for child in xs {
+                    visit(child)?;
+                }
+            }
+            Step::Restricted(xs, _) => {
+                for (_, _, child) in xs {
+                    visit(child)?;
+                }
+            }
+            Step::Grid(g) => {
+                for child in g.cells.iter().flatten() {
+                    visit(child)?;
+                }
+                cost.objects += g.cells.iter().filter(|c| c.is_none()).count();
+                cost.check()?;
+            }
+            Step::Multiplicity(w) => {
+                for (_, child) in &w.units {
+                    visit(child)?;
+                }
+                for (_, _, child) in &w.conflicts {
+                    visit(child)?;
+                }
+            }
+            Step::TightCover(w) => {
+                for (_, child) in &w.banned {
+                    visit(child)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(cost)
+    }
+}
+
+impl Recipe {
+    pub(super) fn local(t: &TensorF2, cap: usize, p: &Step) -> Option<Self> {
+        Cost::local(p, 0).ok()?;
+        let (bytes, _) = sudriter_cert::encode(t, cap, p).ok()?;
+        // The SDT decoder enforces additional opcode-specific limits.
+        sudriter_cert::decode(t, cap, &bytes).ok()?;
+        Some(Self::Local(bytes))
+    }
+}
+
+pub(super) struct ProofBudget {
+    // Cache the cost once per DAG node, but charge it on every incoming edge.
+    costs: HashMap<Id, Cost>,
+    restricted: Cost,
+}
+impl Default for ProofBudget {
+    fn default() -> Self {
+        // Restricted opcode and maximum encoded lengths for bans and trace.
+        Self {
+            costs: HashMap::new(),
+            restricted: Cost::root(1 + 3 + 4),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) enum Origin {
+    Local,
+    Device,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) enum Phase {
+    Fresh,
+    Revisit,
+    Generate { axis: usize, h: u32, next: u32 },
+    Waiting,
+    Refuted(Recipe),
+    Witness(Vec<Term>, Origin),
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Node {
+    pub tensor: TensorF2,
+    pub cap: usize,
+    pub phase: Phase,
+    pub edges: Vec<Edge>,
+    pub revision: u64,
+    pub queued_at: Option<u64>,
+}
+impl Node {
+    pub fn new(tensor: TensorF2, cap: usize) -> Self {
+        Self {
+            tensor,
+            cap,
+            phase: Phase::Fresh,
+            edges: vec![],
+            revision: 0,
+            queued_at: None,
+        }
+    }
+    pub fn closed(&self) -> bool {
+        matches!(self.phase, Phase::Refuted(_) | Phase::Witness(..))
+    }
+    pub fn refuted(&self) -> bool {
+        matches!(self.phase, Phase::Refuted(_))
+    }
+    pub fn edge(&self, a: usize, x: u32) -> Option<Edge> {
+        self.edges.iter().find(|e| e.axis == a && e.x == x).copied()
+    }
+    pub fn bytes(&self) -> usize {
+        // Charge room for heap growth, the reverse index, priority entries,
+        // hash buckets and the cancellation handle in addition to the payload.
+        1024 + self.tensor.bits.len() * 4
+            + self.edges.len() * EDGE_BYTES
+            + match &self.phase {
+                Phase::Refuted(Recipe::Local(bytes)) => bytes.len(),
+                Phase::Witness(w, _) => w.len() * size_of::<Term>(),
+                _ => 0,
+            }
+    }
+}
+pub(super) const EDGE_BYTES: usize = 256;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct LiftJob {
+    pub parent: Id,
+    pub edge: Edge,
+    pub terms: Vec<Term>,
+    pub offset: u64,
+    pub origin: Origin,
+}
+impl LiftJob {
+    pub fn charge(len: usize) -> usize {
+        192 + len * size_of::<Term>()
+    }
+    pub fn bytes(&self) -> usize {
+        Self::charge(self.terms.len())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    version: u32,
+    pub(super) nodes: Vec<Node>,
+    pub(super) lifts: VecDeque<LiftJob>,
+    pub(super) deferred: VecDeque<(Id, Edge)>,
+    pub(super) metrics: Metrics,
+    pub(super) sequence: u64,
+    pub(super) turn: u64,
+    pub(super) totals: Totals,
+    pub(super) root_pass: Option<([usize; 3], [Option<rules::RootAction>; N])>,
+}
+
+impl Snapshot {
+    pub(super) fn new(t: TensorF2, cap: usize) -> Self {
+        let root = Node::new(t, cap);
+        let metrics = Metrics {
+            open: 1,
+            bytes: root.bytes() as u64,
+            ..Default::default()
+        };
+        Self {
+            version: 1,
+            nodes: vec![root],
+            lifts: VecDeque::new(),
+            deferred: VecDeque::new(),
+            metrics,
+            sequence: 0,
+            turn: 0,
+            totals: Default::default(),
+            root_pass: None,
+        }
+    }
+    pub(super) fn matches(&self, t: &TensorF2, cap: usize) -> bool {
+        self.version == 1
+            && self
+                .nodes
+                .first()
+                .is_some_and(|n| n.tensor == *t && n.cap == cap)
+    }
+    pub(super) fn masks(&self, id: Id) -> ([Vec<u32>; 3], [Vec<u32>; 3]) {
+        let mut excluded: [Vec<u32>; 3] = Default::default();
+        let mut blocked: [Vec<u32>; 3] = Default::default();
+        for e in &self.nodes[id].edges {
+            match self.nodes[e.to].phase {
+                Phase::Refuted(_) => excluded[e.axis].push(e.x),
+                Phase::Witness(..) => blocked[e.axis].push(e.x),
+                _ => (),
+            }
+        }
+        for xs in excluded.iter_mut().chain(&mut blocked) {
+            xs.sort_unstable()
+        }
+        (excluded, blocked)
+    }
+
+    // Measure the entire expanded recipe before allocating any cover tree.
+    // These maps are temporary and belong to one immutable graph revision.
+    fn measure(&self, id: Id, depth: usize, budget: &mut ProofBudget) -> Result<Cost> {
+        ensure!(depth <= MAX_DEPTH, "proof depth limit");
+        if let Some(&cost) = budget.costs.get(&id) {
+            ensure!(depth + cost.depth <= MAX_DEPTH, "proof depth limit");
+            return Ok(cost);
+        }
+        let node = &self.nodes[id];
+        let cost = match &node.phase {
+            Phase::Refuted(Recipe::Local(bytes)) => {
+                let (p, size) = sudriter_cert::decode(&node.tensor, node.cap, bytes)?;
+                let mut cost = Cost::local(&p, depth)?;
+                cost.bytes = size - HEADER;
+                cost
+            }
+            Phase::Refuted(Recipe::Cover(a, h)) => self.measure_cover(id, *a, *h, depth, budget)?,
+            _ => anyhow::bail!("open premise"),
+        };
+        budget.costs.insert(id, cost);
+        Ok(cost)
+    }
+
+    fn measure_cover(
+        &self,
+        id: Id,
+        a: usize,
+        h: u32,
+        depth: usize,
+        budget: &mut ProofBudget,
+    ) -> Result<Cost> {
+        let node = &self.nodes[id];
+        let width = 1usize << (node.tensor.dims[a] - 1);
+        let mut total = Cost::root(2 + varint(h as usize) + varint(width));
+        for x in directions(node.tensor.dims[a], h) {
+            let e = node.edge(a, x).context("incomplete cover")?;
+            let prefix = geometry::child(&node.tensor, a, x).1.prefix_cost();
+            let child = self.measure(e.to, depth + 1 + prefix.0, budget)?;
+            total.add(child, prefix)?;
+        }
+        Ok(total)
+    }
+
+    pub(super) fn cover_fits(&self, id: Id, a: usize, h: u32) -> bool {
+        let Ok(cost) = self.measure_cover(id, a, h, 0, &mut ProofBudget::default()) else {
+            return false;
+        };
+        // Near the transport limit, also check the zstd frame and checksum.
+        if cost.bytes + HEADER > sudriter_cert::MAX_BYTES * 99 / 100 {
+            let n = &self.nodes[id];
+            return self
+                .expand_cover(id, a, h)
+                .and_then(|p| sudriter_cert::encode(&n.tensor, n.cap, &p))
+                .is_ok();
+        }
+        true
+    }
+
+    pub(super) fn evidence(&self, id: Id) -> Result<Step> {
+        self.measure(id, 0, &mut ProofBudget::default())?;
+        self.expand(id)
+    }
+    pub(super) fn premise(
+        &self,
+        id: Id,
+        e: Edge,
+        depth: usize,
+        budget: &mut ProofBudget,
+    ) -> Result<Step> {
+        let (_, transport) = geometry::child(&self.nodes[id].tensor, e.axis, e.x);
+        let (wrappers, bytes) = transport.prefix_cost();
+        let child = self.measure(e.to, depth + 1 + wrappers, budget)?;
+        budget
+            .restricted
+            .add(child, (wrappers, bytes + 1 + varint(e.x as usize)))?;
+        Ok(transport.proof(self.expand(e.to)?))
+    }
+
+    // Only called on recipes that passed the depth, object and byte limits.
+    fn expand(&self, id: Id) -> Result<Step> {
+        let node = &self.nodes[id];
+        match &node.phase {
+            Phase::Refuted(Recipe::Local(bytes)) => {
+                Ok(sudriter_cert::decode(&node.tensor, node.cap, bytes)?.0)
+            }
+            Phase::Refuted(Recipe::Cover(a, h)) => self.expand_cover(id, *a, *h),
+            _ => anyhow::bail!("open premise"),
+        }
+    }
+    fn expand_cover(&self, id: Id, a: usize, h: u32) -> Result<Step> {
+        let node = &self.nodes[id];
+        let children = directions(node.tensor.dims[a], h)
+            .into_iter()
+            .map(|x| {
+                let e = node.edge(a, x).context("incomplete cover")?;
+                let (_, transport) = geometry::child(&node.tensor, a, x);
+                Ok(transport.proof(self.expand(e.to)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Step::Cover(a as u8, h, children))
+    }
+
+    /// The cap decreases strictly on every edge, precluding cycles.
+    pub(super) fn validate(&self, t: &TensorF2, cap: usize, limit: usize) -> Result<()> {
+        ensure!(
+            self.matches(t, cap) && !self.nodes[0].closed(),
+            "invalid frontier root"
+        );
+        if let Some((mut dims, _)) = self.root_pass {
+            let mut expected = t.dims;
+            dims.sort_unstable();
+            expected.sort_unstable();
+            ensure!(dims == expected, "invalid root pass dimensions");
+        }
+        ensure!(
+            self.metrics.bytes <= limit as u64,
+            "saved frontier exceeds --frontier-mib"
+        );
+        ensure!(
+            self.metrics.gpu_lifts <= self.metrics.lifted
+                && self.metrics.lift_hits <= self.metrics.lifted
+                && self.metrics.reopened == 0
+                && [
+                    self.turn,
+                    self.sequence,
+                    self.metrics.expanded,
+                    self.metrics.cache_hits,
+                    self.metrics.dispatched,
+                    self.metrics.candidates,
+                    self.metrics.lifted,
+                    self.metrics.limited,
+                    self.metrics.proof_limits
+                ]
+                .into_iter()
+                .all(|n| n <= i64::MAX as u64),
+            "invalid saved scheduler counters"
+        );
+        let mut incoming = vec![false; self.nodes.len()];
+        incoming[0] = true;
+        let (mut closed, mut bytes, mut depth, mut exclusions) = (0u64, 0usize, 0, 0);
+        for node in &self.nodes {
+            node.tensor.validate()?;
+            ensure!(
+                node.queued_at
+                    .is_none_or(|age| age < self.sequence && !node.closed()),
+                "invalid saved work order"
+            );
+            ensure!(node.cap <= cap, "invalid node cap");
+            bytes = bytes.saturating_add(node.bytes());
+            depth = depth.max(cap - node.cap);
+            closed += u64::from(node.closed());
+            let mut seen = HashSet::new();
+            for e in &node.edges {
+                let child = self.nodes.get(e.to).context("invalid child id")?;
+                ensure!(
+                    e.axis < 3
+                        && (2..=11).contains(&node.tensor.dims[e.axis])
+                        && valid(e.x, node.tensor.dims[e.axis])
+                        && seen.insert((e.axis, e.x))
+                        && node.cap.checked_sub(1) == Some(child.cap),
+                    "invalid quotient edge"
+                );
+                ensure!(
+                    geometry::child(&node.tensor, e.axis, e.x).0 == child.tensor,
+                    "quotient mismatch"
+                );
+                incoming[e.to] = true;
+                if child.refuted() {
+                    exclusions += 1;
+                }
+            }
+            match &node.phase {
+                Phase::Fresh => ensure!(node.edges.is_empty(), "unvisited node with edges"),
+                Phase::Witness(w, _) => ensure!(
+                    w.len() <= node.cap && node.tensor.verified(w),
+                    "invalid stored witness"
+                ),
+                Phase::Refuted(Recipe::Local(z)) => {
+                    sudriter_cert::verify_bytes(&node.tensor, node.cap, z)?;
+                }
+                Phase::Refuted(Recipe::Cover(a, h)) | Phase::Generate { axis: a, h, .. } => {
+                    ensure!(
+                        *a < 3
+                            && (2..=11).contains(&node.tensor.dims[*a])
+                            && node.cap > 0
+                            && valid(*h, node.tensor.dims[*a])
+                            && rank(node.tensor.contraction(*a, *h)) > 0,
+                        "invalid mandatory cover"
+                    );
+                    let next = if let Phase::Generate { next, .. } = node.phase {
+                        next
+                    } else {
+                        1 << node.tensor.dims[*a]
+                    };
+                    ensure!(
+                        (1..=1 << node.tensor.dims[*a]).contains(&next),
+                        "bad cover cursor"
+                    );
+                    for x in directions(node.tensor.dims[*a], *h)
+                        .into_iter()
+                        .take_while(|&x| x < next)
+                    {
+                        let edge = node.edge(*a, x).context("missing cover edge")?;
+                        ensure!(
+                            !node.refuted() || self.nodes[edge.to].refuted(),
+                            "unproved cover edge"
+                        );
+                    }
+                }
+                _ => (),
+            }
+        }
+        let mut pending = HashSet::new();
+        for &(parent, edge) in &self.deferred {
+            let n = self
+                .nodes
+                .get(parent)
+                .context("invalid deferred lift parent")?;
+            ensure!(
+                n.edge(edge.axis, edge.x) == Some(edge)
+                    && matches!(self.nodes[edge.to].phase, Phase::Witness(..))
+                    && pending.insert((parent, edge.axis, edge.x)),
+                "invalid or duplicate deferred lift"
+            );
+        }
+        for lift in &self.lifts {
+            let parent = self.nodes.get(lift.parent).context("invalid lift parent")?;
+            ensure!(
+                parent.edges.contains(&lift.edge)
+                    && matches!(self.nodes[lift.edge.to].phase, Phase::Witness(..))
+                    && lift.terms.len() < parent.cap
+                    && lifting::valid_cursor(lift.terms.len(), lift.offset)
+                    && parent
+                        .tensor
+                        .quotient(lift.edge.axis, lift.edge.x)
+                        .verified(&lift.terms),
+                "invalid lifted premise"
+            );
+            bytes = bytes.saturating_add(lift.bytes());
+        }
+        ensure!(bytes <= limit, "saved frontier exceeds --frontier-mib");
+        ensure!(
+            incoming.iter().all(|v| *v)
+                && self.metrics.closed == closed
+                && self.metrics.open == self.nodes.len() as u64 - closed
+                && self.metrics.max_depth == depth as u64
+                && self.metrics.bytes == bytes as u64
+                && self.metrics.exclusions == exclusions,
+            "inconsistent frontier counters or orphaned nodes"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Both directions have the same concise quotient. Their projection
+    // masks differ and include multi-byte SDT integers.
+    fn shared_leaf(swaps: usize) -> Snapshot {
+        let mut t = TensorF2::zero([2, 9, 32]);
+        t.add([1, 1, 1 << 31]);
+        t.add([2, 1 << 8, 1 << 31]);
+        let child = geometry::child(&t, 0, 1).0;
+        assert_eq!(child, geometry::child(&t, 0, 3).0);
+        let mut local = Step::Flat(0);
+        for _ in 0..swaps {
+            local = Step::Swap(0, Box::new(local));
+        }
+        let mut leaf = Node::new(child, 0);
+        leaf.phase = Phase::Refuted(Recipe::local(&leaf.tensor, 0, &local).unwrap());
+        let mut graph = Snapshot::new(t, 1);
+        graph.nodes.push(leaf);
+        graph.nodes[0].phase = Phase::Refuted(Recipe::Cover(0, 1));
+        for x in [1, 3] {
+            graph.nodes[0].edges.push(Edge { axis: 0, x, to: 1 });
+        }
+        graph
+    }
+
+    #[test]
+    fn preflight_counts_transport_and_every_shared_leaf_occurrence() {
+        let g = shared_leaf(0);
+        let mut budget = ProofBudget::default();
+        let cost = g.measure(0, 0, &mut budget).unwrap();
+        assert_eq!(budget.costs.len(), 2);
+        assert_eq!((cost.depth, cost.objects), (3, 7));
+        let proof = g.evidence(0).unwrap();
+        let (bytes, raw) = sudriter_cert::encode(&g.nodes[0].tensor, 1, &proof).unwrap();
+        assert_eq!(HEADER + cost.bytes, raw);
+        sudriter_cert::verify_bytes(&g.nodes[0].tensor, 1, &bytes).unwrap();
+        assert!(shared_leaf(MAX_DEPTH - 3).cover_fits(0, 0, 1));
+        let over = shared_leaf(MAX_DEPTH - 2);
+        assert!(!over.cover_fits(0, 0, 1));
+        assert!(over.evidence(0).is_err());
+    }
+
+    #[test]
+    fn restricted_premises_share_the_budget_including_cache_hits() {
+        let g = shared_leaf(0);
+        let mut budget = ProofBudget::default();
+        let edges = &g.nodes[0].edges;
+        budget.restricted.objects = MAX_OBJECTS - 3;
+        g.premise(0, edges[0], 0, &mut budget).unwrap();
+        assert_eq!(budget.restricted.objects, MAX_OBJECTS);
+        assert!(g.premise(0, edges[1], 0, &mut budget).is_err());
+        budget.restricted = Cost::root(sudriter_cert::MAX_BYTES - HEADER - 2);
+        assert!(g.premise(0, edges[0], 0, &mut budget).is_err());
+    }
+
+    #[test]
+    fn saved_lifts_require_a_unique_witness_edge_and_matching_root_axes() {
+        let mut t = TensorF2::zero([2, 3, 4]);
+        t.add([1, 2, 4]);
+        let mut g = Snapshot::new(t.clone(), 1);
+        let mut child = Node::new(geometry::child(&t, 0, 1).0, 0);
+        child.phase = Phase::Witness(vec![], Origin::Local);
+        let edge = Edge {
+            axis: 0,
+            x: 1,
+            to: 1,
+        };
+        g.nodes.push(child);
+        g.nodes[0].phase = Phase::Waiting;
+        g.nodes[0].edges.push(edge);
+        g.metrics.max_depth = 1;
+        g.metrics.closed = 1;
+        g.metrics.bytes = g.nodes.iter().map(|n| n.bytes() as u64).sum();
+        g.root_pass = Some(([4, 3, 2], [None; N]));
+        g.deferred.push_back((0, edge));
+        let valid = |g: &Snapshot| g.validate(&t, 1, g.metrics.bytes as usize).is_ok();
+        assert!(valid(&g));
+        g.deferred.push_back((0, edge));
+        assert!(!valid(&g));
+        g.deferred.pop_back();
+        g.deferred[0].1.x = 2;
+        assert!(!valid(&g));
+        g.deferred[0].1 = edge;
+        g.root_pass = Some(([4, 3, 3], [None; N]));
+        assert!(!valid(&g));
+        g.root_pass = None;
+        g.nodes[1].phase = Phase::Waiting;
+        g.metrics.open += 1;
+        g.metrics.closed -= 1;
+        assert!(!valid(&g));
+        g.deferred.clear();
+        assert!(valid(&g));
+    }
+}
