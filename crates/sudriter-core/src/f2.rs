@@ -84,6 +84,8 @@ pub trait Rule: Sync {
 }
 #[derive(Default)]
 pub struct Counters {
+    /// Checked only on the original input, never on a projected child.
+    pub root_lower: AtomicU64,
     pub calls: [AtomicU64; N],
     pub wins: [AtomicU64; N],
     pub ns: [AtomicU64; N],
@@ -145,6 +147,8 @@ pub struct NodeState {
     cap: usize,
     ranks: OnceCell<[usize; 3]>,
     classes: OnceCell<ClassLease>,
+    // (proposed lower bound, axis) for this tensor's uniform capacity dual.
+    capacity_hint: Option<(usize, usize)>,
     pub(crate) grid: Option<Grid>,
     pub(crate) lifted: Option<(u32, Vec<Term>)>,
 }
@@ -167,6 +171,7 @@ impl NodeState {
             cap,
             ranks: OnceCell::new(),
             classes: OnceCell::new(),
+            capacity_hint: None,
             grid: None,
             lifted: None,
         }
@@ -202,6 +207,7 @@ impl NodeState {
             self.tensor = t;
             self.ranks.take();
             self.classes.take();
+            self.capacity_hint = None;
             EventMask::ROOT
         } else {
             EventMask::CAP

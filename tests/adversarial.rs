@@ -186,6 +186,24 @@ fn guards_and_lift() {
     assert!(verify(&t, 3, &Step::Cover(0, 8, vec![])).is_err());
 }
 #[test]
+fn partial_capacity_bound_is_checked_on_the_original_axes() {
+    let t = generate::mm(4, 3, 3).unwrap();
+    for order in [[0, 1, 2], [1, 2, 0], [0, 2, 1]] {
+        let input = t.permute(order);
+        let mut node = NodeState::new(input.clone(), 28);
+        assert!(matches!(solve(&mut node, &b()), RuleOutcome::Open));
+        assert_eq!(node.checked_capacity_lower(), Some(18));
+        node.reset(input.clone(), 17);
+        let RuleOutcome::Excluded(p) = solve(&mut node, &b()) else {
+            panic!("expected an explicit capacity certificate")
+        };
+        verify(&input, 17, &p).unwrap();
+        assert!(verify(&input, 18, &p).is_err());
+        node.reset(diagonal(3), 28);
+        assert_eq!(node.checked_capacity_lower(), None);
+    }
+}
+#[test]
 fn dual_mutation() {
     let t = diagonal(3);
     let RuleOutcome::Excluded(mut p) = evaluate(&capacity::Capacity, &t, 2) else {

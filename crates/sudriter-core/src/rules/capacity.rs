@@ -2,6 +2,22 @@ use super::*;
 /// Integer dual of the contraction capacity constraints. A uniform
 /// nonzero mask family charges every nonzero vector exactly 2^(n-1).
 pub struct Capacity;
+
+impl NodeState {
+    /// Rebuild the uniform mask family in the input coordinates. A partial
+    /// bound can narrow the reported interval but never decides the target.
+    pub fn checked_capacity_lower(&self) -> Option<usize> {
+        let (bound, axis) = self.capacity_hint?;
+        if bound <= *self.ranks().iter().max()? {
+            return None;
+        }
+        let masks = (1..1 << self.tensor.dims[axis]).map(|h| (h, 1)).collect();
+        let step = Step::Dual(axis as u8, masks);
+        sudriter_cert::verify(&self.tensor, bound - 1, &step).ok()?;
+        Some(bound)
+    }
+}
+
 impl Rule for Capacity {
     fn id(&self) -> RuleId {
         RuleId::Capacity
@@ -19,11 +35,15 @@ impl Rule for Capacity {
                 .map(|h| (h, rank(s.tensor.contraction(a, h))))
                 .collect::<Vec<_>>();
             let mut total = rows.iter().map(|x| x.1).sum::<usize>();
-            if total > s.cap * (1 << (n - 1)) {
+            let bound = total.div_ceil(1 << (n - 1));
+            if bound > s.cap {
                 return Excluded(Step::Dual(
                     a as u8,
                     rows.into_iter().map(|(h, _)| (h, 1)).collect(),
                 ));
+            }
+            if s.capacity_hint.is_none_or(|(old, _)| old < bound) {
+                s.capacity_hint = Some((bound, a));
             }
             if n > 7 {
                 continue;

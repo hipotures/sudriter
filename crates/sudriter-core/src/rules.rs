@@ -77,7 +77,9 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
         let mut node = NodeState::new(s.tensor.permute(order), s.cap);
         let mut child = b.clone();
         child.axes = order;
-        return match solve(&mut node, &child) {
+        let result = solve(&mut node, &child);
+        s.capacity_hint = node.capacity_hint.map(|(bound, a)| (bound, order[a]));
+        return match result {
             Excluded(p) => Excluded(Step::Swap(axis as u8, Box::new(p))),
             Model(mut v) => {
                 for w in &mut v {
