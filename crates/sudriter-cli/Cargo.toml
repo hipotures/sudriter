@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [features]
 cuda = ["sudriter-search/cuda"]
+frontier-bench = []
 
 [dependencies]
 sudriter-core.workspace = true
@@ -40,8 +41,13 @@ path = "../../tests/formal.rs"
 [[test]]
 name = "contract"
 path = "../../tests/contract.rs"
+[[test]]
+name = "frontier"
+path = "../../tests/frontier.rs"
+required-features = ["cuda"]
 
 [dev-dependencies]
+sudriter-core = {workspace=true, features=["replay-fixtures"]}
 libc.workspace = true
 
 [[test]]
@@ -52,6 +58,16 @@ name = "pipelines"
 path = "../../tests/pipelines.rs"
 harness = false
 
+[[bench]]
+name = "frontier_abab"
+path = "../../tests/frontier_abab.rs"
+harness = false
+required-features = ["frontier-bench"]
+
 [[example]]
 name = "scorecard"
 path = "../../tests/scorecard.rs"
+
+[[test]]
+name = "replay"
+path = "../../tests/replay.inc.rs"

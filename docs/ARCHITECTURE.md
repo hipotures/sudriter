@@ -7,7 +7,7 @@ Sources were read at Nodus 2541d7c, adaptive-tensor-search 35a2d03 and the 2026-
 * The certificate crate owns the wire vocabulary, input value and deterministic linear algebra. It has no Cargo edge to the core, search, CLI, SAT or telemetry. Its product table is shared arithmetic. It checks named inequalities and explicit partitions. It cannot call a solver.
 * The core has one implementation of Rule per file. A node owns its tensor, cap, lazily cached flattenings and transient grid or lifting request. A change of tensor drops flattenings. A cap change drops all conditional results. Events select cheap probes. Hitting a budget yields Open. Rayon distributes cells by work stealing in small batches.
 * Each axis accepts 1 through 128 coordinates. A coefficient word stores the third factor, bit zero first. The CLI keeps exact u128 words and selects the original u32 backend if all dimensions fit. SliceBits separately specializes packed output slices up to 64 and 128 entries. Larger flattenings use arrays of rows. The finite normal-form search retains its own width, sum-of-dimensions and gap guards.
-* A candidate is only an upper bound after independent coefficient checking. The seed belongs to the constructive worker. Its only effect on the proof worker is cancellation upon a verified result. A quotient candidate becomes a parent candidate only after restoring fibers and decomposing the remaining kernel slice exactly. Residual candidates must restore the removed term. The optional leaf adapter can propose models only.
+* A candidate is only an upper bound after independent coefficient checking. The scheduler may project a seed to initialize a quotient walk. Exclusions require evidence independent of the seed. A quotient candidate becomes a parent candidate only after restoring fibers and decomposing the remaining kernel slice exactly. Residual candidates must restore the removed term. The optional leaf adapter can propose models only.
 
 ## CPU audit
 
@@ -41,25 +41,41 @@ The transport system is searched only on short first axes. No guess about symmet
 
 ## Execution and limits
 
-Warmup starts with the coordinate decomposition, changing bases and factoring slices for subsequent starts. Workers also run seeded full walks, rank-one residuals and single-direction quotients. A lifted quotient has a remaining matrix in the deleted fiber. The bridge traverses binary choices in Gray order and adds an exact rank factorization of that matrix when it fits. The walker samples at most 256 of these choices per call. Failure to lift is inconclusive.
+Constructive warmup precedes proof work. It defaults to 60 seconds for rank and zero for solve, within the overall time limit. A supplied seed must reproduce the input. Starting schemes can also come from coordinate slices, independent contraction bases and exact refactorization of terms sharing a factor.
 
-A sixteen-thread boundary race normally assigns twelve workers to reduction and four to construction. One lane time-slices a short constructive start, proof work and a remaining walk. A verified model or a completed negative recipe claims a shared atomic stop flag. A model is checked before it can win. A refutation must pass a separate decode and semantic check before publication. After a constructive win in rank mode the driver allows a short additional descent. It then uses a new stop token for the next boundary. A separate checking pool runs after the race. Control and coordinator threads are additional to the compute budget.
+At the decision cap or one below the best rank bound, construction and proof search share an atomic stop flag. A winning model must pass an entry-by-entry check. A winning refutation must replay against the original input. The encoded proof also undergoes independent decoding and semantic checking before publication. After a constructive win in rank mode the driver allows a short additional descent and uses a new stop token and frontier for the next boundary. With sixteen threads and CPU walks, the default split is twelve reduction workers and four walkers. A single CPU-only lane time-slices these tasks.
 
 The mixed grid uses two short modes of at most nine coordinates each with combined width at most sixteen. Class partitions require at most 64 matrix entries, sum of input dimensions at most sixteen and a gap of at most five. Q4 uses the common finite partition with gap four. The unaudited pair shortcut is absent. Restricted supports may have a smaller available span than the cap. The rank scan supports up to eighteen output basis vectors. Wider slices can still use flattenings, contractions, capacity, projections and construction. Search completeness is limited by rule coverage and budgets. No excluded result is inferred from exhausting a speculative budget.
 
+### Quotient frontier
+
+On the small-mode backend, an open local pass can spawn a mandatory cover. Choose an axis and a binary mask h with a nonzero contraction. Every decomposition has a term with a factor x satisfying h·x = 1. Quotienting by x kills that term, so a solution at cap r implies a quotient solution at cap r − 1 for at least one such x. To refute the parent by this cover, every direction must have a refuted child.
+
+The SDT v2 limit of 1,024 children permits cover axes of dimension 2 through 11. A Walsh transform counts the open directions after known exclusions. The scheduler skips covers containing a quotient with a verified solution, minimizes the open count, then favors higher contraction rank with deterministic axis and mask tie breaks. Contractions are updated in Gray order.
+
+Each child uses pivot coordinates of the quotient supports, with a section for lifting. Axis permutations are ordered by dimensions and then coefficient words. A hash lookup checks the full normalized tensor and cap before sharing a node. Exclusions are derived from refuted outgoing edges and impose no inherited assumptions. This shares identical normalized subproblems without assuming general linear equivalence. Proof emission expands a shared recipe at each use, with the corresponding projection and permutation steps. The checker needs no cache or node identities.
+
+One scheduler owns the graph and sends bounded jobs to a Rayon pool. It generates children lazily, prioritizing parent revisits, smaller cap gaps above the largest dimension, smaller volume and denser exclusions. Aging gives older work a turn. Tight gaps get larger local budgets. A refuted child excludes its direction in each live parent and triggers an exclusion event and a fresh pass. Closing a parent cancels work that no other live parent needs. The `--frontier-mib` budget covers estimated retained node, edge, recipe and lift storage. No disk spill is used. A refused allocation, missing cover or exhausted search budget cannot establish a refutation.
+
+For a verified child model the scheduler restores coordinates and searches the binary fiber choices in resumable Gray-order chunks. An exact matrix factorization supplies the missing kernel slice when it fits the parent cap. Successful lifts can continue up multiple edges. Up to 64 terms the cursor spans the full choice space. Larger models use disjoint windows of up to 20 terms. Eligible small matrices use 32 parallel lanes on AVX-512F/BW hosts or two groups of 16 on AVX2, with a scalar fallback. A failed lift is inconclusive.
+
 ### Device execution
 
-The optional `cuda` feature compiles the generic F2 walk in Rust for NVPTX. Warp slot layout and pair moves follow the generic ATS walk. The host loads the embedded module through the CUDA driver. Each of 4,096 independent warps holds 32, 64 or 128 triples. Above 124 terms a walk optimizes a sampled subsum and restores its exact complement. XOR flips, temporary expansions, local merges and restarts preserve the represented tensor. Only successful flip moves increment the flip counter.
+The optional `cuda` feature compiles the generic F2 walk in Rust for NVPTX. Warp slot layout and pair moves follow the generic ATS walk. The host loads the embedded module through the CUDA driver. Each of 4,096 independent warps holds 32, 64 or 128 triples. Above 124 terms a walk optimizes a sampled subsum and restores its exact complement. XOR flips, temporary plus moves, rank-dropping merges and adaptive restarts preserve the represented tensor. Only successful flip moves increment the flip counter.
 
-One host worker coordinates short kernel batches and checks returned sums. It lifts candidates from the previous quotient during the next launch. With CUDA active, the GPU owns all walks from warmup through the boundary race. At the boundary, a sixteen-thread run uses fifteen CPU proof workers and one device coordinator. If the reducer returns Open, the proof pool can sleep while the accelerator continues. CPU walks are available with explicit CPU selection or when automatic device initialization fails. A device failure during search cancels the shared race and propagates an error.
+With CUDA active, the GPU owns all walks from warmup through the boundary race. Warmup focuses on the full input. At the boundary a dedicated host thread launches batches independently of the CPU frontier. A sixteen-thread run normally uses fifteen CPU proof workers and one device coordinator. CPU walks remain available with explicit CPU selection or when automatic device initialization fails. A device failure during search cancels the shared race and propagates an error.
 
-The proof worker receives neither the incumbent nor its terms. The walk backend chooses full, residual and quotient targets on a rotating schedule. Support exclusions from restricted quotient search can change the priority of full-tensor restart seeds. The proof tree is private to the reducer. Only independently checked full decompositions improve the upper bound.
+Bounded nonblocking queues carry deduplicated hints in both directions. Between launches the device coordinator checks for refactored seeds, exact one-term residuals and selected quotient tasks. Root exclusion masks guide restart selection. The GPU returns improvements and promising intermediate models for CPU checking, refactoring or lifting. Queue pressure can discard hints. Proof evidence stays in the CPU graph.
+
+The CLI's `race_windows` contains up to 3,600 one-second bins for the latest CUDA boundary. Times are relative to the race start. The CPU and GPU timestamp pairs show measured intervals, preferring the first overlap. Busy and overlap durations count unions of CPU tasks and host-observed launch-to-sync intervals, including driver overhead. They do not measure device occupancy. A truncated bin has incomplete interval coverage.
 
 CPU and GPU walks increment separate counters. The CLI adds them at sampling time. The flip engine label follows the resolved backend. Resume loads historical totals into a separate offset so the first rate sample cannot charge earlier work to a new device. The dashboard uses two new snapshot datasets to keep previous append schemas compatible. Compact counts use decimal suffixes. The detailed table stores exact counts as decimal strings to preserve all 64 bits in the browser.
 
 ### Rule accounting on resume
 
-The producer publishes a complete `rule_totals` snapshot. It adds the parent's cumulative counters to finished budgets of this run and the current budget. Reading the active counters never changes them. Each budget enters the finished set once when the next budget starts. Calls, exclusions and nanoseconds are additive by rule name. Shares and yield use the combined durations. Current grid cells, stage, verdict and engine are local state. The CLI reports this run in `metrics` and the chain in `cumulative.rules`.
+The producer publishes a complete `rule_totals` snapshot of root passes. It adds the parent's cumulative counters to finished budgets of this run and the current budget. Reading the active counters never changes them. Each budget enters the finished set once when the next budget starts. Calls, exclusions and nanoseconds are additive by rule name. Shares and yield use the combined durations. Current grid cells, stage, verdict and engine are local state. The CLI reports this run in `metrics` and the chain in `cumulative.rules`.
+
+The separate `frontier` and `descendant_metrics` snapshots include restored work for the current target. The latter records calls, prunes and milliseconds per rule, including lift chunks. Expanded passes include revisits. Closed nodes include both refutations and verified local models. The exchange counts accepted tasks, consumed candidates and nonempty lift chunks. The `gpu_lifts` counter records first chunks of fiber searches derived from device models. The `lift_hits` counter records verified parent models across both sources. The `limited` counter records memory refusals and `proof_limits` counts rejected recipe sizes. These totals reset at a new boundary.
 
 Older checkpoints lack rule counters. Unavailable history is marked partial. For archives containing one proof target per run, the optional offline example recovers each terminal snapshot once. Supply the original checkpoint bytes followed by raw archives in chain order.
 
@@ -103,11 +119,22 @@ of the field, dimensions, coefficients and optional decision cap. A missing
 cap denotes rank minimization. A checkpoint binds a terminal experiment ID to
 that problem, a session, verified terms and the reported lower bound. On
 resume, the host rechecks every coefficient and reconstructs any lower bound
-stronger than flattening with the uniform capacity verifier. A checkpoint
-cannot assert exclusion. Walks use a fresh per-segment salt. The proof engine
-restarts independently at the resulting boundary.
+stronger than flattening using the applicable capacity or packing check.
 
-Only unfinished searches publish immutable checkpoints. Atomic pointers select
+The same atomic checkpoint can include a versioned geometric snapshot for
+the current cap. It stores node tensors and phases, queue order, generation cursors,
+edges, local certificates, cover recipes, child witnesses, lift jobs and
+offsets, root probe decisions and cumulative frontier counters. Before
+starting the next segment the host checks the root identity, memory budget,
+quotient edges and caps, cover completeness, local evidence and lift inputs.
+It rebuilds parent links, the deduplication index and work priorities.
+Refuted directions follow from the checked edges. Restoring this graph
+skips warmup. A checkpoint without a frontier resumes from the checked
+bounds. Device populations and candidate queues are transient. Walks use
+a fresh per-segment salt.
+
+Only unfinished searches publish immutable checkpoints on timeout or a
+graceful stop, including SIGINT and SIGTERM. Atomic pointers select
 the latest matching checkpoint overall or within an explicitly selected
 session. A resolved continuation marks its parent as closed for automatic
 selection. An explicit ID can still fork an earlier checkpoint. The Visualis
@@ -122,9 +149,9 @@ session. Group IDs follow the ATS title digest convention.
 Software checks use a separate test session by default and emit their status
 and duration without attaching mathematical results from another run.
 
-The producer uses the configured VISUALIS_SPOOL root. An experiment gets a fresh ID, a revision and a purpose. Its immutable definition is published under definitions/00000001.json and each timestamped sample under pending/MEASUREMENT_ID.json by atomic rename. The dashboard combines a KPI strip with convergence, mixed cells, inclusive rule timings, constructive targets and residual ranks, and verification costs. Improvements are buffered in memory and published in order at a transition or heartbeat. This preserves a millisecond descent without a disk write per flip. Rule time includes nested invocations. Its normalized share is diagnostic and may overlap with other workers. Lower bounds move only with validated evidence. The proof search writes no rejected branches.
+The producer uses the configured VISUALIS_SPOOL root. An experiment gets a fresh ID, a revision and a purpose. Its immutable definition is published under definitions/00000001.json and each timestamped sample under pending/MEASUREMENT_ID.json by atomic rename. The dashboard combines a KPI strip with convergence, mixed cells, inclusive rule timings, constructive targets and residual ranks, and verification costs. Improvements are buffered in memory and published in order at a transition or heartbeat. This preserves a millisecond descent without a disk write per flip. Rule time includes nested invocations. Its normalized share is diagnostic and may overlap with other workers. Lower bounds move only with validated evidence. The published certificate contains only the winning proof.
 
-The A2 adapter associates A2_RUN_ID and A2_SESSION with the spool record. It publishes the atomic .a2/visualis-experiment registration, .a2/progress.json and A2_HEARTBEAT. The progress cadence is five seconds. The coordinator handles pause, paused and stop markers and SIGINT or SIGTERM. A stopped job publishes an interrupted state, a checkpoint summary and exit 75. This summary records progress and cannot restore a partial proof. Configurable search time, proof byte limit and minimum and maximum emission rates provide guardrails. Rate alerts are advisory. A size violation prevents publication. For a retained local spool use `sdt-archive SPOOL/ID > archive.json` and `visualis-protocol archive.json`. Check the original spool with `visualis validate --check-layout SPOOL/ID/definitions/*.json SPOOL/ID/pending/*.json`. A connected collector can consume pending files, so only archive from an intact retained copy.
+The A2 adapter associates A2_RUN_ID and A2_SESSION with the spool record. It publishes the atomic .a2/visualis-experiment registration, .a2/progress.json and A2_HEARTBEAT. The five-second progress heartbeat never triggers a frontier checkpoint. The coordinator handles pause, paused and stop markers and SIGINT or SIGTERM. A stopped job publishes an interrupted state, a checkpoint summary and exit 75. This summary records progress and cannot restore a partial proof. Configurable search time, proof byte limit and minimum and maximum emission rates provide guardrails. Rate alerts are advisory. A size violation prevents publication. For a retained local spool use `sdt-archive SPOOL/ID > archive.json` and `visualis-protocol archive.json`. Check the original spool with `visualis validate --check-layout SPOOL/ID/definitions/*.json SPOOL/ID/pending/*.json`. A connected collector can consume pending files, so only archive from an intact retained copy.
 
 ## Wide input and verification
 
@@ -134,7 +161,7 @@ The large CPU path uses the 128-bit walker directly. A large GPU job repeatedly 
 
 ## Interpreting a search
 
-A run ID supplies fresh walk randomness. A projected seed on either backend uses the parent decomposition and the same quotient map as the tensor. Only a verified parent reconstruction can win. The live summary identifies products by comparing their coefficients in canonical coordinates. A CPU completion marker records exhaustion of the current rule pass while constructive work can continue. Exact and timeout markers lie at the actual final rank bound. Dispatch starts and exclusions are collected per worker in 100 ms groups. During delayed publication the last group absorbs overflow after 64 groups per rule and kind. Earlier segments lacking event times contribute counts only. A resolved receipt is descriptive metadata for a no-op resume. It cannot certify a new computation.
+A run ID supplies fresh walk randomness. A projected seed on either backend uses the parent decomposition and the same quotient map as the tensor. Only a verified parent reconstruction can win. The live summary identifies products by comparing their coefficients in canonical coordinates. The CPU queue empty marker records the first point with no ready reductions, active jobs or queued lifts at this target. A later candidate can create new work. Exact and timeout markers lie at the actual final rank bound. Dispatch starts and exclusions are collected per worker in 100 ms groups. During delayed publication the last group absorbs overflow after 64 groups per rule and kind. Earlier segments lacking event times contribute counts only. A resolved receipt is descriptive metadata for a no-op resume. It cannot certify a new computation.
 
 The root pass records the actual probe decision for each rule at the current
 target in solver axis order. The CLI and the Visualis CPU reductions table

@@ -41,6 +41,22 @@ Packing 32 low-rank checks into AVX-512BW lanes helps discard easy branches. The
 
 The old free-run wall measurements were approximately 2.21 s for cap 15 and 7.24 s for cap 14. Those runs serialized a quotient attempt, a walk and a grid. The new engine starts the CPU portfolio concurrently and reaches the mixed grid early. The scheduling, proof format and scope of verification changed, so the historical wall times are context only. For the new release the broad wall measurements were 2.437 and 20.946 ms for the canonical decisions, 3.146 and 19.114 ms in the dense basis and 2021.821 ms for rank with two seconds of warmup.
 
+## Quotient frontier and CUDA acceptance checks
+
+The timings above predate the recursive frontier. No runtime measurements for the new scheduler, CUDA walker or lift kernel are reported here.
+
+The opt-in CUDA tests record verified descent, activity windows, rule counters and a five-second timeout followed by a five-second continuation. They require a configured CUDA build and an idle device. The symmetric descent check requires an RTX 4090. The overlap calculation intersects CPU task intervals with host launch-to-synchronization intervals. It includes driver overhead. The resume check uses the ordinary end-of-run checkpoint path.
+
+The replay test builds a two-level branched refutation that reuses closed quotients. Separate CLI processes check the original certificate and two altered certificates with valid transport digests.
+
+The single-thread lift benchmark alternates scalar and runtime-selected kernels in A B A B order. Both arms process the same 4,096 fiber choices per edge for eight passes on the SS(4) and MM(3,3,3) fixtures. A separate binary-order enumeration checks each residual minimum outside the timed interval. Output includes the selected instruction set, elapsed nanoseconds and nanoseconds per choice.
+
+```sh
+cargo test --release --locked -p sudriter-cli --features cuda --test frontier -- --ignored --nocapture --test-threads=1
+cargo test --locked -p sudriter-cli --test replay
+cargo bench --locked -p sudriter-cli --features frontier-bench --bench frontier_abab
+```
+
 ## Reproduction and optional profile-guided builds
 
 Use the release scorecard to create one directory of raw timings. The two files ending in -abab.json preserve all four pairs per basis. The kernels can be rerun with the pipelines benchmark. The portable and native builds use separate target directories.

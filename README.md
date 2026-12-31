@@ -24,9 +24,10 @@ target/release/sdt-check runs/demo/input.json 14 runs/demo/bound.sdt.zst
 
 A generator refuses to replace an input. Use a fresh directory for a new example. Proof and model destinations are atomically replaced on success. Use a separate proof filename for each problem. The default proof destination is `boundary.sdt.zst`. An earlier file at that path is not a verdict for another run.
 
-* `solve` starts the boundary race immediately by default. Both `solve` and `rank` accept `--seed PATH` for JSON triples or an ATS F2 text scheme with a `# field=F2` header and zero-based indexed hexadecimal triples. All terms must reproduce the input in its current basis. Use `--warmup-secs 0` to target one term below a known upper bound immediately with `rank`. The negative procedure receives only the tensor, cap and budgets.
+* `solve` starts the boundary race immediately by default. Both `solve` and `rank` accept `--seed PATH` for JSON triples or an ATS F2 text scheme with a `# field=F2` header and zero-based indexed hexadecimal triples. All terms must reproduce the input in its current basis. Use `--warmup-secs 0` to target one term below a known upper bound immediately with `rank`. Proofs are independent of the starting decomposition.
 * `rank` defaults to 60 seconds of constructive warmup, with optional `--plateau-secs N`. It then races at the current upper bound minus one. Its JSON `cap` is the last decision threshold and `rank` is the verified optimum on EXACT.
 * `--time-limit` bounds the search in seconds, including warmup. Cancellation is cooperative. Encoding, checking and atomic publication can add time after a proof wins. `--nodes` bounds individual finite searches. `--threads` controls the compute budget. The leaf SAT adapter is disabled.
+* `--frontier-mib N` limits the retained quotient graph, proof recipes and pending lifts for `rank` and `solve` (default 1024 MiB, minimum 1). Children are generated lazily in memory. Hitting this limit can leave work unresolved. Worker scratch space and other process allocations are separate.
 * `--pin physical` prefers one thread per physical core. `--pin cache` prefers the largest last-level cache group. Both respect the Linux cpuset. `cargo native --locked` builds the entire workspace with host-specific instructions under `target/native/release`.
 * `bench INPUT --cap N --rounds 2` requires a refutable target. It reports separate search, emission and verification timings for alternating pipeline variants.
 
@@ -48,8 +49,9 @@ sudriter rank mm622.json --resume
 
 The default search budget is 120 seconds per invocation, including warmup.
 Use `--time-limit 600` for ten minutes. An unfinished `rank` or `solve`
-saves a checked decomposition and bounds in `.sudriter/` on timeout or a
-graceful stop. A hard kill cannot publish a final checkpoint. Run from the
+saves its checked decomposition, bounds and available proof frontier in
+`.sudriter/` on timeout or a graceful stop such as Ctrl+C. A hard kill
+cannot publish a final checkpoint. Run from the
 same directory or set `SUDRITER_STATE_DIR` to a shared local directory.
 Keep the same Visualis spool available.
 
@@ -58,10 +60,11 @@ Keep the same Visualis spool available.
   `sudriter solve mm622.json --cap 20 --resume ID --time-limit 600` requires a
   previous `solve` on that input with the same cap.
 * A continuation inherits the session and experiment group. It rechecks the
-  bounds, defaults to zero warmup, starts fresh randomized walks and rebuilds
-  algebraic search at the saved boundary. A partial proof tree and GPU state
-  are not persisted. Visualis adds segment budgets and local elapsed times.
-  The original dashboard keeps its original history.
+  bounds and saved graph, including closed branches and their evidence.
+  Restoring a frontier skips warmup and continues at the saved target.
+  Increase `--frontier-mib` if the saved graph exceeds the new limit.
+  Walks restart with fresh randomness. Visualis adds segment budgets and
+  local elapsed times. The original dashboard keeps its original history.
 * The first run always starts without `--resume`. A `--witness` file is a
   separate output. It does not replace a checkpoint.
 
@@ -83,16 +86,19 @@ An isolated installation may set `SUDRITER_NV_RUSTC` to the absolute path of the
 
 * `--gpu auto` is the default. It selects CUDA when compiled in and available, falling back to CPU walks if initialization fails.
 * `--gpu off` always selects the CPU walker. `--gpu on` requires CUDA. Device indices follow `CUDA_VISIBLE_DEVICES`. Execution errors stop the race.
-* With CUDA active, all flips run on the GPU, including after an inconclusive reduction. The CPU verifies every improvement, lifts quotient solutions, and handles lower bounds and proofs. In rank mode, `--witness` preserves the best checked decomposition on timeout. A run with `verdict=UNKNOWN` still reports the interval `[lower, upper]`. The requested cap remains unresolved.
-* To test an actual device, run `cargo test --locked --workspace --features cuda -- --include-ignored --test-threads=1`. The device tests require a working GPU.
+* With CUDA active, the GPU owns all flips. Warmup runs constructive search alone. At the boundary the CPU searches for a proof concurrently, sends the GPU seeds, exclusions, residuals and quotient tasks, and checks returned candidates. A quotient solution must lift back to the original tensor before it can win.
+* In rank mode, `--witness` preserves the best checked decomposition on timeout. A run with `verdict=UNKNOWN` still reports the interval `[lower, upper]`. The requested cap remains unresolved.
+* To include device tests, run `cargo test --release --locked --workspace --features cuda -- --include-ignored --test-threads=1`. The descent and overlap checks target an idle RTX 4090.
 
 ## Reading the result
 
-The dashboard shows the shortest checked decomposition (**Best**), the proven **Lower** bound, their **Gap**, the current **Target**, the mathematical **Verdict** and the execution **Stage**. For example, UNKNOWN with TIMEOUT means the budget ended before the target was decided. An exact boundary has gap zero.
+The dashboard shows the shortest checked decomposition (**Found ≤**), the proven lower bound (**Proof ≥**), their **Gap**, the current **Target**, the mathematical **Verdict** and the execution **Stage**. For example, UNKNOWN with TIMEOUT means the budget ended before the target was decided. An exact boundary has gap zero.
 
 **Engine** identifies the flip backend selected after device detection. **Flips** shows successful moves and their average per second for this run. For example, `315B 2.6B/s` means about 315 billion moves at 2.6 billion per second. **Σ Flips** counts moves across the entire chain of resumed runs. The **Exact flip counts** table under **Construction and lifting** separates CPU and GPU contributions for both periods. The rate chart uses the interval between samples. A GPU run can inherit CPU flips without starting a CPU walker.
 
-**Rule totals** lists the most frequently executed rules first. **Calls** counts completed applications, **Hits** counts proven exclusions and **Time** measures inclusive rule time. Totals span all search targets and resumed runs with recorded counters. **Share** uses the sum of rule times as its denominator. The mixed projection chart counts cells in the current grid. An empty chart is expected when no grid was scheduled.
+**Rule totals** lists root passes across targets and resumed runs, ordered by call count. **Hits** counts proven exclusions. **Share** uses the sum of inclusive rule times as its denominator. The mixed projection chart counts cells in the current grid. An empty chart is expected when no grid was scheduled.
+
+**Proof frontier**, **Rules below the root** and **CPU ↔ GPU** show work for the current target, including restored work. Check depth and open nodes to follow quotient descent, then look at exclusions to see how much evidence returned to parents. A lift attempt counts work even if it yields no solution. The JSON fields are `frontier`, `descendant_metrics` and, for CUDA concurrency diagnostics, `race_windows`.
 
 An inconclusive search can still improve the lower bound. The checker independently verifies a contraction capacity dual or a binary packing bound against the original tensor. To export a partial proof separately, run `solve` at one below the new lower bound and verify its certificate at the same cap.
 
@@ -114,7 +120,7 @@ sudriter rank mm10.json --time-limit 120 --warmup-secs 2 --witness best.json
 sudriter rank mm10.json --resume --time-limit 120
 ```
 
-The wide path uses native 128-bit CPU flips or CUDA walks on exact residual subspaces. Its proof methods are flattening and projected contraction capacity. The original small-mode solver retains its specialized finite rules. Use `generate::wide_mm` or `generate::wide_product` in Rust for the complete input range.
+If any mode exceeds 32 coordinates, the wide path uses native 128-bit CPU flips or CUDA walks on exact residual subspaces. Its proof methods are flattening and projected contraction capacity. Recursive quotient search uses the small-mode backend and requires an eligible cover axis of dimension 2 through 11. Use `generate::wide_mm` or `generate::wide_product` in Rust for the complete input range.
 
 | Generator | Coordinates |
 |---|---|
