@@ -92,7 +92,7 @@ impl View {
         desc["protocol_version"] = json!(1);
         desc["experiment_id"] = json!(id);
         desc["version"] = json!(1);
-        desc["session"] = json!({"id":session,"title":"SuDriTeR","group_id":"free-rank","group_title":"Binary tensor rank"});
+        desc["session"] = json!({"id":session,"title":"Sudriter","group_id":"free-rank","group_title":"Binary tensor rank"});
         desc["title"] = json!(format!("{title} · {rev} · {}", &id[..6]));
         let v = Self {
             dir,

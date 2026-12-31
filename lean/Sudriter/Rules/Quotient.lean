@@ -1,8 +1,8 @@
 module
-public import SuDriTeR.Core
+public import Sudriter.Core
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset
 variable {A B C D E F : Type} [Field F] [Fintype A] [Fintype B]
 
@@ -74,4 +74,4 @@ theorem substitution_drop (s : Finset ℕ) (p : ℕ → RankOne F A B C)
     simp [dot, sum_mul, mul_assoc]
   simp_rw [e]
   rw [← add_sum_erase _ _ hi, killed, zero_mul, zero_mul, zero_add]
-end SuDriTeR
+end Sudriter

@@ -9,7 +9,7 @@ pub const MAX_BYTES: usize = 16 << 20;
 const TRAILER: [u8; 8] = [0x50, 0x2a, 0x4d, 0x18, 32, 0, 0, 0];
 fn binding(t: &TensorF2, r: usize) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"SuDriTeR-v2");
+    h.update(b"sudriter-v2");
     h.update(t.dims.map(|x| x as u8));
     h.update((r as u64).to_le_bytes());
     for x in &t.bits {

@@ -1,8 +1,8 @@
 module
-public import SuDriTeR.Rules.MixedGrid
-public import SuDriTeR.Rules.Tight
+public import Sudriter.Rules.MixedGrid
+public import Sudriter.Rules.Tight
 @[expose] public section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module
 variable {A B C : Type} [Fintype A] [Fintype B]
 
@@ -31,4 +31,4 @@ theorem cross (s : Finset ℕ) (p : ℕ → Product A B C) (h : Vec A) (i : ℕ)
   · rw [erase_eq_of_notMem hi] at E
     exact ⟨by omega, fun eq => by omega⟩
 
-end SuDriTeR
+end Sudriter

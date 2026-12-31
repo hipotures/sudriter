@@ -1,7 +1,7 @@
 module
-public import SuDriTeR.Rules.SpanCut
+public import Sudriter.Rules.SpanCut
 @[expose] public section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {V ι : Type} [AddCommGroup V] [Module K V] [FiniteDimensional K V]
 
@@ -34,4 +34,4 @@ theorem sortedMass (w : ℕ → ℕ) (desc : Antitone w) (pick : ℕ → ℕ)
     (inc : StrictMono pick) (n : ℕ) :
     ∑ i ∈ range n, w (pick i) ≤ ∑ i ∈ range n, w i :=
   sum_le_sum fun i _ => desc (inc.id_le i)
-end SuDriTeR
+end Sudriter

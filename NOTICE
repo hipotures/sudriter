@@ -1,4 +1,4 @@
-SuDriTeR uses the public-domain dedication in LICENSE for the original project code.
+Sudriter uses the public-domain dedication in LICENSE for the original project code.
 Ported arithmetic and topology code derives from Nodus 2541d7c (CC0-1.0).
 The generic CPU walker and generator in crates/sudriter-search/src/walk.rs and
 rng.rs derive from adaptive-tensor-search 35a2d03, crates/fmm (MIT per its

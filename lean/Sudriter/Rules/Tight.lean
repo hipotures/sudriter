@@ -1,8 +1,8 @@
 module
-public import SuDriTeR.Rules.Contraction
+public import Sudriter.Rules.Contraction
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {A B C : Type} [Fintype A] [Fintype B]
 
@@ -26,4 +26,4 @@ theorem tightConflict (s : Finset ℕ) (p : ℕ → Product A B C) (h : Vec A) (
       dot h (p i).x * dot g (p i).y * (p i).z k := by
     simp [dot,mul_sum,mul_assoc,mul_left_comm,mul_comm]
   rw [he,E,mul_zero,zero_mul]
-end SuDriTeR
+end Sudriter

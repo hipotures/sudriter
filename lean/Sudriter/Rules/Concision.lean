@@ -1,8 +1,8 @@
 module
-public import SuDriTeR.Core
+public import Sudriter.Core
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {A B C : Type}
 
@@ -42,4 +42,4 @@ theorem reverseAxes {F : Type} [Field F] {T : Tensor F A B C} {r : ℕ}
   refine ⟨s,fun i => ⟨(p i).z,(p i).y,(p i).x⟩, w, ?_⟩
   funext k j i
   simp [expand, mul_comm, mul_assoc]
-end SuDriTeR
+end Sudriter

@@ -1,7 +1,7 @@
 module
-public import SuDriTeR.Rules.Labels2A
+public import Sudriter.Rules.Labels2A
 @[expose] public section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {V : Type} [AddCommGroup V] [Module K V] [FiniteDimensional K V]
 
@@ -22,4 +22,4 @@ theorem q4Cut [Finite V] (S D : Submodule K V) (W : Set V) (incl : S ≤ span K 
   have e := spanCut S D W incl zero diff
   rw [gap,Nat.add_sub_cancel_left] at e
   omega
-end SuDriTeR
+end Sudriter

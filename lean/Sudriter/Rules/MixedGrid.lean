@@ -1,7 +1,7 @@
 module
-public import SuDriTeR.Rules.Quotient
+public import Sudriter.Rules.Quotient
 @[expose] public section
-namespace SuDriTeR
+namespace Sudriter
 open Finset
 variable {A B C D E : Type} [Fintype A] [Fintype B]
 
@@ -21,4 +21,4 @@ theorem mixedGrid (s : Finset ℕ) (p : ℕ → Product A B C) {r : ℕ}
   obtain ⟨w,q,b,e⟩ := quotient_drop s {i,j} p u v kill
   rw [card_sdiff_of_subset sub,card_pair ne] at b
   exact cut ⟨w,q,by omega,e⟩
-end SuDriTeR
+end Sudriter

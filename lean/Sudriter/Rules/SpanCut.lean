@@ -1,8 +1,8 @@
 module
-public import SuDriTeR.Rules.RestrictedRQ
+public import Sudriter.Rules.RestrictedRQ
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {V : Type} [AddCommGroup V] [Module K V] [FiniteDimensional K V]
 
@@ -89,4 +89,4 @@ theorem lowRankCover {C : Type} [Fintype B] (T : TensorF2 A B C) (r : ℕ)
     exact differenceRank x z y w)
   rw [dim] at b
   exact Nat.not_succ_le_self _ (b.trans gap)
-end SuDriTeR
+end Sudriter

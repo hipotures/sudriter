@@ -160,7 +160,7 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
  dataset("history","append","wall best lower warmup_end sat_hit unsat_proven"),
  dataset("rules","snapshot","rule calls hits share yield_sec"),dataset("histogram","snapshot","residual_rank hits"),
  dataset("proof","snapshot","ratio emit_rate verify_rate lean"),dataset("targets","snapshot","kind attempts")],
- "widgets":widgets,"layout":[{"title":"SuDriTeR","panels":[
+ "widgets":widgets,"layout":[{"title":"Sudriter","panels":[
  {"title":"Live boundary","columns":4,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
  {"title":"Convergence","columns":1,"widgets":["bounds"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},

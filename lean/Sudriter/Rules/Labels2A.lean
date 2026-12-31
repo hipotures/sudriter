@@ -1,7 +1,7 @@
 module
-public import SuDriTeR.Rules.Weights1C
+public import Sudriter.Rules.Weights1C
 @[expose] public section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {V ι κ : Type} [AddCommGroup V] [Module K V] [FiniteDimensional K V]
 
@@ -60,4 +60,4 @@ theorem affineCount (H U : Submodule K V) (le : H ≤ U)
     [Fintype (U.map H.mkQ)] :
     Fintype.card (U.map H.mkQ) * 2 ^ finrank K H = 2 ^ finrank K U := by
   rw [binaryLabelCount H U le,← pow_add,Nat.sub_add_cancel (finrank_mono le)]
-end SuDriTeR
+end Sudriter

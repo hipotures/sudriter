@@ -1,7 +1,7 @@
 module
-public import SuDriTeR.Core
+public import Sudriter.Core
 @[expose] public section
-namespace SuDriTeR
+namespace Sudriter
 open Finset
 variable {A B C : Type}
 
@@ -13,4 +13,4 @@ theorem liftResidual (T : TensorF2 A B C) (s u : Finset ℕ) (p : ℕ → Produc
   rw [sub_eq_iff_eq_add.mp residual]
   funext i j k
   simp [expand,sum_union disjoint,add_comm]
-end SuDriTeR
+end Sudriter

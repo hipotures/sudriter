@@ -1,9 +1,9 @@
 module
-public import SuDriTeR.Rules.Flag
-public import SuDriTeR.Rules.Quotient
+public import Sudriter.Rules.Flag
+public import Sudriter.Rules.Quotient
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {A B C : Type}
 
@@ -90,4 +90,4 @@ theorem tightCover (s u v w : Finset ℕ) (r k : ℕ) (cap : s.card ≤ r)
     · exact p hu hv
     · exact t hu (by omega)
   · exact q (by omega) (by omega)
-end SuDriTeR
+end Sudriter

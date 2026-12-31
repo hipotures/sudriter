@@ -1,8 +1,8 @@
 module
-public import SuDriTeR.Rules.Concision
+public import Sudriter.Rules.Concision
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {V W : Type} [AddCommGroup V] [Module K V] [FiniteDimensional K V]
   [AddCommGroup W] [Module K W]
@@ -89,4 +89,4 @@ theorem flag [Fintype A] [Fintype B] [Fintype D]
   have h := finrank_mono rows
   change finrank K S + finrank K (rowSpace (S.map f)) ≤ s.card + finrank K (S.map f)
   omega
-end SuDriTeR
+end Sudriter

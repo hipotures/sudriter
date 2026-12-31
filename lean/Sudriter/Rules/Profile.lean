@@ -1,7 +1,7 @@
 module
-public import SuDriTeR.Rules.Cross
+public import Sudriter.Rules.Cross
 @[expose] public section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module
 variable {A B C : Type} [Fintype A] [Fintype B]
 
@@ -33,4 +33,4 @@ theorem tightProfile (s : Finset ℕ) (p : ℕ → Product A B C) (h : Vec A)
   have tight := (card_le_card_of_injOn (fun j => (p j).x) cover unique).trans sat.le
   obtain ⟨k,hn⟩ := nz
   exact hn (tightConflict s p h g tight none k)
-end SuDriTeR
+end Sudriter

@@ -1,9 +1,9 @@
 module
-public import SuDriTeR.Rules.Concision
-public import SuDriTeR.Rules.Quotient
+public import Sudriter.Rules.Concision
+public import Sudriter.Rules.Quotient
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {V : Type} [AddCommGroup V] [Module K V] [FiniteDimensional K V]
 
@@ -69,4 +69,4 @@ theorem restrictedExclusion (T : TensorF2 A B C) (r : ℕ) (allowed : Set (Matri
     Exclusion T r := by
   rintro ⟨s,p,hs,rfl⟩
   exact trace.sound (restrictedRQ s p allowed (bounds s p hs rfl) hs)
-end SuDriTeR
+end Sudriter

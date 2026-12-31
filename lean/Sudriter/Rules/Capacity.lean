@@ -1,7 +1,7 @@
 module
-public import SuDriTeR.Rules.Contraction
+public import Sudriter.Rules.Contraction
 @[expose] public section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module
 variable {A B C : Type} [Fintype A] [Fintype B]
 
@@ -20,4 +20,4 @@ theorem capacity (T : TensorF2 A B C) (masks : Finset (Vec A)) (w : Vec A → �
       simp [active,card_filter,mul_sum]
     _ ≤ s.card • cost := sum_le_card_nsmul _ _ _ (fun n _ => budget (p n).x)
     _ ≤ _ := Nat.mul_le_mul_right _ hs
-end SuDriTeR
+end Sudriter

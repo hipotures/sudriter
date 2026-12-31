@@ -1,9 +1,9 @@
 module
-public import SuDriTeR.Rules.MixedGrid
-public import SuDriTeR.Rules.Contraction
+public import Sudriter.Rules.MixedGrid
+public import Sudriter.Rules.Contraction
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module
 variable {A B C D E : Type} [Fintype A] [Fintype B]
 
@@ -71,4 +71,4 @@ theorem pairConflict {X : Type} (s : Finset ℕ) (f : ℕ → X) (r : ℕ)
   refine card_le_card_of_injOn f ?_ one
   intro i hi
   exact mem_filter.mpr ⟨cover i hi,card_le_card_of_injOn f (ok i hi) one⟩
-end SuDriTeR
+end Sudriter

@@ -8,7 +8,7 @@ public import Mathlib.Tactic.Ring
 /-! Indexed sums retain multiplicities. Zero summands may always be deleted. -/
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 abbrev K := ZMod 2
 abbrev Vec (A : Type) := A → K
@@ -89,4 +89,4 @@ theorem ProofTree.sound {P : Prop} (tree : ProofTree P) : ¬P := by
 
 theorem refutation {T : Tensor F A B C} {r : ℕ} (tree : ProofTree (Fits T r)) :
     Exclusion T r := tree.sound
-end SuDriTeR
+end Sudriter

@@ -1,8 +1,8 @@
 module
-public import SuDriTeR.Core
+public import Sudriter.Core
 @[expose] public section
 noncomputable section
-namespace SuDriTeR
+namespace Sudriter
 open Finset Module Submodule
 variable {A B C : Type} [Fintype A]
 
@@ -41,4 +41,4 @@ theorem contracted_le (s : Finset ℕ) (p : ℕ → Product A B C) (h : Vec A) :
 theorem contraction [Fintype B] (s : Finset ℕ) (p : ℕ → Product A B C) (h : Vec A) :
     finrank K (colSpan (Contraction (expand s p) h)) ≤ (active s p h).card :=
   (Submodule.finrank_mono (contracted_le s p h)).trans (familyBound _ _)
-end SuDriTeR
+end Sudriter
