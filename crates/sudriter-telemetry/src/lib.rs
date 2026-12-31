@@ -60,6 +60,7 @@ pub struct View {
     pub dir: PathBuf,
     pub id: String,
     pub epoch: Instant,
+    sequence: std::sync::atomic::AtomicU64,
 }
 fn ident(id: &str) -> bool {
     !id.is_empty()
@@ -97,6 +98,7 @@ impl View {
             dir,
             id,
             epoch: Instant::now(),
+            sequence: Default::default(),
         };
         v.put("definitions/00000001.json", &desc)?;
         eprintln!("Visualis {}", v.dir.display());
@@ -108,7 +110,11 @@ impl View {
         atomic(&self.dir.join(file), &data, false)
     }
     pub fn sample(&self, status: &str, datasets: Value) -> Result<()> {
-        let mid = uid()?;
+        // The archive sorts events sharing a millisecond by measurement ID.
+        let sequence = self
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mid = format!("{sequence:016x}-{}", uid()?);
         self.put(&format!("pending/{mid}.json"),&json!({"protocol_version":1,"experiment_id":self.id,"measurement_id":mid,"definition_version":1,"observed_at":now(),"status":status,"datasets":datasets}))
     }
     pub fn gate(title: &str) -> Result<Self> {
