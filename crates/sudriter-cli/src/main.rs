@@ -15,6 +15,7 @@ use wide::check_entries;
 mod live;
 mod metrics;
 mod resume;
+mod seed;
 use live::Live;
 #[derive(Parser)]
 #[command(
@@ -110,7 +111,7 @@ struct Options {
     /// Save a verified decomposition. Rank also saves a checked upper bound on timeout.
     #[arg(long)]
     witness: Option<PathBuf>,
-    /// Start a new search from a verified decomposition without linking dashboards.
+    /// Start from checked JSON triples or an indexed F2 scheme in hexadecimal.
     #[arg(long)]
     seed: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
@@ -378,8 +379,7 @@ impl Problem {
             best = model.to_vec();
         }
         if let Some(path) = &self.opt.seed {
-            let seed: Vec<wide::Term> = serde_json::from_slice(&fs::read(path)?)?;
-            validate_witness(&self.t, &self.meta, &seed)?;
+            let seed = seed::load(path, &self.t, &self.meta)?;
             if seed.len() < best.len() {
                 best = seed
             }

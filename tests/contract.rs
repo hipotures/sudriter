@@ -363,6 +363,41 @@ fn success(c: &mut Command) -> Value {
     serde_json::from_slice(&r.stdout).unwrap()
 }
 
+#[test]
+fn indexed_seed_supplies_only_a_verified_upper_bound() {
+    let dir = sandbox();
+    let input = sudriter_core::generate::mm(2, 2, 2).unwrap();
+    fs::write(dir.join("input.json"), serde_json::to_vec(&input).unwrap()).unwrap();
+    let seed = "# field=F2\n# rank=7\nshape=2x2x2\n0: 3 3 5\n1: 8 8 8\n2: f 4 4\n3: 2 f 2\n4: 4 2 f\n5: 7 7 7\n6: 5 5 3\n";
+    let path = dir.join("best.scheme.txt");
+    fs::write(&path, seed).unwrap();
+    let solve = |cap| {
+        segment(
+            &dir,
+            &[
+                "solve",
+                "input.json",
+                "--seed",
+                "best.scheme.txt",
+                "--cap",
+                cap,
+            ],
+        )
+    };
+    let hit = success(&mut solve("7"));
+    assert_eq!(hit["verdict"], "SAT");
+    assert_eq!(hit["rank"], 7);
+    assert_eq!(hit["flips"], 0);
+    let lower = success(&mut solve("6"));
+    assert_eq!(lower["verdict"], "UNSAT");
+    let proof = fs::read(dir.join("boundary.sdt.zst")).unwrap();
+    sudriter_cert::verify_bytes(&input, 6, &proof).unwrap();
+    fs::write(path, seed.replace("f 4 4", "e 4 4")).unwrap();
+    let bad = solve("7").output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("seed does not reproduce"));
+}
+
 fn check_flip_counts(batch: &Path, out: &Value, engine: &str) {
     let end = fs::read_dir(batch.join("pending"))
         .unwrap()
