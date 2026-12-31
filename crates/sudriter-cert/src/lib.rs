@@ -5,6 +5,7 @@ mod tensor;
 pub use tensor::*;
 pub mod classes;
 mod proof;
+pub mod wide;
 pub use proof::*;
 mod codec;
 pub use codec::*;

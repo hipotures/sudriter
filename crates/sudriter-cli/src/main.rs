@@ -9,8 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 use sudriter_core::*;
-use sudriter_search::{Activity, ConstructiveBackend, Cpu, Race, check_entries};
+use sudriter_search::{Activity, ConstructiveBackend, Cpu, Decision, Race};
 use sudriter_telemetry::{Control, atomic};
+use wide::check_entries;
 mod live;
 mod metrics;
 mod resume;
@@ -179,7 +180,7 @@ enum Action {
     },
 }
 struct Problem {
-    t: TensorF2,
+    t: wide::Tensor,
     meta: Value,
     opt: Options,
     backend: Box<dyn ConstructiveBackend>,
@@ -214,27 +215,27 @@ fn pool(n: usize, ids: Arc<Vec<usize>>) -> Result<rayon::ThreadPool> {
         })
         .build()?)
 }
-fn canonical_basis(t: &TensorF2, value: &Value) -> Result<(TensorF2, generate::Maps)> {
-    let maps: [Vec<u32>; 3] = serde_json::from_value(value.clone())?;
+fn canonical_basis(t: &wide::Tensor, value: &Value) -> Result<(wide::Tensor, wide::Maps)> {
+    let maps: wide::Maps = serde_json::from_value(value.clone())?;
     let mut canonical = t.clone();
     for (a, m) in maps.iter().enumerate() {
         ensure!(
             m.len() == t.dims[a]
-                && m.iter().all(|&x| valid(x, m.len()))
-                && rank(m.iter().copied()) == m.len(),
+                && m.iter().all(|&x| wide::valid(x, m.len()))
+                && wide::rank(m.iter().copied()) == m.len(),
             "invalid inverse map"
         );
         canonical = canonical.map(a, m)
     }
     Ok((canonical, maps))
 }
-fn validate_witness(t: &TensorF2, meta: &Value, v: &[Term]) -> Result<()> {
+fn validate_witness(t: &wide::Tensor, meta: &Value, v: &[wide::Term]) -> Result<()> {
     ensure!(check_entries(t, v), "invalid model");
     if let Some(value) = meta.get("inverse_rows") {
         let (canonical, maps) = canonical_basis(t, value)?;
         let mapped: Vec<_> = v
             .iter()
-            .map(|w| std::array::from_fn(|i| sudriter_cert::image(&maps[i], w[i])))
+            .map(|w| std::array::from_fn(|i| wide::image(&maps[i], w[i])))
             .collect();
         ensure!(check_entries(&canonical, &mapped), "inverse model failed");
     }
@@ -263,7 +264,7 @@ impl Problem {
         let start = Instant::now();
         let (p, raw) = self
             .check
-            .install(|| sudriter_cert::verify_bytes(&self.t, r, bytes))?;
+            .install(|| sudriter_cert::verify_input(&self.t, r, bytes))?;
         let mut l = self.lock();
         l.verify = Some(ms(start));
         l.verified = true;
@@ -276,7 +277,7 @@ impl Problem {
     fn emit(&self, r: usize, p: &Step) -> Result<String> {
         self.stage("EMIT_CERT", Some(r), "unsat_proven")?;
         let start = Instant::now();
-        let (bytes, _) = sudriter_cert::encode(&self.t, r, p)?;
+        let (bytes, _) = sudriter_cert::encode_input(&self.t, r, p)?;
         let elapsed = ms(start);
         self.lock().emit = Some(elapsed);
         ensure!(
@@ -300,7 +301,13 @@ impl Problem {
         atomic(&path, &bytes, true)?;
         Ok(name)
     }
-    fn report(&self, decision: &str, r: usize, w: Option<&[Term]>, rule: &str) -> Result<Value> {
+    fn report(
+        &self,
+        decision: &str,
+        r: usize,
+        w: Option<&[wide::Term]>,
+        rule: &str,
+    ) -> Result<Value> {
         let mut model_ms = None;
         if let Some(v) = w {
             let start = Instant::now();
@@ -338,7 +345,7 @@ impl Problem {
  "wall_ms":ms(l.started),"metrics":l.run_rules().report()}),
         )
     }
-    fn inconclusive(&self, cap: usize, rank_mode: bool, best: &[Term]) -> Result<Value> {
+    fn inconclusive(&self, cap: usize, rank_mode: bool, best: &[wide::Term]) -> Result<Value> {
         let rule = if self.control.interrupted.load(Relaxed) {
             "Interrupted"
         } else if Instant::now() >= self.until {
@@ -347,12 +354,7 @@ impl Problem {
             "Open"
         };
         let mut out = self.report("UNKNOWN", cap, None, rule)?;
-        let v = self
-            .lock()
-            .activity
-            .best_model()
-            .filter(|v| v.len() < best.len())
-            .unwrap_or_else(|| best.to_vec());
+        let v = best.to_vec();
         validate_witness(&self.t, &self.meta, &v)?;
         if rank_mode && let Some(path) = &self.opt.witness {
             atomic(path, &serde_json::to_vec(&v)?, true)?;
@@ -361,7 +363,12 @@ impl Problem {
         self.lock().checkpoint = Some(v);
         Ok(out)
     }
-    fn run(&self, direct: Option<usize>, warm: u64, restored: Option<&[Term]>) -> Result<Value> {
+    fn run(
+        &self,
+        direct: Option<usize>,
+        warm: u64,
+        restored: Option<&[wide::Term]>,
+    ) -> Result<Value> {
         let start = Instant::now();
         let n = self.opt.threads as usize;
         let backend = self.backend.as_ref();
@@ -371,7 +378,7 @@ impl Problem {
             best = model.to_vec();
         }
         if let Some(path) = &self.opt.seed {
-            let seed: Vec<Term> = serde_json::from_slice(&fs::read(path)?)?;
+            let seed: Vec<wide::Term> = serde_json::from_slice(&fs::read(path)?)?;
             validate_witness(&self.t, &self.meta, &seed)?;
             if seed.len() < best.len() {
                 best = seed
@@ -388,9 +395,9 @@ impl Problem {
                 budget: b,
                 activity: &activity,
             }
-            .warmup(
+            .warmup_input(
                 &self.t,
-                Some(&best),
+                &best,
                 Duration::from_secs(self.opt.plateau_secs),
             )?;
             self.lock().upper = Some(best.len());
@@ -425,14 +432,10 @@ impl Problem {
                 budget: b,
                 activity: &activity,
             };
-            let decision = if best.len() <= r {
-                RuleOutcome::Model(best.clone())
-            } else {
-                race.run(&self.t, r, Some(&best))?
-            };
+            let decision = race.decide(&self.t, r, &best)?;
             self.lock().solve = Some(ms(start));
             match decision {
-                RuleOutcome::Excluded(p) => {
+                Decision::Excluded(p) => {
                     let rule = self.emit(r, &p)?;
                     if direct.is_none() {
                         ensure!(best.len() == r + 1, "boundary moved");
@@ -440,7 +443,7 @@ impl Problem {
                     }
                     return self.report("UNSAT", r, None, &rule);
                 }
-                RuleOutcome::Model(w) => {
+                Decision::Model(w) => {
                     validate_witness(&self.t, &self.meta, &w)?;
                     self.lock().upper = Some(w.len());
                     self.stage("BOUNDARY_RACE", Some(r), "sat_hit")?;
@@ -454,10 +457,10 @@ impl Problem {
                         budget: self.budget(Instant::now() + Duration::from_millis(3)),
                         activity: &activity,
                     }
-                    .warmup(&self.t, Some(&w), Duration::ZERO)?;
+                    .warmup_input(&self.t, &w, Duration::ZERO)?;
                     self.lock().upper = Some(best.len());
                 }
-                RuleOutcome::Open => return self.inconclusive(r, direct.is_none(), &best),
+                Decision::Open(w) => return self.inconclusive(r, direct.is_none(), &w),
             }
         }
     }
@@ -470,16 +473,21 @@ fn bench(p: &Problem, r: usize, rounds: u16) -> Result<Value> {
             b.optimized = optimized;
             p.lock().begin_budget(b.stats.clone());
             p.stage("BOUNDARY_RACE", Some(r), if optimized { "B" } else { "A" })?;
-            let mut s = NodeState::new(p.t.clone(), r);
             let st = Instant::now();
-            let out = p.pool.install(|| rules::solve(&mut s, &b));
+            let out = p.pool.install(|| {
+                if let Some(t) = p.t.narrow() {
+                    rules::solve(&mut NodeState::new(t, r), &b)
+                } else {
+                    rules::solve_wide(&p.t, r, &b).map_or(RuleOutcome::Open, RuleOutcome::Excluded)
+                }
+            });
             let solve_ms = ms(st);
             p.lock().solve = Some(solve_ms);
             let RuleOutcome::Excluded(q) = out else {
                 bail!("benchmark requires an excluded target")
             };
             let st = Instant::now();
-            let (z, raw) = sudriter_cert::encode(&p.t, r, &q)?;
+            let (z, raw) = sudriter_cert::encode_input(&p.t, r, &q)?;
             let emit_ms = ms(st);
             p.lock().emit = Some(emit_ms);
             let name = p.verify(r, &z)?;
@@ -579,7 +587,7 @@ fn main() -> Result<()> {
         "invalid rate guard"
     );
     let meta: Value = serde_json::from_slice(&fs::read(&o.tensor).context("tensor input")?)?;
-    let t: TensorF2 = serde_json::from_value(meta.clone())?;
+    let t: wide::Tensor = serde_json::from_value(meta.clone())?;
     t.validate()?;
     ensure!(
         cap.is_none_or(|r| r <= u32::MAX as usize),

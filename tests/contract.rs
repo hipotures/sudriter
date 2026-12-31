@@ -745,3 +745,102 @@ fn session_title_reuses_metadata_and_ambiguous_titles_need_ids() {
     let d = success(&mut run(id, "Walk A"));
     assert_eq!(def(&d)["session"], original["session"]);
 }
+
+#[test]
+fn large_product_certificates_and_high_bits() {
+    let dir = sandbox();
+    let tensor = sudriter_core::generate::wide_mm(10, 10, 10).unwrap();
+    let file = dir.join("input.json");
+    let status = Command::new(env!("CARGO_BIN_EXE_sudriter"))
+        .args(["generate", "mm", "10", "10", "10", "--out"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let raw: sudriter_core::wide::Tensor =
+        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(tensor, raw);
+    assert_eq!(tensor.dims, [100; 3]);
+    assert_eq!(tensor.ranks(), [100; 3]);
+    assert_eq!(tensor.bits[9999], 1 << 99);
+    for i in 0..10 {
+        for k in 0..10 {
+            for j in 0..10 {
+                assert_eq!(
+                    tensor.bits[(i * 10 + j) * 100 + j * 10 + k],
+                    1 << (i * 10 + k)
+                );
+            }
+        }
+    }
+    let out = success(&mut segment(
+        &dir,
+        &["solve", "input.json", "--cap", "1000"],
+    ));
+    assert_eq!(out["verdict"], "SAT");
+    let terms: Vec<sudriter_core::wide::Term> =
+        serde_json::from_value(out["terms"].clone()).unwrap();
+    assert!(sudriter_core::wide::check_entries(&raw, &terms));
+    for cap in ["99", "100"] {
+        let out = success(&mut segment(
+            &dir,
+            &["solve", "input.json", "--cap", cap, "--cert", "proof.zst"],
+        ));
+        assert_eq!(out["verdict"], "UNSAT");
+        let mut verify = Command::new(env!("CARGO_BIN_EXE_sudriter"));
+        verify
+            .current_dir(&dir)
+            .env("VISUALIS_SPOOL", dir.join("spool"))
+            .env_remove("A2_RUN_ID")
+            .args(["verify", "input.json", "--cap", cap, "--cert", "proof.zst"]);
+        assert_eq!(success(&mut verify)["verdict"], "OK");
+        let mut changed = tensor.clone();
+        changed.bits[0] ^= 1 << 99;
+        let mut bytes = fs::read(dir.join("proof.zst")).unwrap();
+        let r = cap.parse().unwrap();
+        assert!(sudriter_cert::verify_input(&changed, r, &bytes).is_err());
+        bytes[7] ^= 1;
+        assert!(sudriter_cert::verify_input(&raw, r, &bytes).is_err());
+    }
+    let out = success(&mut segment(
+        &dir,
+        &["rank", "input.json", "--warmup-secs", "0"],
+    ));
+    assert!(out["cpu_flips"].as_u64().unwrap() > 0);
+    assert_eq!(out["gpu_flips"], 0);
+    let next = success(&mut segment(&dir, &["rank", "input.json", "--resume"]));
+    assert_eq!(next["resumed_from"], out["experiment_id"]);
+    assert!(next["upper"].as_u64() <= out["upper"].as_u64());
+    assert!(next["lower"].as_u64().unwrap() >= 100);
+    validate_spool(
+        &dir.join("spool")
+            .join(next["experiment_id"].as_str().unwrap()),
+    );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn wide_cuda_returns_only_verified_parent_candidates() {
+    let dir = sandbox();
+    let tensor = sudriter_core::generate::wide_mm(10, 10, 10).unwrap();
+    fs::write(dir.join("input.json"), serde_json::to_vec(&tensor).unwrap()).unwrap();
+    let run = success(&mut segment_with_engine(
+        &dir,
+        &[
+            "rank",
+            "input.json",
+            "--warmup-secs",
+            "0",
+            "--witness",
+            "out.json",
+        ],
+        "on",
+    ));
+    assert!(run["gpu_flips"].as_u64().unwrap() > 0);
+    assert_eq!(run["cpu_flips"], 0);
+    let w: Vec<sudriter_core::wide::Term> =
+        serde_json::from_slice(&fs::read(dir.join("out.json")).unwrap()).unwrap();
+    assert!(sudriter_core::wide::check_entries(&tensor, &w));
+    assert_eq!(w.len(), run["upper"].as_u64().unwrap() as usize);
+}

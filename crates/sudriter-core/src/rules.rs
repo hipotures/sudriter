@@ -119,3 +119,38 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
     }
     Open
 }
+
+/// Large modes retain flattening and contraction capacity. Never pass a
+/// truncated word to a small-mode proof rule.
+pub fn solve_wide(t: &wide::Tensor, cap: usize, b: &Budget) -> Option<Step> {
+    let ranks = measured(
+        b,
+        RuleId::Concision,
+        || t.ranks(),
+        |r| r.iter().any(|&v| v > cap),
+    );
+    if let Some(i) = ranks.iter().position(|&n| n > cap) {
+        return Some(Step::Flat(i as u8));
+    }
+    let mut best = *ranks.iter().max().unwrap();
+    for axis in 0..3 {
+        if b.expired() {
+            break;
+        }
+        if let Some((lower, proof)) = measured(
+            b,
+            RuleId::Capacity,
+            || capacity::Capacity::projected(t, axis),
+            |result| result.as_ref().is_some_and(|(v, _)| *v > cap),
+        ) {
+            if lower > cap {
+                return Some(proof);
+            }
+            if lower > best && wide::verify(t, lower - 1, &proof).is_ok() {
+                best = lower;
+                b.stats.root_lower.fetch_max(lower as u64, Relaxed);
+            }
+        }
+    }
+    None
+}

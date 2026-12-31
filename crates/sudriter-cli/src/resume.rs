@@ -78,7 +78,7 @@ struct Checkpoint {
     name: String,
     session: Value,
     visualis: bool,
-    model: Vec<Term>,
+    model: Vec<wide::Term>,
     lower: usize,
     totals: Totals,
 }
@@ -92,7 +92,7 @@ pub struct History {
     parent: Option<Checkpoint>,
 }
 
-fn check_bounds(t: &TensorF2, meta: &Value, saved: &Checkpoint) -> Result<()> {
+fn check_bounds(t: &wide::Tensor, meta: &Value, saved: &Checkpoint) -> Result<()> {
     ensure!(
         saved.model.len() <= t.bits.len(),
         "oversized checkpoint model"
@@ -103,15 +103,22 @@ fn check_bounds(t: &TensorF2, meta: &Value, saved: &Checkpoint) -> Result<()> {
     // Open runs report only flattening and checked uniform capacity bounds.
     // Rebuild the latter independently. An integer read from disk is not a proof.
     if lower > t.ranks().into_iter().max().unwrap() {
-        let checked = t.dims.iter().enumerate().any(|(axis, &n)| {
-            n <= 10
-                && sudriter_cert::verify(
-                    t,
-                    lower - 1,
-                    &Step::Dual(axis as u8, (1..1 << n).map(|h| (h, 1)).collect()),
-                )
-                .is_ok()
-        });
+        let checked = if let Some(t) = t.narrow() {
+            t.dims.iter().enumerate().any(|(axis, &n)| {
+                n <= 10
+                    && sudriter_cert::verify(
+                        &t,
+                        lower - 1,
+                        &Step::Dual(axis as u8, (1..1 << n).map(|h| (h, 1)).collect()),
+                    )
+                    .is_ok()
+            })
+        } else {
+            (0..3).any(|axis| {
+                rules::capacity::Capacity::projected(t, axis)
+                    .is_some_and(|(_, p)| wide::verify(t, lower - 1, &p).is_ok())
+            })
+        };
         ensure!(checked, "invalid checkpoint lower bound");
     }
     Ok(())
@@ -127,7 +134,7 @@ impl History {
     }
 
     pub fn open(
-        t: &TensorF2,
+        t: &wide::Tensor,
         meta: &Value,
         cap: Option<usize>,
         experiment: &Experiment,
@@ -280,7 +287,7 @@ impl History {
         }
     }
 
-    pub fn model(&self) -> Option<&[Term]> {
+    pub fn model(&self) -> Option<&[wide::Term]> {
         self.parent.as_ref().map(|p| p.model.as_slice())
     }
 

@@ -14,6 +14,7 @@ use std::{
     time::Instant,
 };
 use sudriter_core::{TensorF2, Term};
+mod large;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/walk.ptx"));
 const WARPS: usize = 4096;
@@ -213,7 +214,7 @@ fn starts(
             v.swap_remove(v.iter().position(|x| x == t).unwrap());
             v
         }
-        Job::Quotient(_) => tensor.terms(),
+        Job::Quotient(x) => Job::projected(*x, best),
     };
     let mut starts = vec![base, tensor.terms()];
     for i in 0..24 {
@@ -261,6 +262,9 @@ fn record(act: &Activity, records: &[u32], ms: f32) {
 }
 
 impl ConstructiveBackend for Cuda {
+    fn search_wide(&self, req: crate::WideRequest<'_>) -> Result<Vec<sudriter_core::wide::Term>> {
+        large::search(self, req)
+    }
     fn device(&self) -> Option<&str> {
         Some(&self.name)
     }

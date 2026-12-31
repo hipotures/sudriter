@@ -19,6 +19,7 @@ pub enum Step {
     Flat(u8),
     Contract(u8, u32),
     Dual(u8, Vec<(u32, u16)>),
+    SubspaceDual(u8, Vec<u128>),
     Span(u8),
     Weight(u8),
     Labels(Vec<u8>),
@@ -55,7 +56,7 @@ impl Step {
         match self {
             Self::Flat(_) => "Concision",
             Self::Contract(..) => "Contraction",
-            Self::Dual(..) => "Capacity",
+            Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
             Self::Weight(_) => "1C",
             Self::Labels(_) => "Labels2A",
@@ -137,6 +138,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
     };
     match p {
         Step::Flat(a) => ensure!(t.support(axis(a)?).len() > r, "flattening"),
+        Step::SubspaceDual(..) => crate::wide::verify(&t.clone().into(), r, p)?,
         Step::Flag(x) => {
             ensure!(t.dims[0] > 1 && valid(*x, t.dims[0]), "flag direction");
             let q = t.quotient(0, *x);

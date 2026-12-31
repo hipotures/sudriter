@@ -2,7 +2,9 @@
 //! only the problem and its own budgets. In particular it never reads a seed.
 #[cfg(feature = "cuda")]
 pub mod cuda;
+mod large;
 mod rng;
+pub use large::{Decision, WideRequest};
 pub mod walk;
 use anyhow::Result;
 use std::{
@@ -87,6 +89,9 @@ pub trait ConstructiveBackend: Sync {
         None
     }
     fn search(&self, request: Request<'_>) -> Result<Option<Vec<Term>>>;
+    fn search_wide(&self, _request: WideRequest<'_>) -> Result<Vec<wide::Term>> {
+        anyhow::bail!("this backend does not implement wide coordinate words")
+    }
 }
 pub struct Cpu;
 struct Random(u64);
@@ -157,6 +162,18 @@ enum Job {
     Quotient(u32),
 }
 impl Job {
+    // Restrict the verified incumbent with the very same map as the tensor.
+    // This is a constructive seed only. It never restricts the proof tree.
+    fn projected(x: u32, base: &[Term]) -> Vec<Term> {
+        let p = 1u32 << x.trailing_zeros();
+        base.iter()
+            .filter_map(|&[a, b, c]| {
+                let a = if a & p != 0 { a ^ x } else { a };
+                let u = (a & (p - 1)) | ((a >> 1) & !(p - 1));
+                (u != 0).then_some([u, b, c])
+            })
+            .collect()
+    }
     // Both backends return candidates to the same host-side bridge. A
     // quotient alone never establishes an upper bound on the parent.
     fn recover(&self, req: &Request<'_>, mut terms: Vec<Term>) -> Option<Vec<Term>> {
@@ -181,7 +198,14 @@ impl Job {
 fn task(t: &TensorF2, k: usize, base: &[Term], r: usize, act: &Activity) -> (Job, TensorF2, usize) {
     if k % 8 == 6 && r > 1 && t.dims[0] > 1 {
         act.quotients.fetch_add(1, Relaxed);
-        let x = 1 << ((k / 8) % t.dims[0]);
+        let pass = k / 8;
+        // Alternate coordinate and incumbent directions. The latter kill
+        // at least one summand, including in a dense input basis.
+        let x = if pass.is_multiple_of(2) && !base.is_empty() {
+            base[(pass / 2) % base.len()][0]
+        } else {
+            1 << ((pass / 2) % t.dims[0])
+        };
         return (Job::Quotient(x), t.quotient(0, x), r - 1);
     }
     if k % 8 == 7 && r > 1 && !base.is_empty() {
@@ -200,6 +224,9 @@ fn allowed(w: &[Term], b: &Budget) -> bool {
         .all(|v| (0..3).all(|a| v[a] > 64 || v[a] == 0 || masks[a] >> (v[a] - 1) & 1 == 0))
 }
 impl ConstructiveBackend for Cpu {
+    fn search_wide(&self, request: WideRequest<'_>) -> Result<Vec<wide::Term>> {
+        request.cpu()
+    }
     fn search(&self, req: Request<'_>) -> Result<Option<Vec<Term>>> {
         let t = req.input;
         let start = Instant::now();
@@ -223,12 +250,16 @@ impl ConstructiveBackend for Cpu {
                         {
                             break;
                         }
-                        let (kind, job, target) = task(t, k, first, req.target, req.activity);
+                        let incumbent = (k % 8 == 6).then(|| req.activity.best_model()).flatten();
+                        let base = incumbent.as_deref().unwrap_or(first);
+                        let (kind, job, target) = task(t, k, base, req.target, req.activity);
                         let salt = (0xa44b10u64
                             .wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(k as u64 + 1))
                             ^ req.activity.walk_salt)
                             .max(1);
-                        let init = if matches!(kind, Job::Full) && k % 5 == 0 {
+                        let init = if let Job::Quotient(x) = kind {
+                            Job::projected(x, base)
+                        } else if matches!(kind, Job::Full) && k % 5 == 0 {
                             req.activity.best_model().unwrap_or_else(|| first.clone())
                         } else {
                             seed(&job, k % 3, &mut Random(salt))
@@ -304,6 +335,26 @@ impl ConstructiveBackend for Cpu {
         });
         let w = best.into_inner().unwrap().0;
         Ok(check_entries(t, &w).then_some(w))
+    }
+}
+
+#[test]
+fn projected_seed_matches_every_pivot_including_the_top_bit() {
+    let terms = [
+        [1u32 << 31, 2, 4],
+        [0x80000005, 1, 1],
+        [9, 3, 7],
+        [0x12345678, 2, 3],
+    ];
+    let mut t = TensorF2::zero([32, 2, 3]);
+    for w in terms {
+        t.add(w);
+    }
+    for i in 0..32 {
+        for x in [1u32 << i, u32::MAX << i, 0x80000005] {
+            let q = t.quotient(0, x);
+            assert!(check_entries(&q, &Job::projected(x, &terms)));
+        }
     }
 }
 pub struct Race<'a> {

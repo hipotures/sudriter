@@ -17,6 +17,16 @@ fn binding(t: &TensorF2, r: usize) -> [u8; 32] {
     }
     h.finalize().into()
 }
+fn wide_binding(t: &wide::Tensor, r: usize) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"sudriter-v2-u128");
+    h.update(t.dims.map(|n| n as u8));
+    h.update((r as u64).to_le_bytes());
+    for x in &t.bits {
+        h.update(x.to_le_bytes());
+    }
+    h.finalize().into()
+}
 struct Output<W> {
     out: W,
     size: usize,
@@ -62,6 +72,13 @@ impl<W: Write> Output<W> {
         ensure!(d <= 48, "excessive proof depth");
         match p {
             Step::Flat(a) => self.put(&[1, *a])?,
+            Step::SubspaceDual(axis, masks) => {
+                ensure!((1..=8).contains(&masks.len()), "mask family size");
+                self.put(&[16, *axis, masks.len() as u8])?;
+                for mask in masks {
+                    self.put(&mask.to_le_bytes())?;
+                }
+            }
             Step::Flag(x) => {
                 self.put(&[13])?;
                 self.int(*x as usize)?;
@@ -167,6 +184,16 @@ impl<W: Write> Output<W> {
 /// Emission is intentionally separate from semantic verification.
 pub fn encode(t: &TensorF2, r: usize, p: &Step) -> Result<(Vec<u8>, usize)> {
     t.validate()?;
+    encode_bound(binding(t, r), p)
+}
+pub fn encode_input(t: &wide::Tensor, r: usize, p: &Step) -> Result<(Vec<u8>, usize)> {
+    t.validate()?;
+    if let Some(t) = t.narrow() {
+        return encode(&t, r, p);
+    }
+    encode_bound(wide_binding(t, r), p)
+}
+fn encode_bound(digest: [u8; 32], p: &Step) -> Result<(Vec<u8>, usize)> {
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1)?;
     encoder.include_checksum(true)?;
     let mut w = Output {
@@ -175,7 +202,7 @@ pub fn encode(t: &TensorF2, r: usize, p: &Step) -> Result<(Vec<u8>, usize)> {
     };
     w.put(b"SDT\x02")?;
     w.put(&[FieldSpec::F2.tag()])?;
-    w.put(&binding(t, r))?;
+    w.put(&digest)?;
     w.node(p, 0)?;
     let mut bytes = w.out.finish()?;
     let hash = Sha256::digest(&bytes);
@@ -227,6 +254,16 @@ impl<'a> Input<'a> {
         let key = self.byte()?;
         Ok(match key {
             1 => Step::Flat(self.byte()?),
+            16 => {
+                let a = self.byte()?;
+                let n = self.byte()?;
+                ensure!((1..=8).contains(&n), "mask family size");
+                let mut masks = Vec::new();
+                for _ in 0..n {
+                    masks.push(u128::from_le_bytes(self.take(16)?.try_into()?));
+                }
+                Step::SubspaceDual(a, masks)
+            }
             2 => Step::Contract(self.byte()?, self.int(u32::MAX)?),
             3 => {
                 let a = self.byte()?;
@@ -322,6 +359,9 @@ impl<'a> Input<'a> {
 }
 pub fn decode(t: &TensorF2, r: usize, input: &[u8]) -> Result<(Step, usize)> {
     t.validate()?;
+    decode_bound(binding(t, r), input)
+}
+fn decode_bound(digest: [u8; 32], input: &[u8]) -> Result<(Step, usize)> {
     ensure!(
         (41..=MAX_BYTES).contains(&input.len()),
         "invalid proof length"
@@ -347,9 +387,7 @@ pub fn decode(t: &TensorF2, r: usize, input: &[u8]) -> Result<(Step, usize)> {
         objects: 0,
     };
     ensure!(
-        c.take(4)? == b"SDT\x02"
-            && c.byte()? == FieldSpec::F2.tag()
-            && c.take(32)? == binding(t, r),
+        c.take(4)? == b"SDT\x02" && c.byte()? == FieldSpec::F2.tag() && c.take(32)? == digest,
         "wrong tensor, cap or version"
     );
     let proof = c.node(0)?;
@@ -359,6 +397,15 @@ pub fn decode(t: &TensorF2, r: usize, input: &[u8]) -> Result<(Step, usize)> {
 pub fn verify_bytes(t: &TensorF2, r: usize, input: &[u8]) -> Result<(Step, usize)> {
     let (p, n) = decode(t, r, input)?;
     verify(t, r, &p)?;
+    Ok((p, n))
+}
+pub fn verify_input(t: &wide::Tensor, r: usize, bytes: &[u8]) -> Result<(Step, usize)> {
+    t.validate()?;
+    if let Some(t) = t.narrow() {
+        return verify_bytes(&t, r, bytes);
+    }
+    let (p, n) = decode_bound(wide_binding(t, r), bytes)?;
+    wide::verify(t, r, &p)?;
     Ok((p, n))
 }
 

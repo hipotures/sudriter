@@ -65,7 +65,7 @@ pub struct Live {
     pub problem: String,
     pub id: String,
     pub view: Option<View>,
-    pub checkpoint: Option<Vec<Term>>,
+    pub checkpoint: Option<Vec<wide::Term>>,
     pub shape: String,
     pub basis: String,
     pub nnz: u32,
@@ -107,7 +107,7 @@ fn milestone(wall: f64, field: &str, value: usize) -> Value {
 }
 impl Live {
     pub fn new(
-        t: &TensorF2,
+        t: &wide::Tensor,
         basis: String,
         threads: usize,
         display: Display<'_>,

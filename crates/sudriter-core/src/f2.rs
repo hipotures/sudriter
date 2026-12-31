@@ -1,4 +1,5 @@
 //! Bounded, proof-producing binary tensor reduction.
+pub use sudriter_cert::wide;
 pub use sudriter_cert::{Grid, Step, TensorF2, Term, directions, ones, parity, rank, valid};
 #[path = "bitops/mod.rs"]
 pub mod bitops;

@@ -104,7 +104,17 @@ A raw example for elementwise multiplication on two coordinates is
 {"field":"f2","dims":[2,2,2],"bits":[1,0,0,2]}
 ```
 
-For dimensions a, b, c, bit k of word `bits[i*b+j]` is T(i,j,k). Every dimension must be between 1 and 32. Each term is an array of three nonzero word masks. The solver works on independent binary coefficients. The field tag is mandatory. Prime and extension field families are reserved. Selecting an unimplemented backend is an error.
+For dimensions a, b, c, bit k of word `bits[i*b+j]` is T(i,j,k). Each mode supports 1 to 128 coordinates. Each term is an array of three nonzero word masks. Use an arbitrary-precision JSON reader for wide integers. The field tag is mandatory. Prime and extension field families are reserved.
+
+For general matrix multiplication the three mode sizes are `m*n`, `n*p` and `m*p`. Full multiplication of two 10 by 10 matrices has shape 100×100×100. A short search can return a certified lower bound and a verified upper bound with a gap.
+
+```sh
+sudriter generate mm 10 10 10 --out mm10.json
+sudriter rank mm10.json --time-limit 120 --warmup-secs 2 --witness best.json
+sudriter rank mm10.json --resume --time-limit 120
+```
+
+The wide path uses native 128-bit CPU flips or CUDA walks on exact residual subspaces. Its proof methods are flattening and projected contraction capacity. The original small-mode solver retains its specialized finite rules. Use `generate::wide_mm` or `generate::wide_product` in Rust for the complete input range.
 
 | Generator | Coordinates |
 |---|---|

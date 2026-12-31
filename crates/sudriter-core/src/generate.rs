@@ -1,5 +1,5 @@
 //! Coordinate generators independent of decision procedures.
-use super::{TensorF2, ones};
+use super::{TensorF2, wide};
 use anyhow::{Result, bail, ensure};
 
 #[derive(Clone, Copy)]
@@ -10,10 +10,15 @@ pub enum Layout<'a> {
     Mask(&'a [bool]),
 }
 
-fn indices(rows: usize, cols: usize, kind: Layout<'_>) -> Result<(usize, Vec<Option<usize>>)> {
+fn indices(
+    axis: &str,
+    rows: usize,
+    cols: usize,
+    kind: Layout<'_>,
+) -> Result<(usize, Vec<Option<usize>>)> {
     ensure!(
-        (1..=32).contains(&rows) && (1..=32).contains(&cols),
-        "unsupported matrix dimensions"
+        (1..=128).contains(&rows) && (1..=128).contains(&cols),
+        "{axis} matrix {rows}×{cols} requires dimensions in 1..=128"
     );
     if let Layout::Mask(v) = kind {
         ensure!(v.len() == rows * cols, "invalid mask length")
@@ -38,8 +43,8 @@ fn indices(rows: usize, cols: usize, kind: Layout<'_>) -> Result<(usize, Vec<Opt
         }
     }
     ensure!(
-        (1..=32).contains(&count),
-        "each tensor mode must have 1 to 32 independent coordinates"
+        (1..=128).contains(&count),
+        "{axis} matrix {rows}×{cols} has {count} independent coordinates. Each tensor axis supports 1 to 128."
     );
     Ok((count, keys))
 }
@@ -52,14 +57,29 @@ pub fn product(
     right: Layout<'_>,
     output: Layout<'_>,
 ) -> Result<TensorF2> {
+    wide_product(m, n, p, left, right, output)?
+        .narrow()
+        .ok_or_else(|| anyhow::anyhow!("use wide_product for axes with more than 32 coordinates"))
+}
+pub fn wide_product(
+    m: usize,
+    n: usize,
+    p: usize,
+    left: Layout<'_>,
+    right: Layout<'_>,
+    output: Layout<'_>,
+) -> Result<wide::Tensor> {
     ensure!(
         !matches!(output, Layout::Symmetric),
         "use a mask to select output entries"
     );
-    let (a, x) = indices(m, n, left)?;
-    let (b, y) = indices(n, p, right)?;
-    let (c, z) = indices(m, p, output)?;
-    let mut t = TensorF2::zero([a, b, c]);
+    let (a, x) = indices("left", m, n, left)?;
+    let (b, y) = indices("right", n, p, right)?;
+    let (c, z) = indices("output", m, p, output)?;
+    let mut t = wide::Tensor {
+        dims: [a, b, c],
+        bits: vec![0; a * b],
+    };
     for i in 0..m {
         for j in 0..n {
             for k in 0..p {
@@ -72,6 +92,9 @@ pub fn product(
     Ok(t)
 }
 use Layout::*;
+pub fn wide_mm(m: usize, n: usize, p: usize) -> Result<wide::Tensor> {
+    wide_product(m, n, p, Full, Full, Full)
+}
 pub fn mm(m: usize, n: usize, p: usize) -> Result<TensorF2> {
     product(m, n, p, Full, Full, Full)
 }
@@ -96,12 +119,19 @@ pub fn masked_mm(
 }
 pub type Maps = [Vec<u32>; 3];
 pub fn inverse(rows: &[u32]) -> Option<Vec<u32>> {
+    let rows = rows.iter().copied().map(u128::from).collect::<Vec<_>>();
+    if rows.len() > 32 {
+        return None;
+    }
+    wide_inverse(&rows).map(|v| v.into_iter().map(|x| x as u32).collect())
+}
+pub fn wide_inverse(rows: &[u128]) -> Option<Vec<u128>> {
     let n = rows.len();
-    if !(1..=32).contains(&n) || rows.iter().any(|&v| !super::valid(v, n)) {
+    if !(1..=128).contains(&n) || rows.iter().any(|&v| !wide::valid(v, n)) {
         return None;
     }
     let mut a = rows.to_vec();
-    let mut b: Vec<_> = (0..n).map(|i| 1u32 << i).collect();
+    let mut b: Vec<_> = (0..n).map(|i| 1u128 << i).collect();
     for i in 0..n {
         let j = (i..n).find(|j| a[*j] >> i & 1 != 0)?;
         a.swap(i, j);
@@ -122,10 +152,19 @@ fn splitmix(s: &mut u64) -> u32 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     (z ^ (z >> 31)) as u32
 }
-pub fn dense(mut t: TensorF2, mut seed: u64) -> Result<(TensorF2, Maps, Maps)> {
+pub fn dense(t: TensorF2, seed: u64) -> Result<(TensorF2, Maps, Maps)> {
     t.validate()?;
-    let mut maps: Maps = Default::default();
-    let mut inv: Maps = Default::default();
+    let (t, m, i) = wide_dense(t.into(), seed)?;
+    let narrow = |m: wide::Maps| m.map(|r| r.into_iter().map(|x| x as u32).collect());
+    Ok((t.narrow().unwrap(), narrow(m), narrow(i)))
+}
+pub fn wide_dense(
+    mut t: wide::Tensor,
+    mut seed: u64,
+) -> Result<(wide::Tensor, wide::Maps, wide::Maps)> {
+    t.validate()?;
+    let mut maps: wide::Maps = Default::default();
+    let mut inv: wide::Maps = Default::default();
     for (a, n) in t.dims.into_iter().enumerate() {
         ensure!(
             n >= 3,
@@ -133,11 +172,15 @@ pub fn dense(mut t: TensorF2, mut seed: u64) -> Result<(TensorF2, Maps, Maps)> {
         );
         for _ in 0..100_000 {
             let v: Vec<_> = (0..n)
-                .map(|_| splitmix(&mut seed) & (u32::MAX >> (32 - n)))
+                .map(|_| {
+                    (0..n.div_ceil(32)).fold(0u128, |x, i| {
+                        x | (u128::from(splitmix(&mut seed)) << (32 * i))
+                    }) & (u128::MAX >> (128 - n))
+                })
                 .collect();
-            let mut cols = [0u32; 32];
+            let mut cols = [0u32; 128];
             for &row in &v {
-                for i in ones(row) {
+                for i in wide::ones(row) {
                     cols[i] += 1
                 }
             }
@@ -147,7 +190,7 @@ pub fn dense(mut t: TensorF2, mut seed: u64) -> Result<(TensorF2, Maps, Maps)> {
             {
                 continue;
             }
-            if let Some(w) = inverse(&v) {
+            if let Some(w) = wide_inverse(&v) {
                 t = t.map(a, &v);
                 maps[a] = v;
                 inv[a] = w;
@@ -159,4 +202,21 @@ pub fn dense(mut t: TensorF2, mut seed: u64) -> Result<(TensorF2, Maps, Maps)> {
         }
     }
     Ok((t, maps, inv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn large_basis_roundtrip_and_rejection() {
+        let t = wide_mm(7, 6, 10).unwrap();
+        let (mut dense, _, inverse) = wide_dense(t.clone(), 137).unwrap();
+        assert_ne!(dense, t);
+        for (a, rows) in inverse.iter().enumerate() {
+            dense = dense.map(a, rows);
+        }
+        assert_eq!(dense, t);
+        let e = wide_mm(12, 12, 12).unwrap_err().to_string();
+        assert!(e.contains("left matrix 12×12") && e.contains("144"));
+    }
 }

@@ -80,3 +80,38 @@ impl Rule for Capacity {
         Open
     }
 }
+
+impl Capacity {
+    // Enumerate a small subspace of the full dual, never all 2^n masks.
+    // The generator is deterministic so an interrupted run can recheck its
+    // lower bound without trusting saved metadata.
+    pub fn projected(t: &wide::Tensor, axis: usize) -> Option<(usize, Step)> {
+        let n = t.dims[axis];
+        let k = n.min(6);
+        let mut state = 0x9e3779b97f4a7c15u128;
+        let mut masks = Vec::with_capacity(k);
+        for _ in 0..128 {
+            state ^= state << 23;
+            state ^= state >> 17;
+            state ^= state << 26;
+            let h = state & (u128::MAX >> (128 - n));
+            if wide::rank(masks.iter().copied().chain([h])) > masks.len() {
+                masks.push(h);
+            }
+            if masks.len() == k {
+                break;
+            }
+        }
+        if masks.len() != k {
+            return None;
+        }
+        let mut total = 0usize;
+        let mut h = 0;
+        for i in 1..1usize << k {
+            h ^= masks[i.trailing_zeros() as usize];
+            total += wide::rank(t.contraction(axis, h));
+        }
+        let bound = total.div_ceil(1 << (k - 1));
+        Some((bound, Step::SubspaceDual(axis as u8, masks)))
+    }
+}
