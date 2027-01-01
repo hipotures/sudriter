@@ -102,7 +102,7 @@ An isolated installation may set `SUDRITER_NV_RUSTC` to the absolute path of the
 
 * `--gpu auto` is the default. It selects CUDA when compiled in and available, falling back to CPU walks if initialization fails.
 * `--gpu off` always selects the CPU walker. `--gpu on` requires CUDA. Device indices follow `CUDA_VISIBLE_DEVICES`. Execution errors stop the race.
-* With CUDA active, the GPU owns all flips. At least one proof worker runs alongside the CUDA driver, even with `--threads 1`. Warmup runs constructive search alone. At the boundary the CPU searches for a proof concurrently, sends the GPU seeds, exclusions, residuals and quotient tasks, and checks returned candidates. A quotient solution must lift back to the original tensor before it can win.
+* With CUDA active, the GPU owns all flips. With `--threads N`, all N CPU workers search for proofs alongside a separate CUDA driver thread. On a 16-core, 32-thread host, `--threads 16 --pin physical` places one proof worker on each core and the driver on the first spare SMT sibling. Warmup runs constructive search alone. At the boundary the CPU searches for a proof concurrently, sends the GPU seeds, exclusions, residuals and quotient tasks, and checks returned candidates. A quotient solution must lift back to the original tensor before it can win.
 * In rank mode, `--witness` preserves the best checked decomposition on timeout. A run with `verdict=UNKNOWN` still reports the interval `[lower, upper]`. The requested cap remains unresolved.
 * To include device tests, run `cargo test --release --locked --workspace --features cuda -- --include-ignored --test-threads=1`. The descent and overlap checks target an idle RTX 4090.
 

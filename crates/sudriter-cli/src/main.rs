@@ -95,8 +95,8 @@ fn parse_frontier_mib(value: &str) -> Result<usize, String> {
 #[derive(Args, Clone)]
 struct Options {
     tensor: PathBuf,
-    /// Compute threads. CUDA reserves one driver and at least one proof worker,
-    /// so --threads 1 with CUDA uses two threads during a boundary race.
+    /// CPU compute threads. With CUDA, all run proofs and a separate thread
+    /// drives the GPU on the next allowed CPU when pinning is enabled.
     #[arg(long,default_value_t=16,value_parser=clap::value_parser!(u16).range(1..=256))]
     threads: u16,
     /// Flip engine. Auto uses CUDA if available, on requires CUDA, off uses CPU.
@@ -211,17 +211,41 @@ struct Problem {
 fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.
 }
-fn cpus(pin: Pin, n: usize) -> Arc<Vec<usize>> {
+fn cpus(pin: Pin) -> Vec<usize> {
     use bitops::affinity::*;
-    let mut ids = allowed(match pin {
+    allowed(match pin {
         Pin::Off => PinMode::Off,
         Pin::Physical => PinMode::Physical,
         Pin::Cache => PinMode::Ccd0,
-    });
-    ids.truncate(n);
-    Arc::new(ids)
+    })
 }
-fn pool(n: usize, ids: Arc<Vec<usize>>) -> Result<rayon::ThreadPool> {
+fn boundary_workers(n: usize, gpu: bool, ids: &mut Vec<usize>) -> (usize, usize) {
+    // CUDA takes the slot immediately after the proof pool. CPU walkers
+    // take slots from the end of the same n-CPU list, in reverse order.
+    if gpu {
+        ids.truncate(n + 1);
+        (n, 1)
+    } else {
+        ids.truncate(n);
+        let walks = if n == 1 { 0 } else { (n / 4).max(1) };
+        (n - walks, walks)
+    }
+}
+#[test]
+fn boundary_cpu_placement() {
+    let mut ids = (0..32).collect();
+    assert_eq!(boundary_workers(16, true, &mut ids), (16, 1));
+    assert_eq!(ids, (0..=16).collect::<Vec<_>>());
+    assert_eq!(boundary_workers(16, false, &mut ids), (12, 4));
+    assert_eq!(ids, (0..16).collect::<Vec<_>>());
+    // No spare logical CPU. Leave the driver unpinned.
+    assert_eq!(boundary_workers(16, true, &mut ids), (16, 1));
+    assert_eq!(ids.get(16), None);
+    assert_eq!(boundary_workers(1, false, &mut ids), (1, 0));
+    assert_eq!(boundary_workers(1, true, &mut Vec::new()), (1, 1));
+}
+fn pool(n: usize, ids: &[usize]) -> Result<rayon::ThreadPool> {
+    let ids = ids[..n.min(ids.len())].to_vec();
     Ok(rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .start_handler(move |i| {
@@ -666,8 +690,8 @@ fn main() -> Result<()> {
         cap.map_or("free".into(), |v| format!("≤ {v}"))
     );
     let n = o.threads as usize;
-    let cpus = cpus(o.pin, n);
-    let verifier = self::pool(n, cpus.clone())?;
+    let mut cpus = cpus(o.pin);
+    let verifier = self::pool(n, &cpus)?;
     let mut history = verifier.install(|| {
         experiment
             .as_ref()
@@ -713,14 +737,8 @@ fn main() -> Result<()> {
     } else {
         select_backend(&o)?
     };
-    let walk_workers = if backend.device().is_some() {
-        1
-    } else if n == 1 {
-        0
-    } else {
-        (n / 4).max(1)
-    };
-    let pool = pool(n.saturating_sub(walk_workers).max(1), cpus.clone())?;
+    let (proof_workers, walk_workers) = boundary_workers(n, backend.device().is_some(), &mut cpus);
+    let pool = pool(proof_workers, &cpus)?;
     let until = Instant::now() + Duration::from_secs(o.time_limit);
     let mut live = Live::new(
         &t,
@@ -746,7 +764,7 @@ fn main() -> Result<()> {
         walk_workers,
         pool,
         check: verifier,
-        cpus,
+        cpus: Arc::new(cpus),
         control,
         live: Mutex::new(live),
         until,
