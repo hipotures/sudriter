@@ -68,8 +68,10 @@ pub mod split_compatibility;
 pub mod inverse_triple;
 #[path = "rules/factor_rank_coverage.rs"]
 pub mod factor_rank_coverage;
+#[path = "rules/koszul_packing.rs"]
+pub mod koszul_packing;
 
-const ROOTS: [&dyn Rule; 23] = [
+const ROOTS: [&dyn Rule; 24] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -93,6 +95,7 @@ const ROOTS: [&dyn Rule; 23] = [
     &split_compatibility::SplitCompatibility,
     &inverse_triple::InverseTriple,
     &factor_rank_coverage::FactorRankCoverage,
+    &koszul_packing::KoszulPacking,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -209,6 +212,9 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             continue;
         }
         if packing_done && rule.id() == RuleId::FactorRankCoverage {
+            continue;
+        }
+        if packing_done && rule.id() == RuleId::KoszulPacking {
             continue;
         }
         // The root scan tries both coding leaves after Packing on every open child.

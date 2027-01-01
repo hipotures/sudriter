@@ -122,6 +122,11 @@ impl<W: Write> Output<W> {
                 self.list(&w.pack()?)?;
                 self.node(&w.child, d + 1)?;
             }
+            Step::KoszulPacking(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[29, *a])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -333,6 +338,12 @@ impl<'a> Input<'a> {
                 let buf = self.take(len as usize)?;
                 let child = self.node(d + 1)?;
                 Step::FactorRankCoverage(a, crate::factor_rank_coverage::Witness::unpack(buf, child)?)
+            }
+            29 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::koszul_packing::MAX_BYTES as u32)?;
+                Step::KoszulPacking(a, crate::koszul_packing::Witness::unpack(self.take(len as usize)?)?)
             }
             16 => {
                 let a = self.byte()?;
