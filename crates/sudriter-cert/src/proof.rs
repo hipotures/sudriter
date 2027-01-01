@@ -42,6 +42,7 @@ pub enum Step {
     TriplePacking(u8),
     MultiPuncture(u8),
     SplitCompatibility(u8),
+    InverseTriple(u8, Box<crate::inverse_triple::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -75,6 +76,7 @@ impl Step {
             Self::TriplePacking(..) => "TriplePacking",
             Self::MultiPuncture(..) => "MultiPuncture",
             Self::SplitCompatibility(..) => "SplitCompatibility",
+            Self::InverseTriple(..) => "InverseTriple",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -169,6 +171,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         Step::TriplePacking(a) => crate::triple::verify(t, axis(a)?, r)?,
         Step::MultiPuncture(a) => crate::multi::verify(t, axis(a)?, r)?,
         Step::SplitCompatibility(a) => crate::split_compatibility::verify(t, axis(a)?, r)?,
+        Step::InverseTriple(a, w) => crate::inverse_triple::verify(t, axis(a)?, r, w)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

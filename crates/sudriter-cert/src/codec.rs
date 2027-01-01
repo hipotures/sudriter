@@ -111,6 +111,11 @@ impl<W: Write> Output<W> {
             Step::TriplePacking(a) => self.put(&[24, *a])?,
             Step::MultiPuncture(a) => self.put(&[25, *a])?,
             Step::SplitCompatibility(a) => self.put(&[26, *a])?,
+            Step::InverseTriple(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[27, *a])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -309,6 +314,12 @@ impl<'a> Input<'a> {
             24 => Step::TriplePacking(self.byte()?),
             25 => Step::MultiPuncture(self.byte()?),
             26 => Step::SplitCompatibility(self.byte()?),
+            27 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::inverse_triple::MAX_BYTES as u32)?;
+                Step::InverseTriple(a, crate::inverse_triple::Witness::unpack(self.take(len as usize)?)?)
+            }
             16 => {
                 let a = self.byte()?;
                 let n = self.byte()?;

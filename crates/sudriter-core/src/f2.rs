@@ -49,8 +49,9 @@ pub enum RuleId {
     TriplePacking,
     MultiPuncture,
     SplitCompatibility,
+    InverseTriple,
 }
-pub const N: usize = 26;
+pub const N: usize = 27;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -78,6 +79,7 @@ pub const NAMES: [&str; N] = [
     "TriplePacking",
     "MultiPuncture",
     "SplitCompatibility",
+    "InverseTriple",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);

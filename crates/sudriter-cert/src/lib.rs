@@ -10,6 +10,7 @@ mod radius;
 pub mod triple;
 pub mod multi;
 pub mod split_compatibility;
+pub mod inverse_triple;
 mod pair_packing;
 pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;

@@ -64,8 +64,10 @@ pub mod triple_packing;
 pub mod multi_puncture;
 #[path = "rules/split_compatibility.rs"]
 pub mod split_compatibility;
+#[path = "rules/inverse_triple.rs"]
+pub mod inverse_triple;
 
-const ROOTS: [&dyn Rule; 21] = [
+const ROOTS: [&dyn Rule; 22] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -87,6 +89,7 @@ const ROOTS: [&dyn Rule; 21] = [
     &triple_packing::TriplePacking,
     &multi_puncture::MultiPuncture,
     &split_compatibility::SplitCompatibility,
+    &inverse_triple::InverseTriple,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -197,6 +200,9 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             continue;
         }
         if packing_done && rule.id() == RuleId::SplitCompatibility {
+            continue;
+        }
+        if packing_done && rule.id() == RuleId::InverseTriple {
             continue;
         }
         // The root scan tries both coding leaves after Packing on every open child.
