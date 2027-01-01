@@ -117,7 +117,7 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
     assert_eq!(panels[2]["columns"], 2);
     assert_eq!(
         panels[2]["widgets"],
-        serde_json::json!(["frontier_speed", "root_coverage", "tree"])
+        serde_json::json!(["frontier_speed", "root_coverage", "tree", "storage"])
     );
     assert_eq!(panels[3]["columns"], 3);
     assert_eq!(
@@ -217,6 +217,11 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
             point_v2["open"].as_u64().unwrap()
         );
         let detail = &data["proof_frontier_v2"][0];
+        let storage = &data["proof_storage"][0];
+        assert_eq!(storage["budget_used"], detail["memory"]);
+        for key in ["pages", "page_ram", "reads", "read_mib", "hits", "evicted"] {
+            assert!(storage[key].is_number(), "{key} missing in {storage}");
+        }
         let coverage = &data["root_coverage"][0];
         for field in [
             "root_settled",
@@ -589,7 +594,8 @@ fn large_root_reports_real_skips_and_rechecks_packing_on_resume() {
         let file = dir.join(out["checkpoint"].as_str().unwrap());
         let manifest = read(&file);
         let graph = &manifest["frontier"];
-        assert_eq!(graph["version"], 4);
+        assert_eq!(graph["version"], 5);
+        assert_eq!(graph["compact_charges"], true);
         assert_eq!(graph["nodes"], serde_json::json!([]));
         assert_eq!(graph["lifts"], serde_json::json!([]));
         assert_eq!(graph["metrics"], out["frontier"]);

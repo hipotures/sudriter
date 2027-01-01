@@ -406,7 +406,7 @@ impl Problem {
             "Interrupted"
         } else if self.lock().activity.frontier.metrics().reclaim_stalled {
             eprintln!(
-                "Frontier paused after repeated collections without proof progress. Increase --frontier-mib or supply a better seed."
+                "Frontier paused after repeated memory pressure without proof progress. Increase --frontier-mib or supply a better seed."
             );
             "ReclaimStalled"
         } else {
@@ -785,8 +785,7 @@ fn main() -> Result<()> {
         },
         o.time_limit,
         history.as_ref(),
-        backend.device().is_some(),
-        backend.enabled(),
+        backend.as_ref(),
     )?;
     Arc::get_mut(&mut live.activity)
         .context("search activity is already shared")?

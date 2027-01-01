@@ -30,9 +30,8 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 | "this_run" | "all_runs" | "result" | "action" | "reason" | "activity" => "string",
                 "wall" | "solve_ms" | "verify_ms" | "time_ms" | "raw" | "zstd" | "share"
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
-                | "cpu" | "cuda" | "memory" | "expanded_s" | "refuted_s" | "exclusions_s" => {
-                    "number"
-                }
+                | "budget_used" | "page_ram" | "read_mib" | "cpu" | "cuda" | "memory"
+                | "expanded_s" | "refuted_s" | "exclusions_s" => "number",
                 _ => "integer",
             };
             let mut d = json!({"id":name,"type":ty});
@@ -44,6 +43,13 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 d["label"] = json!("Yield");
             } else if name == "ran_count" {
                 d["label"] = json!("Calls");
+            } else if id == "proof_storage" && ty == "number" {
+                d["label"] = json!(match name {
+                    "budget_used" => "Frontier MiB",
+                    "page_ram" => "Page RAM MiB",
+                    _ => "Read MiB",
+                });
+                d["unit"] = json!("MiB");
             } else if id == "root_coverage" {
                 d["label"] = json!(match name {
                     "root_settled" => "Settled",
@@ -303,6 +309,8 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  "description":"Settled includes verified models and refutations. A, B and C count feasible directions. Rank measures their span on each axis. Fibers counts distinct completed lift problems for this target."}),
  json!({"id":"tree","kind":"table","title":"Current frontier","datasets":["frontier_summary"],
  "description":"Closed includes retained models and refutations. One refutation can exclude several directions. Collection can reduce graph counts. Reclaimed memory includes released lift reservations and is cumulative per target."}),
+ json!({"id":"storage","kind":"table","title":"Proof storage","datasets":["proof_storage"],
+ "description":"Frontier is the budget used. Page RAM counts compressed pages and the decoded cache. Reads and hits count on-demand proof page requests in this segment, excluding checkpoint loading. Evicted counts detached closed nodes removed across segments."}),
  json!({"id":"child_rules","kind":"table","title":"Current frontier · child nodes, root revisits and nested calls","datasets":["descendant_rules"],
  "description":"Includes work restored for this target. Prunes count local cuts. Successful lifts appear as parent models in the CPU ↔ GPU table."}),
  json!({"id":"bridge","kind":"table","title":"CPU ↔ GPU and lifts","datasets":["exchange_totals"]}),
@@ -351,6 +359,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  dataset("frontier_history_v2","append","wall open live_open dirty_open refuted exclusions"),
  dataset("frontier_rates","append","wall expanded_s refuted_s exclusions_s"),
  dataset("root_coverage","snapshot","root_settled models_a models_b models_c feasible_a feasible_b feasible_c root_fibers"),
+ dataset("proof_storage","snapshot","budget_used pages page_ram reads read_mib hits evicted"),
  dataset("frontier_summary","snapshot","expanded open closed witnesses refuted max_depth cache_hits exclusions restored proof_limits"),
  dataset("proof_frontier","snapshot","expanded open closed max_depth cache_hits exclusions restored memory limited"),
  dataset("proof_frontier_v2","snapshot","expanded open closed witnesses refuted max_depth cache_hits exclusions restored memory limited memory_pending proof_limits"),
@@ -366,7 +375,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  {"title":"Search","panels":[
  {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
  {"title":"Convergence","columns":2,"widgets":["bounds","frontier_trend"]},
- {"title":"Proof frontier","columns":2,"widgets":["frontier_speed","root_coverage","tree"]},
+ {"title":"Proof frontier","columns":2,"widgets":["frontier_speed","root_coverage","tree","storage"]},
  {"title":"Current target","columns":3,"widgets":["counts","jobs","bridge","child_rules","root_decisions"]},
  {"title":"CPU reductions","columns":1,"widgets":["timeline"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},

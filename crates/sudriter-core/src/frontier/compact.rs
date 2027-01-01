@@ -8,10 +8,58 @@ use sudriter_cert::{MAX_BYTES, checkpoint_steps, read_checkpoint_steps};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Decisions {
-    steps: Vec<u8>,
+    pub(super) steps: Vec<u8>,
     raw: u32,
     charged: u32,
     fingerprint: [u8; 16],
+}
+
+// A reference addresses just the stripped opcodes. Keep the length, SDT
+// limits and original fingerprint independent of the page and of node IDs.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(super) struct Reference {
+    pub page: u32,
+    pub offset: u32,
+    pub len: u32,
+    raw: u32,
+    charged: u32,
+    fingerprint: [u8; 16],
+}
+
+impl Reference {
+    pub fn new(page: u32, offset: usize, d: &Decisions) -> Self {
+        Self {
+            page,
+            offset: offset as u32,
+            len: d.steps.len() as u32,
+            raw: d.raw,
+            charged: d.charged,
+            fingerprint: d.fingerprint,
+        }
+    }
+
+    pub fn get<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8]> {
+        let start = self.offset as usize;
+        let end = start.saturating_add(self.len as usize);
+        ensure!(
+            self.len != 0
+                && end <= bytes.len()
+                && self.len as usize + 24 <= self.charged as usize
+                && self.charged as usize <= MAX_BYTES
+                && (self.len as usize + 37..=MAX_BYTES).contains(&(self.raw as usize)),
+            "bad proof page range or lengths"
+        );
+        Ok(&bytes[start..end])
+    }
+
+    pub fn summary(&self, bytes: &[u8]) -> Result<Summary> {
+        Summary::local(&read_checkpoint_steps(self.get(bytes)?)?, self.raw as usize)
+    }
+
+    pub fn expand(&self, bytes: &[u8], t: &TensorF2, r: usize) -> Result<Step> {
+        let steps = self.get(bytes)?;
+        reconstruct(steps, self.raw as usize, self.fingerprint, t, r)
+    }
 }
 
 fn fingerprint(bytes: &[u8]) -> [u8; 16] {
@@ -33,11 +81,9 @@ fn strip(p: &mut Step) {
     }
 }
 
-pub(super) fn reduce(node: &mut Node) -> Result<()> {
-    let Phase::Refuted(Recipe::Local(z)) = &node.phase else {
-        return Ok(());
-    };
-    let (mut step, raw) = sudriter_cert::decode(&node.tensor, node.cap, z)?;
+// The worker already decoded the frame to preflight the SDT. Compact it
+// there so the coordinator never retains the partition trace per node.
+pub(super) fn prepare(mut step: Step, raw: usize, z: Vec<u8>) -> Result<Recipe> {
     if !matches!(
         step,
         Step::Labels(_)
@@ -47,35 +93,37 @@ pub(super) fn reduce(node: &mut Node) -> Result<()> {
             | Step::Swap(..)
             | Step::Project(..)
     ) {
-        return Ok(());
+        return Ok(Recipe::Local(z));
     }
     let full = checkpoint_steps(&step)?;
     strip(&mut step);
     let steps = checkpoint_steps(&step)?;
     if steps.len() + 24 < z.len() && steps.len() < full.len() {
-        node.phase = Phase::Refuted(Recipe::Decisions(Decisions {
+        return Ok(Recipe::Decisions(Decisions {
             steps,
             raw: raw as u32,
             charged: z.len() as u32,
             fingerprint: fingerprint(&full),
         }));
     }
-    Ok(())
+    Ok(Recipe::Local(z))
 }
 
 impl Decisions {
-    // Preserve the original scheduler charge across resumptions, including
-    // space for the transport frame when a branch supplies a premise.
-    pub(super) fn charge(&self) -> usize {
+    // Only the old accounting used the entire transport frame as a reservation.
+    pub(super) fn old_charge(&self) -> usize {
         self.charged as usize
+    }
+    pub(super) fn charge(&self) -> usize {
+        self.steps.len() + 24
     }
     pub(super) fn size(&self) -> usize {
         self.raw as usize
     }
     pub(super) fn check(&self) -> Result<()> {
         ensure!(
-            self.steps.len() + 24 <= self.charge()
-                && self.charge() <= MAX_BYTES
+            self.charge() <= self.old_charge()
+                && self.old_charge() <= MAX_BYTES
                 && (self.steps.len() + 37..=MAX_BYTES).contains(&self.size()),
             "bad saved proof sizes"
         );
@@ -86,16 +134,27 @@ impl Decisions {
         read_checkpoint_steps(&self.steps)
     }
     pub(super) fn expand(&self, t: &TensorF2, r: usize) -> Result<Step> {
-        let mut step = self.steps()?;
-        let mut remaining = self.size() - 37 - self.steps.len();
-        fill(&mut step, t, r, &mut remaining)?;
-        let bytes = checkpoint_steps(&step)?;
-        ensure!(
-            bytes.len() + 37 == self.size() && fingerprint(&bytes) == self.fingerprint,
-            "partition reconstruction differs from saved proof"
-        );
-        Ok(step)
+        self.check()?;
+        reconstruct(&self.steps, self.size(), self.fingerprint, t, r)
     }
+}
+
+fn reconstruct(
+    steps: &[u8],
+    size: usize,
+    expected: [u8; 16],
+    t: &TensorF2,
+    r: usize,
+) -> Result<Step> {
+    let mut step = read_checkpoint_steps(steps)?;
+    let mut remaining = size - 37 - steps.len();
+    fill(&mut step, t, r, &mut remaining)?;
+    let bytes = checkpoint_steps(&step)?;
+    ensure!(
+        bytes.len() + 37 == size && fingerprint(&bytes) == expected,
+        "partition reconstruction differs from saved proof"
+    );
+    Ok(step)
 }
 
 fn trace(t: &TensorF2, r: usize, deny: &[Vec<u32>; 2], left: &mut usize) -> Result<Vec<u8>> {
@@ -188,11 +247,15 @@ mod tests {
         let mut node = Node::new(t.clone(), 2);
         node.phase = Phase::Refuted(Recipe::local(&t, 2, &p).unwrap());
         let charge = node.bytes();
-        reduce(&mut node).unwrap();
-        assert_eq!(node.bytes(), charge);
         let Phase::Refuted(Recipe::Decisions(mut d)) = node.phase else {
             panic!("expected a compact recipe")
         };
+        assert!(d.charge() < d.old_charge());
+        let pending = Node::new(t.clone(), 2);
+        assert_eq!(
+            charge,
+            pending.bytes() - pending.witness_reserve() + d.charge()
+        );
         let Step::Restricted(xs, trace) = d.steps().unwrap() else {
             panic!()
         };

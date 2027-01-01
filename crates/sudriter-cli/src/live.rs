@@ -188,8 +188,7 @@ impl Live {
         display: Display<'_>,
         secs: u64,
         history: Option<&resume::History>,
-        cuda: bool,
-        flips: bool,
+        backend: &dyn ConstructiveBackend,
     ) -> Result<Self> {
         let view = if std::env::var_os("VISUALIS_SPOOL").is_some() {
             let mut dims = t.dims;
@@ -244,9 +243,9 @@ impl Live {
             snapshots: SnapshotCache::default(),
             engine: if history.is_none() {
                 "—"
-            } else if !flips {
+            } else if !backend.enabled() {
                 "OFF"
-            } else if cuda {
+            } else if backend.device().is_some() {
                 "GPU"
             } else {
                 "CPU"
@@ -346,7 +345,7 @@ impl Live {
             "UNSAT" | "VERIFIED" => format!("Certified · {target} impossible"),
             "TIME LIMIT" => format!("Time limit · {target} unresolved"),
             "UNKNOWN" if tree.reclaim_stalled => format!(
-                "Frontier paused · {} collections without proof progress · {target} unresolved",
+                "Frontier paused · {} pressure passes without proof progress · {target} unresolved",
                 tree.reclaim_streak
             ),
             "UNKNOWN" => format!("Search ended · {target} unresolved"),
@@ -580,6 +579,10 @@ impl Live {
             "descendant_rules":descendants,
             "proof_frontier":[front],"proof_frontier_v2":[detailed],
             "frontier_summary":[summary],
+            "proof_storage":[{"budget_used":tree.bytes as f64 / 1_048_576.0,
+                "pages":tree.proof_pages,"page_ram":tree.proof_resident_bytes as f64 / 1_048_576.0,
+                "reads":tree.proof_page_reads,"read_mib":tree.proof_read_bytes as f64 / 1_048_576.0,
+                "hits":tree.proof_cache_hits,"evicted":tree.evicted_closed}],
             "frontier_history":[{"wall":wall,"open":tree.open,"refuted":tree.refuted,"exclusions":tree.exclusions}],
             "frontier_history_v2":[{"wall":wall,"open":tree.open,"live_open":tree.live_open,"dirty_open":dirty_open,"refuted":tree.refuted,"exclusions":tree.exclusions}],
             "frontier_rates":[{"wall":wall,"expanded_s":expanded_s,"refuted_s":refuted_s,"exclusions_s":exclusions_s}],

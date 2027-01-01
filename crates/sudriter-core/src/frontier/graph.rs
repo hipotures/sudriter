@@ -23,6 +23,7 @@ pub(super) enum Recipe {
     /// The edges store child ids. Expand in checker order only on demand.
     Cover(usize, u32),
     Decisions(compact::Decisions),
+    Paged(compact::Reference),
 }
 
 // Copy compressed SDT frames as byte slices. The legacy JSON reader
@@ -138,7 +139,7 @@ pub(super) struct Summary {
     projection: Option<rules::Projection>,
 }
 impl Summary {
-    fn local(p: &Step, size: usize) -> Result<Self> {
+    pub(super) fn local(p: &Step, size: usize) -> Result<Self> {
         let mut cost = Cost::local(p, 0)?;
         cost.bytes = size - HEADER;
         let projection = match p {
@@ -150,11 +151,20 @@ impl Summary {
 }
 
 impl Recipe {
+    pub fn charge(&self) -> usize {
+        match self {
+            Self::Local(z) => z.len(),
+            Self::Decisions(d) => d.charge(),
+            Self::Cover(..) | Self::Paged(_) => 0,
+        }
+    }
+
     pub(super) fn prepare(t: &TensorF2, cap: usize, p: &Step) -> Option<(Self, Summary)> {
         let (bytes, _) = sudriter_cert::encode(t, cap, p).ok()?;
         // The SDT decoder enforces additional opcode-specific limits.
         let (decoded, size) = sudriter_cert::decode(t, cap, &bytes).ok()?;
-        Some((Self::Local(bytes), Summary::local(&decoded, size).ok()?))
+        let summary = Summary::local(&decoded, size).ok()?;
+        Some((compact::prepare(decoded, size, bytes).ok()?, summary))
     }
 
     pub(super) fn local(t: &TensorF2, cap: usize, p: &Step) -> Option<Self> {
@@ -297,23 +307,36 @@ impl Node {
             + self.edges.len() * EDGE_BYTES
             + match &self.phase {
                 Phase::Refuted(Recipe::Local(bytes)) => bytes.len(),
-                Phase::Refuted(Recipe::Decisions(d)) => d.charge(),
+                Phase::Refuted(Recipe::Decisions(d)) => d.old_charge(),
                 Phase::Witness(w, _) => w.len() * size_of::<Term>(),
                 _ => 0,
             }
     }
-    // Reserve the first witness before admitting a node. Already admitted
-    // workers can return a model even when the rest of the graph is full.
+    pub fn witness_reserve(&self) -> usize {
+        self.cap * size_of::<Term>()
+    }
+
+    // Reserve the first witness before admitting a node. A refutation
+    // permanently rules out that witness, so reuse its space for evidence.
     pub fn bytes(&self) -> usize {
         let payload = match &self.phase {
-            Phase::Refuted(Recipe::Local(bytes)) => bytes.len(),
-            Phase::Refuted(Recipe::Decisions(d)) => d.charge(),
-            _ => 0,
+            Phase::Refuted(p) => p.charge(),
+            _ => self.witness_reserve(),
         };
         1024 + self.tensor.bits.len() * 4
             + self.edges.len() * Self::edge_bytes(self.cap.saturating_sub(1))
-            + self.cap * size_of::<Term>()
             + payload
+    }
+
+    // Only used while checking and migrating pre-compaction snapshots.
+    fn legacy_reserve(&self) -> usize {
+        match &self.phase {
+            Phase::Refuted(Recipe::Decisions(d)) => {
+                self.witness_reserve() + d.old_charge().saturating_sub(d.charge())
+            }
+            Phase::Refuted(_) => self.witness_reserve(),
+            _ => 0,
+        }
     }
 
     // Each edge can always carry one primary and one alternate model. The
@@ -363,6 +386,14 @@ pub struct Snapshot {
     // Older manifests charged two lift slots even for a refuted child.
     #[serde(default)]
     pub(super) release_refuted_slots: bool,
+    #[serde(default)]
+    pub(super) compact_charges: bool,
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "blocks::Pages::is_empty",
+        serialize_with = "blocks::Pages::require_pack"
+    )]
+    pub(super) pages: blocks::Pages,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) blocks: Option<blocks::Index>,
     #[serde(skip)]
@@ -450,6 +481,8 @@ impl Snapshot {
         Self {
             version: 2,
             release_refuted_slots: false,
+            compact_charges: true,
+            pages: Default::default(),
             blocks: None,
             base: Default::default(),
             nodes: vec![root],
@@ -492,6 +525,19 @@ impl Snapshot {
             );
             self.metrics.bytes = bytes as u64;
             self.version = 2;
+            self.compact_charges = true;
+        }
+        if !self.compact_charges {
+            // Validate legacy counters before crediting old transport reservations.
+            let credit: u64 = self.nodes.iter().map(|n| n.legacy_reserve() as u64).sum();
+            self.metrics.bytes -= credit;
+            if credit != 0 {
+                self.metrics.reclaim_progress = [0; 4];
+                self.metrics.reclaim_limit = 0;
+                self.metrics.reclaim_streak = 0;
+                self.metrics.reclaim_stalled = false;
+            }
+            self.compact_charges = true;
         }
         Ok(())
     }
@@ -542,6 +588,7 @@ impl Snapshot {
                     Summary::local(&p, size)?
                 }
                 Phase::Refuted(Recipe::Decisions(d)) => Summary::local(&d.steps()?, d.size())?,
+                Phase::Refuted(Recipe::Paged(_)) => anyhow::bail!("missing proof page summary"),
                 Phase::Refuted(Recipe::Cover(a, h)) => Summary {
                     cost: self.measure_cover(id, *a, *h, depth)?,
                     projection: None,
@@ -608,6 +655,9 @@ impl Snapshot {
                 Ok(sudriter_cert::decode(&node.tensor, node.cap, bytes)?.0)
             }
             Phase::Refuted(Recipe::Decisions(d)) => d.expand(&node.tensor, node.cap),
+            Phase::Refuted(Recipe::Paged(r)) => {
+                r.expand(&self.pages.read(r.page)?, &node.tensor, node.cap)
+            }
             Phase::Refuted(Recipe::Cover(a, h)) => self.expand_cover(id, *a, *h),
             _ => anyhow::bail!("open premise"),
         }
@@ -672,7 +722,12 @@ impl Snapshot {
         );
         let mut incoming = vec![false; self.nodes.len()];
         incoming[0] = true;
-        let (mut closed, mut bytes, mut depth, mut exclusions) = (0u64, self.fiber_bytes(), 0, 0);
+        let (mut closed, mut bytes, mut depth, mut exclusions) = (
+            0u64,
+            self.fiber_bytes().saturating_add(self.pages.charge()),
+            0,
+            0,
+        );
         let mut refuted = 0u64;
         for node in &self.nodes {
             node.tensor.validate()?;
@@ -684,6 +739,8 @@ impl Snapshot {
             ensure!(node.cap <= cap, "invalid node cap");
             bytes = bytes.saturating_add(if self.version == 1 {
                 node.legacy_bytes()
+            } else if !self.compact_charges {
+                node.bytes() + node.legacy_reserve()
             } else {
                 node.bytes()
             });
@@ -837,6 +894,12 @@ impl Snapshot {
                     sudriter_cert::checked_frame(z)?;
                 }
                 Phase::Refuted(Recipe::Decisions(d)) => d.check()?,
+                Phase::Refuted(Recipe::Paged(r)) => ensure!(
+                    self.compact_charges
+                        && node.summary.get().is_some()
+                        && self.pages.contains(r.page),
+                    "unbound proof page"
+                ),
                 _ => (),
             }
             Ok(())

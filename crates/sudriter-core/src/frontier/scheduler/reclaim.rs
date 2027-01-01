@@ -1,9 +1,9 @@
-//! Keep the live proof DAG and the immutable cache of settled quotients.
+//! Preserve the complete live proof DAG, with a bounded cache of detached results.
 //! Only the coordinator runs this, with no outstanding CPU completions.
 use super::*;
 
 const DEAD: Id = usize::MAX;
-// Require three complete, destructive pressure windows after the baseline.
+// Require three complete pressure windows after the baseline.
 const STALLED_WINDOWS: u64 = 3;
 
 impl Scheduler<'_> {
@@ -14,7 +14,7 @@ impl Scheduler<'_> {
         [m.refuted, m.exclusions, m.root_settled, m.root_fibers]
     }
 
-    fn observe_eviction(&mut self) {
+    pub(super) fn observe_pressure(&mut self) {
         let current = self.proof_progress();
         let m = &mut self.graph.metrics;
         let mut advanced = self.limit as u64 > m.reclaim_limit;
@@ -44,7 +44,7 @@ impl Scheduler<'_> {
                     .zip(m.reclaim_progress)
                     .any(|(count, high)| count > high))
         {
-            self.observe_eviction();
+            self.observe_pressure();
         }
         self.graph.metrics.reclaim_stalled
     }
@@ -75,7 +75,7 @@ impl Scheduler<'_> {
             .into_iter()
             .map(|mut p| {
                 p.remaining_cap = if deep { self.graph.nodes[p.id].cap } else { 0 };
-                self.links[p.id].queued = Some(p);
+                self.links[p.id].task_mut().queued = Some(p);
                 p
             })
             .collect();
@@ -102,13 +102,18 @@ impl Scheduler<'_> {
         // can justify a new pass (at least 1/32 of the budget).
         let used = self.graph.metrics.bytes as usize;
         let high = self.limit - self.limit / 8;
+        // A resumed graph can still have disconnected cached results when
+        // no edges are dirty. Drop this last reserve before parking.
+        if !self.drained_collection
+            && self.drained_under_pressure()
+            && (self.obsolete_edges > 0 || self.graph.metrics.closed > 0)
+        {
+            return true;
+        }
         self.obsolete_edges > 0
             && (used >= self.next_collection
                 || (self.graph.metrics.memory_pending != 0 && self.next_collection == high)
-                || (used >= high && self.obsolete_edges >= self.limit / 32 / EDGE_BYTES)
-                // Dead edges can pin whole subtrees. Their count can be
-                // small even if removing them would free substantial room.
-                || (!self.drained_collection && self.drained_under_pressure()))
+                || (used >= high && self.obsolete_edges >= self.limit / 32 / EDGE_BYTES))
     }
 
     pub(super) fn collect(&mut self) {
@@ -125,16 +130,28 @@ impl Scheduler<'_> {
             self.device_base += map.len();
         }
         for shard in &mut self.index {
-            shard.retain(|_, bucket| {
-                bucket.retain_mut(|id| {
+            shard.retain(|_, bucket| match bucket {
+                Bucket::One(id) => {
                     *id = map[*id];
                     *id != DEAD
-                });
-                !bucket.is_empty()
+                }
+                Bucket::Many(ids) => {
+                    ids.retain_mut(|id| {
+                        *id = map[*id];
+                        *id != DEAD
+                    });
+                    !ids.is_empty()
+                }
             });
+            if shard.len() < shard.capacity() / 4 {
+                shard.shrink_to_fit();
+            }
         }
         let mut ids = map.iter();
         self.links.retain(|_| *ids.next().unwrap() != DEAD);
+        if self.links.len() < self.links.capacity() / 3 {
+            self.links.shrink_to_fit();
+        }
         self.ready.clear();
         self.fifo.clear();
         for (id, link) in self.links.iter_mut().enumerate() {
@@ -143,7 +160,7 @@ impl Scheduler<'_> {
                 edge.to = id;
                 *p != DEAD && !self.graph.nodes[*p].closed()
             });
-            if let Some(p) = &mut link.queued {
+            if let Some(p) = link.task.as_mut().and_then(|task| task.queued.as_mut()) {
                 p.id = id;
                 self.ready.insert(*p);
                 self.fifo.insert((p.age, id));
@@ -168,6 +185,24 @@ impl Scheduler<'_> {
         self.release(0);
     }
 
+    fn cache_target(limit: usize) -> usize {
+        (limit / 16).clamp(64 << 10, 128 << 20)
+    }
+
+    // Before allocating the reverse links and hash index, trim legacy
+    // detached forests. This also handles packs with zero obsolete edges.
+    pub(in crate::frontier) fn trim_restored(g: &mut Snapshot, limit: usize) {
+        let target = Self::cache_target(limit);
+        if g.release_refuted_slots
+            && g.deferred.is_empty()
+            && g.metrics.closed > (target / 1024) as u64
+        {
+            Self::compact_graph(g, target);
+            // The restored scheduler will rebuild reachability from scratch.
+            g.metrics.live_open = g.metrics.open;
+        }
+    }
+
     pub(in crate::frontier) fn into_checkpoint(mut self) -> Snapshot {
         if self.obsolete_edges != 0 {
             // The runtime queues will be dropped. Only compact the snapshot.
@@ -181,7 +216,23 @@ impl Scheduler<'_> {
         let pressure = self.graph.metrics.memory_pending != 0
             || self.graph.metrics.bytes as usize >= self.limit - self.limit / 8;
         self.obsolete_edges = 0;
-        let g = &mut self.graph;
+        // Pending bodies are already compact, charged and self-contained.
+        // A partial batch must never carry old node numbers across remapping.
+        self.proof_batch = Default::default();
+        let target = if self.drained_under_pressure() {
+            0
+        } else {
+            Self::cache_target(self.limit)
+        };
+        let map = Self::compact_graph(&mut self.graph, target);
+        debug_assert_eq!(self.graph.metrics.live_open, self.graph.metrics.open);
+        if pressure && self.graph.nodes.len() < map.len() {
+            self.observe_pressure();
+        }
+        map
+    }
+
+    fn compact_graph(g: &mut Snapshot, cache_target: usize) -> Vec<Id> {
         let mut first_change = g.nodes.len();
         for (id, n) in g.nodes.iter_mut().enumerate() {
             if Self::obsolete(n) == 0 {
@@ -202,24 +253,35 @@ impl Scheduler<'_> {
         // that rule out a cover. Open descendants keep their exact prefixes.
         // Quotient axes strictly shrink, so this traversal visits a node at
         // most once regardless of incoming edges or allocation order.
-        fn mark(nodes: &[Node], map: &mut [Id], id: Id) {
+        fn mark(nodes: &[Node], map: &mut [Id], id: Id) -> usize {
             if map[id] != DEAD {
-                return;
+                return 0;
             }
             map[id] = 0;
+            let mut bytes = nodes[id].bytes();
             for e in &nodes[id].edges {
-                mark(nodes, map, e.to);
+                bytes += mark(nodes, map, e.to);
             }
+            bytes
         }
         let mut map = vec![DEAD; g.nodes.len()];
         mark(&g.nodes, &mut map, 0);
-        // A model or shorter proof can cancel an entire ancestor branch.
-        // All settled results still hold for their exact tensor and cap.
-        // Keep both models and refutations in the index. Only an actual
-        // quotient edge can associate them with a parent direction.
-        for (id, node) in g.nodes.iter().enumerate() {
-            if node.closed() {
-                mark(&g.nodes, &mut map, id);
+        // A closed result outside this traversal is optional. Retain the
+        // newest detached entries up to the cache target. A detached cover
+        // is reusable only if every premise is already retained. Pulling an
+        // entire subgraph in for one last cache slot could exceed the limit.
+        let mut retained = 0;
+        for (id, node) in g.nodes.iter().enumerate().rev() {
+            if cache_target - retained < 1024 {
+                break;
+            }
+            if map[id] == DEAD
+                && node.closed()
+                && node.bytes() <= cache_target - retained
+                && node.edges.iter().all(|e| map[e.to] != DEAD)
+            {
+                map[id] = 0;
+                retained += node.bytes();
             }
         }
         let mut next = 0;
@@ -231,7 +293,8 @@ impl Scheduler<'_> {
                 next += 1;
             }
         }
-        g.base.invalidate_from(first_change);
+        g.base.remap(&map, first_change);
+        let old_lifts = g.lifts.len();
         g.lifts.retain_mut(|job| {
             if map[job.parent] == DEAD || g.nodes[job.parent].closed() {
                 return false;
@@ -252,6 +315,13 @@ impl Scheduler<'_> {
             true
         });
 
+        if first_change == map.len() && old_lifts == g.lifts.len() {
+            return map;
+        }
+        if g.nodes.len() < g.nodes.capacity() / 3 {
+            g.nodes.shrink_to_fit();
+        }
+        g.pages.retain(&g.nodes);
         let fiber_bytes = g.fiber_bytes() as u64;
         let m = &mut g.metrics;
         let before = m.bytes;
@@ -261,7 +331,9 @@ impl Scheduler<'_> {
         m.refuted = 0;
         m.exclusions = 0;
         m.max_depth = 0;
-        m.bytes = fiber_bytes + g.lifts.iter().map(|j| j.bytes() as u64).sum::<u64>();
+        m.bytes = fiber_bytes
+            + g.pages.charge() as u64
+            + g.lifts.iter().map(|j| j.bytes() as u64).sum::<u64>();
         for n in &g.nodes {
             m.max_depth = m.max_depth.max((g.nodes[0].cap - n.cap) as u64);
             m.closed += u64::from(n.closed());
@@ -271,8 +343,8 @@ impl Scheduler<'_> {
             m.bytes += (n.bytes() - cuts * Node::lift_reserve(n.cap.saturating_sub(1))) as u64;
         }
         m.open = next as u64 - m.closed;
-        debug_assert_eq!((m.closed, m.refuted), settled);
-        debug_assert_eq!(m.live_open, m.open);
+        debug_assert!(m.closed <= settled.0 && m.refuted <= settled.1);
+        m.evicted_closed = m.evicted_closed.saturating_add(settled.0 - m.closed);
         m.witnesses = m.closed - m.refuted;
         m.collections = m.collections.saturating_add(1);
         m.collected_nodes = m.collected_nodes.saturating_add((map.len() - next) as u64);
@@ -280,9 +352,6 @@ impl Scheduler<'_> {
             .collected_exclusions
             .saturating_add(exclusions - m.exclusions);
         m.reclaimed_bytes = m.reclaimed_bytes.saturating_add(before - m.bytes);
-        if pressure && next < map.len() {
-            self.observe_eviction();
-        }
         map
     }
 }
@@ -337,6 +406,49 @@ mod tests {
     }
 
     #[test]
+    fn detached_cache_can_be_evicted_without_losing_a_shared_cover() {
+        let mut s = scheduler(3);
+        let shared = s.connect(0, 0, 1).unwrap().to;
+        for x in directions(s.graph.nodes[shared].tensor.dims[0], 1) {
+            let id = s.connect(shared, 0, x).unwrap().to;
+            close_flat(&mut s, id);
+        }
+        s.settle(shared, Phase::Refuted(Recipe::Cover(0, 1)));
+        let mut g = s.into_checkpoint();
+        let proof = g.evidence(shared).unwrap();
+        sudriter_cert::verify(&g.nodes[shared].tensor, 2, &proof).unwrap();
+        let live = g.nodes.len();
+        let bytes = g.metrics.bytes;
+        // Detached copies depend on the very same leaves as the live cover.
+        for _ in 0..128 {
+            let copy = g.nodes[shared].clone();
+            g.metrics.open += 1;
+            g.metrics.close(true);
+            g.metrics.exclusions += copy.edges.len() as u64;
+            g.metrics.bytes += (copy.bytes() - copy.edges.len() * Node::lift_reserve(1)) as u64;
+            g.nodes.push(copy);
+        }
+        g.validate(&diagonal(), 3, LIMIT).unwrap();
+        Scheduler::trim_restored(&mut g, LIMIT);
+        assert!(g.metrics.evicted_closed > 0 && g.metrics.evicted_closed < 128);
+        assert_eq!(g.evidence(shared).unwrap(), proof);
+        g.validate(&diagonal(), 3, LIMIT).unwrap();
+        let mut s = Scheduler::new(g, LIMIT, None);
+        assert_eq!(s.obsolete_edges, 0);
+        s.postpone(0, LIMIT - s.graph.metrics.bytes as usize + 1);
+        s.sweep = Some(0..0);
+        assert!(s.collection_due());
+        s.collect();
+        let g = s.graph;
+        assert_eq!(g.metrics.memory_pending, 0);
+        assert_eq!(g.nodes.len(), live);
+        assert_eq!(g.metrics.evicted_closed, 128);
+        assert_eq!(g.metrics.bytes, bytes);
+        assert_eq!(g.evidence(shared).unwrap(), proof);
+        g.validate(&diagonal(), 3, LIMIT).unwrap();
+    }
+
+    #[test]
     fn destructive_windows_park_a_stalled_strategy_across_restore() {
         let mut s = scheduler(5);
         let model = s.connect(0, 0, 1).unwrap();
@@ -378,10 +490,10 @@ mod tests {
     #[test]
     fn retained_progress_resets_stall_but_replacing_lost_exclusions_does_not() {
         let mut s = scheduler(5);
-        s.observe_eviction();
+        s.observe_pressure();
         for i in 0..4 {
             for _ in 0..STALLED_WINDOWS {
-                s.observe_eviction();
+                s.observe_pressure();
             }
             assert!(s.reclaim_paused());
             let m = &mut s.graph.metrics;
@@ -395,9 +507,9 @@ mod tests {
             assert_eq!(s.graph.metrics.reclaim_streak, 0);
         }
         s.graph.metrics.exclusions -= 1;
-        s.observe_eviction();
+        s.observe_pressure();
         s.graph.metrics.exclusions += 1;
-        s.observe_eviction();
+        s.observe_pressure();
         assert_eq!(s.graph.metrics.reclaim_streak, 2);
     }
 
@@ -479,7 +591,7 @@ mod tests {
         assert_eq!(s.graph.metrics.cache_hits, hits + 1);
         assert_eq!(s.graph.nodes[child].tensor, tensor);
         assert_eq!(s.graph.evidence(child).unwrap(), proof);
-        assert!(s.links[child].queued.is_none());
+        assert!(s.links[child].queued().is_none());
         assert_eq!(s.graph.masks(live).0[1], [4]);
         assert_eq!(s.graph.masks(0), masks);
         assert_eq!(s.graph.metrics.cumulative_refuted, 4);
@@ -515,7 +627,7 @@ mod tests {
         assert!(s.drained_collection);
         assert_eq!(s.graph.metrics.memory_pending, 0);
         let live = s.graph.nodes[0].edge(0, 3).unwrap().to;
-        assert!(s.links[live].queued.is_some());
+        assert!(s.links[live].queued().is_some());
         s.graph.validate(&diagonal(), 5, LIMIT).unwrap();
 
         // Another small cancellation must not start a collect-and-wake loop.
@@ -547,7 +659,7 @@ mod tests {
         s.update_order();
         assert!(s.depth_first);
         assert_eq!(s.ready.first().unwrap().id, b);
-        assert_eq!(s.links[b].queued.unwrap().remaining_cap, 3);
+        assert_eq!(s.links[b].queued().unwrap().remaining_cap, 3);
         assert_eq!(s.fifo, old);
         s.limit = 3 * used;
         s.update_order();
@@ -593,7 +705,7 @@ mod tests {
         assert_eq!(s.device_node(s.device_base + 2), Some(2));
         assert!(s.graph.nodes[cached].closed());
         assert!(s.links[cached].parents.is_empty());
-        assert!(s.links[3].queued.is_some());
+        assert!(s.links[3].queued().is_some());
         assert_eq!(s.graph.nodes[0].edge(0, 3).unwrap().to, 3);
         s.graph.validate(&diagonal(), 5, s.limit).unwrap();
         assert!(s.connect(3, 0, 1).is_some());

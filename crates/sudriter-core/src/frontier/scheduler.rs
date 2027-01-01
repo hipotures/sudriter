@@ -180,20 +180,42 @@ struct Links {
     live: usize,
     // Both hints are derived from the graph and rebuilt on resume.
     cuts: usize,
-    cursor: Option<(usize, u32, u64)>,
-    queued: Option<Priority>,
     // At most one deferred allocation per node. Zero means runnable.
     memory_wait: usize,
     running: bool,
     retry: bool,
     restored_closed: bool,
     inherited_prefix: bool,
-    cancel: Arc<AtomicBool>,
+    task: Option<Box<Scheduling>>,
+}
+
+// Settled nodes dominate large frontiers. Only scheduled nodes need a
+// priority key, an active cover cursor or a worker cancellation token.
+#[derive(Default)]
+struct Scheduling {
+    cursor: Option<(usize, u32, u64)>,
+    queued: Option<Priority>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Links {
+    fn task_mut(&mut self) -> &mut Scheduling {
+        self.task.get_or_insert_with(Default::default)
+    }
+
+    fn cursor(&self) -> Option<(usize, u32, u64)> {
+        self.task.as_ref()?.cursor
+    }
+
+    fn queued(&self) -> Option<Priority> {
+        self.task.as_ref()?.queued
+    }
 }
 
 pub(super) struct Scheduler<'a> {
     pub graph: Snapshot,
     links: Vec<Links>,
+    proof_batch: blocks::Batch,
     index: [Shard; SHARDS],
     ready: BTreeSet<Priority>,
     fifo: BTreeSet<(u64, Id)>,
@@ -226,7 +248,28 @@ pub(super) struct Scheduler<'a> {
 // The coordinator owns all shards. Only prepared immutable keys cross the
 // worker boundary. Shard-local growth does not rehash the rest of the DAG.
 const SHARDS: usize = 32;
-type Shard = HashMap<u64, Vec<Id>>;
+// Most hashes have exactly one entry. Allocate a list only on collision.
+#[derive(Clone)]
+enum Bucket {
+    One(Id),
+    Many(Vec<Id>),
+}
+impl Bucket {
+    fn ids(&self) -> &[Id] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids,
+        }
+    }
+
+    fn push(&mut self, id: Id) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, id]),
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+}
+type Shard = HashMap<u64, Bucket>;
 
 struct Proposal {
     x: u32,
@@ -429,7 +472,6 @@ impl<'a> Scheduler<'a> {
                 .iter()
                 .filter(|j| j.slot == Some(LiftSlot::Alternate))
                 .count(),
-            graph,
             limit,
             depth_first: false,
             obsolete_edges: 0,
@@ -439,8 +481,10 @@ impl<'a> Scheduler<'a> {
             deferred: Default::default(),
             sweep: None,
             trials: None,
-            links: vec![],
-            index: Default::default(),
+            links: Vec::with_capacity(graph.nodes.len()),
+            proof_batch: Default::default(),
+            index: std::array::from_fn(|_| HashMap::with_capacity(graph.nodes.len() / SHARDS)),
+            graph,
             ready: BTreeSet::new(),
             fifo: BTreeSet::new(),
         };
@@ -459,8 +503,8 @@ impl<'a> Scheduler<'a> {
             let hash = key(&node.tensor, node.cap);
             s.index[hash as usize % SHARDS]
                 .entry(hash)
-                .or_default()
-                .push(id);
+                .and_modify(|b| b.push(id))
+                .or_insert(Bucket::One(id));
             s.links.push(Links {
                 restored_closed: node.closed(),
                 inherited_prefix: matches!(node.phase, Phase::Revisit) && !node.edges.is_empty(),
@@ -470,7 +514,9 @@ impl<'a> Scheduler<'a> {
         for (parent, node) in s.graph.nodes.iter().enumerate() {
             s.obsolete_edges += Self::obsolete(node);
             for &edge in &node.edges {
-                s.links[edge.to].parents.push((parent, edge));
+                if !node.closed() && !s.graph.nodes[edge.to].refuted() {
+                    s.links[edge.to].parents.push((parent, edge));
+                }
                 if s.graph.nodes[edge.to].refuted() {
                     s.links[parent].cuts += 1;
                     if !s.graph.release_refuted_slots {
@@ -488,7 +534,7 @@ impl<'a> Scheduler<'a> {
         // Never continue a saved cursor through an already feasible child.
         for id in 0..s.graph.nodes.len() {
             if let Phase::Generate { axis, h, next } = s.graph.nodes[id].phase {
-                s.links[id].cursor = Some((axis, h, next));
+                s.links[id].task_mut().cursor = Some((axis, h, next));
                 if let Some(e) = s.graph.nodes[id].edges.iter().copied().find(|e| {
                     e.axis == axis
                         && parity(e.x, h) == 1
@@ -512,17 +558,15 @@ impl<'a> Scheduler<'a> {
             return;
         }
         self.graph.metrics.live_open += 1;
-        let link = &mut self.links[id];
-        if link.cancel.load(Relaxed) {
-            link.cancel = Arc::default()
-        }
         self.schedule(id);
         for i in 0..self.graph.nodes[id].edges.len() {
             self.attach(self.graph.nodes[id].edges[i].to);
         }
     }
     fn cancel(&mut self, id: Id) {
-        self.links[id].cancel.store(true, Relaxed);
+        if let Some(cancel) = self.links[id].task.as_mut().and_then(|t| t.cancel.take()) {
+            cancel.store(true, Relaxed);
+        }
         self.remove(id);
         for i in 0..self.graph.nodes[id].edges.len() {
             let child = self.graph.nodes[id].edges[i].to;
@@ -539,7 +583,7 @@ impl<'a> Scheduler<'a> {
             self.deferred.remove(&(cost, id));
             self.graph.metrics.memory_pending -= 1;
         }
-        if let Some(p) = self.links[id].queued.take() {
+        if let Some(p) = self.links[id].task.as_mut().and_then(|t| t.queued.take()) {
             self.graph.nodes[id].queued_at = None;
             self.fifo.remove(&(p.age, id));
             self.ready.remove(&p);
@@ -603,7 +647,7 @@ impl<'a> Scheduler<'a> {
             self.graph.nodes[id].queued_at = Some(p.age);
             self.graph.sequence += 1;
         }
-        self.links[id].queued = Some(p);
+        self.links[id].task_mut().queued = Some(p);
         self.ready.insert(p);
         self.fifo.insert((p.age, id));
     }
@@ -655,7 +699,7 @@ impl<'a> Scheduler<'a> {
         let found = self.index[hash as usize % SHARDS]
             .get(&hash)
             .and_then(|bucket| {
-                bucket.iter().find(|&&id| {
+                bucket.ids().iter().find(|&&id| {
                     self.graph.nodes[id].cap == cap && self.graph.nodes[id].tensor == tensor
                 })
             })
@@ -684,8 +728,8 @@ impl<'a> Scheduler<'a> {
             let id = self.graph.nodes.len();
             self.index[hash as usize % SHARDS]
                 .entry(hash)
-                .or_default()
-                .push(id);
+                .and_modify(|b| b.push(id))
+                .or_insert(Bucket::One(id));
             self.graph.metrics.open += 1;
             self.graph.metrics.bytes += child.bytes() as u64;
             self.graph.metrics.max_depth = self
@@ -700,7 +744,9 @@ impl<'a> Scheduler<'a> {
         let e = Edge { axis, x, to };
         self.graph.metrics.bytes += edge_bytes as u64;
         self.graph.nodes[parent].insert_edge(e);
-        self.links[to].parents.push((parent, e));
+        if !self.graph.nodes[to].refuted() {
+            self.links[to].parents.push((parent, e));
+        }
         self.attach(to);
         if self.graph.nodes[to].closed() {
             self.propagate(parent, e)
@@ -796,7 +842,8 @@ impl<'a> Scheduler<'a> {
         }
         let old = self.graph.nodes[id].bytes();
         let previous = std::mem::replace(&mut self.graph.nodes[id].phase, phase);
-        let delta = self.graph.nodes[id].bytes() - old;
+        let new = self.graph.nodes[id].bytes();
+        let delta = new.saturating_sub(old);
         // A terminal answer is returned directly, never checkpointed.
         if id != 0 && !self.room(delta) {
             self.graph.nodes[id].phase = previous;
@@ -804,6 +851,9 @@ impl<'a> Scheduler<'a> {
             return;
         }
         self.graph.metrics.bytes += delta as u64;
+        if new < old {
+            self.release(old - new);
+        }
         self.graph.metrics.live_open -= 1;
         self.graph.metrics.close(self.graph.nodes[id].refuted());
         if id == 0 {
@@ -814,9 +864,15 @@ impl<'a> Scheduler<'a> {
         }
         self.obsolete_edges += Self::obsolete(&self.graph.nodes[id]);
         self.cancel(id);
+        self.links[id].task = None;
+        self.graph.nodes[id].blockers = None;
         for i in 0..self.links[id].parents.len() {
             let (parent, e) = self.links[id].parents[i];
             self.propagate(parent, e);
+        }
+        if self.graph.nodes[id].refuted() {
+            // A refutation can never issue alternate models.
+            self.links[id].parents = Vec::new();
         }
     }
 
@@ -890,7 +946,7 @@ impl<'a> Scheduler<'a> {
         }
         // A cache hit on a solved child already queued a revisit.
         if matches!(self.graph.nodes[id].phase, Phase::Generate { .. }) {
-            self.links[id].cursor = Some((axis, h, next));
+            self.links[id].task_mut().cursor = Some((axis, h, next));
             self.graph.nodes[id].phase = Phase::Generate { axis, h, next };
             self.schedule(id);
         }
@@ -930,7 +986,7 @@ impl<'a> Scheduler<'a> {
         let ids = self.trials.get_or_insert(0..self.graph.nodes.len());
         for id in ids.by_ref().take(128) {
             let link = &self.links[id];
-            if link.memory_wait == 0 || link.live == 0 || link.running || link.queued.is_some() {
+            if link.memory_wait == 0 || link.live == 0 || link.running || link.queued().is_some() {
                 continue;
             }
             let node = &self.graph.nodes[id];
@@ -966,7 +1022,7 @@ impl<'a> Scheduler<'a> {
         for id in ids.by_ref().take(128) {
             let link = &self.links[id];
             let node = &self.graph.nodes[id];
-            if link.live == 0 || link.running || link.queued.is_some() || node.closed() {
+            if link.live == 0 || link.running || link.queued().is_some() || node.closed() {
                 continue;
             }
             // Like Lift, this reads only the immutable tensor and cap. Do
@@ -1117,15 +1173,16 @@ impl<'a> Scheduler<'a> {
             return Ok(());
         };
         // An optional pressure result must not postpone a new revisit.
-        if optional
-            && let Recipe::Local(bytes) = &recipe
-            && !self.room(bytes.len())
-        {
+        if optional && !self.room(recipe.charge().saturating_sub(node.witness_reserve())) {
             return Ok(());
         }
         self.settle(id, Phase::Refuted(recipe));
         if self.graph.nodes[id].refuted() {
             let _ = self.graph.nodes[id].summary.set(summary);
+            let credit = self.proof_batch.add(&mut self.graph, id)?;
+            if credit != 0 {
+                self.release(credit);
+            }
         }
         Ok(())
     }
@@ -1198,7 +1255,7 @@ impl<'a> Scheduler<'a> {
                                 // A new child result can also wake this node.
                                 return Ok(());
                             }
-                            let cursor = self.links[id].cursor;
+                            let cursor = self.links[id].cursor();
                             self.graph.nodes[id].phase =
                                 cover.map_or(Phase::Waiting, |(axis, h)| {
                                     let next = match cursor {
@@ -1209,7 +1266,7 @@ impl<'a> Scheduler<'a> {
                                 });
                             if let Some((axis, h)) = cover {
                                 if let Phase::Generate { next, .. } = self.graph.nodes[id].phase {
-                                    self.links[id].cursor = Some((axis, h, next));
+                                    self.links[id].task_mut().cursor = Some((axis, h, next));
                                 }
                                 for proposal in proposals {
                                     let x = proposal.x;
@@ -1231,7 +1288,7 @@ impl<'a> Scheduler<'a> {
                                         break;
                                     }
                                     let next = u64::from(x) + 1;
-                                    self.links[id].cursor = Some((axis, h, next));
+                                    self.links[id].task_mut().cursor = Some((axis, h, next));
                                     self.graph.nodes[id].phase = Phase::Generate { axis, h, next };
                                 }
                             }
@@ -1410,7 +1467,13 @@ impl<'a> Scheduler<'a> {
                         let s = NodeState::new(node.tensor.clone(), node.cap);
                         let mut local = b.clone();
                         local.stats = Arc::default();
-                        local.branch_stop = Some(self.links[id].cancel.clone());
+                        local.branch_stop = Some(
+                            self.links[id]
+                                .task_mut()
+                                .cancel
+                                .get_or_insert_with(Default::default)
+                                .clone(),
+                        );
                         local.frontier = id != 0;
                         let gap = node
                             .cap
@@ -1482,6 +1545,12 @@ impl<'a> Scheduler<'a> {
                         }
                         let _ = b.stats.reduction_open.set(Instant::now());
                         if !exchange.enabled() {
+                            // Even a graph with no obsolete edges can be full.
+                            // Count the exhausted pressure sweep before the CLI
+                            // re-enters this same target with a fresh scheduler.
+                            if self.graph.metrics.memory_pending != 0 {
+                                self.observe_pressure();
+                            }
                             break;
                         }
                         // A finite search can exhaust all covers. Leave room
@@ -1706,7 +1775,7 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(s.graph.nodes[0].phase, Phase::Revisit));
-            assert!(s.links[0].queued.is_some());
+            assert!(s.links[0].queued().is_some());
             s.graph.validate(&t, cap, s.limit).unwrap();
         }
     }
@@ -2006,6 +2075,34 @@ mod tests {
     }
 
     #[test]
+    fn full_graph_without_dead_edges_parks_after_finite_offline_sweeps() {
+        let t = crate::generate::ss(4).unwrap();
+        let mut g = Snapshot::new(t.clone(), 24);
+        g.nodes[0].phase = Phase::Generate {
+            axis: 0,
+            h: 1,
+            next: 1,
+        };
+        let limit = g.metrics.bytes as usize;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let state = FrontierState::default();
+        for sweep in 0..=3 {
+            let mut s = Scheduler::new(g, limit, None);
+            let budget = Budget::new(2048, Duration::from_secs(5));
+            s.run(&state, &budget, &pool, &Offline).unwrap();
+            g = s.into_checkpoint();
+            assert_eq!(g.metrics.collections, 0);
+            assert_eq!(g.metrics.memory_pending, 1);
+            assert_eq!(g.metrics.reclaim_streak, sweep);
+            assert_eq!(g.metrics.reclaim_stalled, sweep == 3);
+            g.validate(&t, 24, limit).unwrap();
+        }
+    }
+
+    #[test]
     fn memory_wait_counts_live_nodes_instead_of_retry_records() {
         let t = diagonal();
         let mut s = engine(&t, 3);
@@ -2281,7 +2378,7 @@ mod tests {
         assert!(s.connect(parent, 0, 2).is_none());
         s.graph.validate(&t, 3, s.limit).unwrap();
         let mut s = Scheduler::new(s.graph, 1 << 20, None);
-        assert!(s.links[parent].queued.is_some());
+        assert!(s.links[parent].queued().is_some());
         s.generate(parent, 0, 7, 1, &Offline);
         assert_eq!(s.graph.nodes[parent].edges.len(), 2);
         s.graph.validate(&t, 3, s.limit).unwrap();
@@ -2392,7 +2489,7 @@ mod tests {
         let s = Scheduler::new(s.graph, s.limit, None);
         assert!(matches!(s.graph.nodes[0].phase, Phase::Revisit));
         assert!(matches!(s.graph.nodes[id].phase, Phase::Fresh));
-        assert!(s.links[id].queued.is_some());
-        assert!(s.links[0].queued.is_some());
+        assert!(s.links[id].queued().is_some());
+        assert!(s.links[0].queued().is_some());
     }
 }

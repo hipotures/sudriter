@@ -56,15 +56,16 @@ cannot publish a final checkpoint. Run from the same directory or set
 spool available.
 
 On resume the solver checks active covers against verified quotient models
-and symmetries inferred from the tensor. It drops obsolete open branches,
-keeps shared work, and retains verified models, refutations and their premises.
-Collection does not trigger a disk write.
+and tensor symmetries. Collection keeps the live graph and every premise
+needed to reconstruct its proofs. Detached models and refutations share
+a limited cache. When a full graph has exhausted its CPU work, even this
+cache can be evicted to make room. Collection does no checkpoint I/O.
 
-Three consecutive collections under pressure that evict nodes without
-advancing the retained proof or root counters pause this search strategy.
-The result is `UNKNOWN` with `rule=ReclaimStalled`. The checkpoint keeps
-this status. Increase `--frontier-mib` on resume to allow more work.
-New retained evidence can also clear the pause.
+The solver pauses a strategy after three consecutive pressure passes
+without progress in retained evidence or root counters. This includes
+exhausted CPU sweeps with no obsolete edges when the constructive engine
+is off. The result is `UNKNOWN` with `rule=ReclaimStalled`. The checkpoint
+keeps this status. A larger `--frontier-mib` or new evidence can clear it.
 
 Each checkpoint has a JSON manifest. New or changed frontier blocks go
 into one compressed `.sdb` file per segment. Unchanged blocks can refer to
@@ -73,14 +74,18 @@ backing up the state directory. Deleting an older pack can break a later
 resume. The CLI reports new manifest and pack bytes in
 `checkpoint_bytes_written`. The two small latest-ID pointers are separate.
 
-Version 4 stores the ordered cuts, projections and quotient directions for
-eligible local proofs. It regenerates the long partition traces only when
-building evidence and checks that they match the original fingerprint.
-The live frontier still needs RAM. The first save after loading an old
-standalone JSON checkpoint or version 3 pack writes a new binary base.
-Later saves can reuse those blocks. Renumbering previously saved nodes
-during collection can require a fresh base. Use the updated binary to
-resume checkpoints with the new lift reservation accounting.
+Version 5 groups compact proof steps into compressed pages. Workers discard
+regenerable traces as soon as a proof is accepted. A proof is reconstructed
+and checked against its fingerprint when needed. New pages stay in memory
+until checkpointing. Saved pages and most unchanged leaves can be reused
+even when collection changes the node IDs. Restore checks all referenced
+blocks. Each cold page needed later is read at most once per loaded graph.
+
+The loader accepts versions 1 to 4. Use the original frontier limit or
+higher for the first resume. Validation checks the old budget before
+applying savings. Migration can write a new base once. Subsequent resumes
+can use a smaller limit if the saved graph fits. Use the updated binary
+for version 5 snapshots.
 
 * `--resume` selects the latest matching local checkpoint. An explicit
   `--resume ID` selects the checkpoint printed by a previous run. For example,
@@ -132,6 +137,12 @@ The dashboard shows the shortest checked decomposition (**Found ≤**), the prov
 **Root directions** counts settled quotient directions. A, B and C count verified feasible directions. The three ranks give their span dimensions over F2. A full input span blocks every hyperplane cover on that axis. **Fibers** counts distinct completed lift problems at the root. Rejecting a lift leaves its quotient feasible.
 
 The [Visualis server patch](integrations/visualis/README.md) bounds dashboard responses for long histories while preserving the full export.
+
+**Proof storage** shows the charged frontier size, page count, resident
+proof data, reads on demand and cache hits. These read counters exclude
+the initial validation pass. Evictions count detached closed nodes across
+resumes. The frontier budget and resident page bytes measure different
+things and neither is the process RSS.
 
 **Result** shows frontier memory in MiB when an allocation was denied or a node is waiting. Denials accumulate across resumes of the same target. The waiting count is current. **Reclaimed** sums the budget returned by removed branches and released lift reservations across the target. It can exceed the memory limit as space is reused. The graph counts describe retained nodes and can decrease after collection.
 

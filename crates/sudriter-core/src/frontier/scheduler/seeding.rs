@@ -1,6 +1,7 @@
 //! The coordinator installs verified quotient models before scheduling covers.
 //! A feasible edge blocks a refutation, but remains available for lifting.
 use super::*;
+use rayon::prelude::*;
 
 impl Scheduler<'_> {
     pub(super) fn seed_orbit(
@@ -9,7 +10,7 @@ impl Scheduler<'_> {
         b: &Budget,
         exchange: &dyn Exchange,
     ) -> Result<()> {
-        self.seed_at(0, seed, b, Some(exchange))
+        self.seed_at(0, seed, b, Some(exchange), &orbit::Actions::default())
     }
 
     fn seed_at(
@@ -18,6 +19,7 @@ impl Scheduler<'_> {
         seed: &[Term],
         b: &Budget,
         exchange: Option<&dyn Exchange>,
+        actions: &orbit::Actions,
     ) -> Result<()> {
         let root = &self.graph.nodes[parent];
         let cap = root.cap;
@@ -26,7 +28,7 @@ impl Scheduler<'_> {
         }
         let tensor = root.tensor.clone();
         let mut result = Ok(());
-        feasible_orbit(&tensor, cap, seed, b, |axis, x, raw| {
+        actions.visit(&tensor, cap, seed, b, |axis, x, raw| {
             if self.links[parent].live == 0 || self.graph.nodes[parent].closed() {
                 return false;
             }
@@ -87,49 +89,79 @@ impl Scheduler<'_> {
     // before admitting any work. A saved cursor is only an enumeration hint.
     pub(in crate::frontier) fn revalidate(&mut self) -> Result<()> {
         let budget = Budget::new(usize::MAX, Duration::from_secs(u32::MAX as u64));
-        for id in 0..self.graph.nodes.len() {
-            if self.links[id].live == 0 {
-                continue;
-            }
-            let node = &self.graph.nodes[id];
-            if node.closed()
-                || node.cap == 0
-                || (!matches!(node.phase, Phase::Generate { .. })
-                    && !node.edges.iter().any(|e| !self.graph.nodes[e.to].closed()))
-            {
-                continue;
-            }
-            // A legacy Waiting or Revisit node may have lost its cursor.
-            // Keep a surviving cover's open prefix and all settled edges.
-            let unknown = self.links[id].cursor.is_none();
-            let mut basis = [[0; 32]; 3];
-            let anchors: Vec<_> = node
-                .edges
-                .iter()
-                .copied()
-                .filter(|e| {
-                    matches!(self.graph.nodes[e.to].phase, Phase::Witness(..))
-                        && sudriter_cert::insert(&mut basis[e.axis], e.x)
+        // A closed node cannot reopen. Only precompute immutable symmetry
+        // data, in small batches. Live paths, newly settled directions and
+        // the actual graph mutations still follow the original ID order.
+        let open: Vec<_> = self
+            .graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(id, n)| (!n.closed() && n.cap != 0).then_some(id))
+            .collect();
+        for batch in open.chunks(256) {
+            let prepared: Vec<_> = batch
+                .par_iter()
+                .map(|&id| {
+                    let n = &self.graph.nodes[id];
+                    if self.links[id].live > 0
+                        && !n.closed()
+                        && (matches!(n.phase, Phase::Generate { .. })
+                            || n.edges.iter().any(|e| !self.graph.nodes[e.to].closed()))
+                        && n.edges
+                            .iter()
+                            .any(|e| matches!(self.graph.nodes[e.to].phase, Phase::Witness(..)))
+                    {
+                        orbit::Actions::prepare(&n.tensor, &budget)
+                    } else {
+                        orbit::Actions::default()
+                    }
                 })
                 .collect();
-            if self.seed.is_some()
-                && let Some(seed) = self.projected(id)
-            {
-                self.seed_at(id, &seed, &budget, None)?;
-            }
-            for e in anchors {
-                let t = &self.graph.nodes[id].tensor;
-                let Phase::Witness(w, _) = &self.graph.nodes[e.to].phase else {
-                    unreachable!()
-                };
-                let mut raw = w.clone();
-                geometry::child(t, e.axis, e.x).1.restore(&mut raw);
-                let model = lifting::orbit_parent(t, e.axis, e.x, &raw)
-                    .context("invalid quotient section during cover audit")?;
-                self.seed_at(id, &model, &budget, None)?;
-            }
-            if unknown {
-                self.check_prefix(id);
+            for (&id, actions) in batch.iter().zip(prepared) {
+                if self.links[id].live == 0 {
+                    continue;
+                }
+                let node = &self.graph.nodes[id];
+                if node.closed()
+                    || node.cap == 0
+                    || (!matches!(node.phase, Phase::Generate { .. })
+                        && !node.edges.iter().any(|e| !self.graph.nodes[e.to].closed()))
+                {
+                    continue;
+                }
+                // A legacy Waiting or Revisit node may have lost its cursor.
+                // Keep a surviving cover's open prefix and all settled edges.
+                let unknown = self.links[id].cursor().is_none();
+                let mut basis = [[0; 32]; 3];
+                let anchors: Vec<_> = node
+                    .edges
+                    .iter()
+                    .copied()
+                    .filter(|e| {
+                        matches!(self.graph.nodes[e.to].phase, Phase::Witness(..))
+                            && sudriter_cert::insert(&mut basis[e.axis], e.x)
+                    })
+                    .collect();
+                if self.seed.is_some()
+                    && let Some(seed) = self.projected(id)
+                {
+                    self.seed_at(id, &seed, &budget, None, &actions)?;
+                }
+                for e in anchors {
+                    let t = &self.graph.nodes[id].tensor;
+                    let Phase::Witness(w, _) = &self.graph.nodes[e.to].phase else {
+                        unreachable!()
+                    };
+                    let mut raw = w.clone();
+                    geometry::child(t, e.axis, e.x).1.restore(&mut raw);
+                    let model = lifting::orbit_parent(t, e.axis, e.x, &raw)
+                        .context("invalid quotient section during cover audit")?;
+                    self.seed_at(id, &model, &budget, None, &actions)?;
+                }
+                if unknown {
+                    self.check_prefix(id);
+                }
             }
         }
         Ok(())
@@ -220,7 +252,7 @@ impl Scheduler<'_> {
     fn invalidate_direction(&mut self, parent: Id, a: usize, x: u32) {
         let (axis, h) = match self.graph.nodes[parent].phase {
             Phase::Generate { axis, h, .. } => (axis, h),
-            _ => match self.links[parent].cursor {
+            _ => match self.links[parent].cursor() {
                 Some((axis, h, _)) => (axis, h),
                 None if self.links[parent].inherited_prefix => return self.check_prefix(parent),
                 None => return,
@@ -235,7 +267,7 @@ impl Scheduler<'_> {
     fn discard_open(&mut self, parent: Id, stale: impl Fn(&Edge) -> bool) {
         self.graph.metrics.invalidated_covers += 1;
         self.graph.nodes[parent].revision = self.graph.nodes[parent].revision.wrapping_add(1);
-        self.links[parent].cursor = None;
+        self.links[parent].task_mut().cursor = None;
         self.graph.nodes[parent].phase = Phase::Revisit;
         let mut edges = std::mem::take(&mut self.graph.nodes[parent].edges);
         let before = edges.len();
@@ -259,7 +291,6 @@ impl Scheduler<'_> {
         self.graph.nodes[parent].edges = edges;
         if dropped != 0 {
             self.obsolete_edges += dropped;
-            self.graph.base.invalidate_from(parent);
             self.release(dropped * Node::edge_bytes(self.graph.nodes[parent].cap - 1));
         }
     }

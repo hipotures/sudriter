@@ -294,69 +294,90 @@ pub fn feasible_orbit(
     cap: usize,
     seed: &[Term],
     budget: &Budget,
-    mut emit: impl FnMut(usize, u32, Vec<Term>) -> bool,
+    emit: impl FnMut(usize, u32, Vec<Term>) -> bool,
 ) {
-    if cap == 0 || budget.expired() || t.validate().is_err() || !t.verified(seed) {
-        return;
+    Actions::default().visit(t, cap, seed, budget, emit)
+}
+
+// All models audited at a given parent use exactly the same tensor.
+// Share its verified symmetry generators for this one audit only.
+#[derive(Default)]
+pub(super) struct Actions(std::cell::OnceCell<Vec<Generator>>);
+
+impl Actions {
+    pub(super) fn prepare(t: &TensorF2, budget: &Budget) -> Self {
+        Self(generators(t, budget).into())
     }
-    let actions = std::cell::OnceCell::new();
-    // Bound the DFS on large orbits by retaining a spanning subset. Images
-    // of dependent directions lie in the span of the basis images. This
-    // blocks exactly the same hyperplanes as the entire orbit.
-    let mut basis = [[0; 32]; 3];
-    let mut seen: [std::collections::HashSet<u32>; 3] = Default::default();
-    let mut discover = |axis: usize, x: u32| {
-        let independent = insert(&mut basis[axis], x);
-        let widest = t.dims.iter().filter(|&&d| d >= t.dims[axis]).count() == 1;
-        if widest || seen[axis].len() >= 1024 {
-            independent
-        } else {
-            seen[axis].insert(x)
-        }
-    };
-    let mut stack = Vec::new();
-    let mut model = seed.to_vec();
-    for axis in 0..3 {
-        if t.dims[axis] < 2 {
-            continue;
-        }
-        if budget.expired() {
+
+    pub(super) fn visit(
+        &self,
+        t: &TensorF2,
+        cap: usize,
+        seed: &[Term],
+        budget: &Budget,
+        mut emit: impl FnMut(usize, u32, Vec<Term>) -> bool,
+    ) {
+        if cap == 0 || budget.expired() || t.validate().is_err() || !t.verified(seed) {
             return;
         }
-        let mut factors: Vec<_> = seed.iter().map(|term| term[axis]).collect();
-        factors.sort_unstable();
-        for group in factors.chunk_by(|x, y| x == y) {
-            let x = group[0];
-            // Quotienting kills exactly the occurrences of x.
-            if seed.len() - group.len() >= cap || !discover(axis, x) {
+        // Bound the DFS on large orbits by retaining a spanning subset. Images
+        // of dependent directions lie in the span of the basis images. This
+        // blocks exactly the same hyperplanes as the entire orbit.
+        let mut basis = [[0; 32]; 3];
+        let mut seen: [std::collections::HashSet<u32>; 3] = Default::default();
+        let mut discover = |axis: usize, x: u32| {
+            let independent = insert(&mut basis[axis], x);
+            let widest = t.dims.iter().filter(|&&d| d >= t.dims[axis]).count() == 1;
+            if widest || seen[axis].len() >= 1024 {
+                independent
+            } else {
+                seen[axis].insert(x)
+            }
+        };
+        let mut stack = Vec::new();
+        let mut model = seed.to_vec();
+        for axis in 0..3 {
+            if t.dims[axis] < 2 {
                 continue;
             }
-            model.copy_from_slice(seed);
-            stack.push(Frame { axis, x, next: 0 });
-            while let Some(frame) = stack.last_mut() {
-                if budget.expired() {
-                    return;
+            if budget.expired() {
+                return;
+            }
+            let mut factors: Vec<_> = seed.iter().map(|term| term[axis]).collect();
+            factors.sort_unstable();
+            for group in factors.chunk_by(|x, y| x == y) {
+                let x = group[0];
+                // Quotienting kills exactly the occurrences of x.
+                if seed.len() - group.len() >= cap || !discover(axis, x) {
+                    continue;
                 }
-                if frame.next == 0 {
-                    let Some(projected) = frame.project(t, &model, cap) else {
-                        return;
-                    };
-                    if budget.expired() || !emit(frame.axis, frame.x, projected) {
+                model.copy_from_slice(seed);
+                stack.push(Frame { axis, x, next: 0 });
+                while let Some(frame) = stack.last_mut() {
+                    if budget.expired() {
                         return;
                     }
-                }
-                let generators = actions.get_or_init(|| generators(t, budget));
-                if let Some(g) = generators.get(frame.next) {
-                    frame.next += 1;
-                    let (axis, x) = g.factor(frame.axis, frame.x);
-                    if discover(axis, x) {
-                        g.transport(&mut model);
-                        stack.push(Frame { axis, x, next: 0 });
+                    if frame.next == 0 {
+                        let Some(projected) = frame.project(t, &model, cap) else {
+                            return;
+                        };
+                        if budget.expired() || !emit(frame.axis, frame.x, projected) {
+                            return;
+                        }
                     }
-                } else {
-                    stack.pop();
-                    if let Some(parent) = stack.last() {
-                        generators[parent.next - 1].transport(&mut model);
+                    let generators = self.0.get_or_init(|| generators(t, budget));
+                    if let Some(g) = generators.get(frame.next) {
+                        frame.next += 1;
+                        let (axis, x) = g.factor(frame.axis, frame.x);
+                        if discover(axis, x) {
+                            g.transport(&mut model);
+                            stack.push(Frame { axis, x, next: 0 });
+                        }
+                    } else {
+                        stack.pop();
+                        if let Some(parent) = stack.last() {
+                            generators[parent.next - 1].transport(&mut model);
+                        }
                     }
                 }
             }

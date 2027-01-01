@@ -77,6 +77,20 @@ pub struct Metrics {
     pub gpu_lifts: u64,
     pub lift_hits: u64,
     pub proof_limits: u64,
+    #[serde(default)]
+    pub proof_pages: u64,
+    #[serde(default)]
+    pub proof_page_bytes: u64,
+    #[serde(default)]
+    pub proof_resident_bytes: u64,
+    #[serde(default)]
+    pub proof_page_reads: u64,
+    #[serde(default)]
+    pub proof_read_bytes: u64,
+    #[serde(default)]
+    pub proof_cache_hits: u64,
+    #[serde(default)]
+    pub evicted_closed: u64,
     pub restored: u64,
     pub restored_closed: u64,
     pub restored_exclusions: u64,
@@ -221,15 +235,19 @@ impl FrontierState {
         m.restored = m.open + m.closed;
         m.restored_closed = m.closed;
         m.restored_exclusions = m.exclusions;
+        scheduler::Scheduler::trim_restored(&mut saved, limit);
         let mut engine = scheduler::Scheduler::new(saved, limit, seed);
         engine.revalidate()?;
-        let saved = engine.into_checkpoint();
+        let mut saved = engine.into_checkpoint();
+        saved.page_inline_decisions()?;
         self.publish(&saved);
         *self.saved.lock().unwrap() = Some(saved);
         Ok(())
     }
     fn publish(&self, s: &Snapshot) {
-        *self.progress.lock().unwrap() = (s.metrics, s.totals);
+        let mut m = s.metrics;
+        s.pages.metrics(&mut m);
+        *self.progress.lock().unwrap() = (m, s.totals);
     }
     pub fn run(
         &self,
@@ -252,7 +270,8 @@ impl FrontierState {
             engine.graph.metrics.live_open = 0;
         }
         if !engine.graph.nodes[0].closed() && engine.graph.metrics.open > 0 {
-            let saved = engine.into_checkpoint();
+            let mut saved = engine.into_checkpoint();
+            saved.pages.metrics(&mut saved.metrics);
             self.publish(&saved);
             *self.saved.lock().unwrap() = Some(saved);
         } else {

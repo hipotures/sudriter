@@ -1,10 +1,16 @@
-//! Version 4 on disk. A manifest directly addresses each live block, even
+//! Version 4 node blocks and version 5 proof pages. A manifest directly addresses each live block, even
 //! across forks. No replay of a chain of intermediate manifests is required.
 use super::{graph::*, *};
 use anyhow::Context;
-use rayon::prelude::*;
+mod pages;
+pub(super) use pages::{Batch, Pages};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
+    path::Path,
+};
 
 const ROWS: usize = 1024;
 const TARGET: usize = 4 << 20;
@@ -17,6 +23,7 @@ enum Kind {
     Open,
     Lifts,
     Deferred,
+    Proof,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,13 +34,21 @@ struct Block {
     size: usize,
     raw: usize,
     hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<u32>,
+    // For immutable leaf blocks only. Each run starts at a row number and
+    // subtracts a constant from the stored IDs. None skips retired rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rebase: Vec<(usize, Option<usize>)>,
+    // Physical and current IDs, independent of how many collections ran.
+    #[serde(skip)]
+    leaves: Vec<(Id, Id)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Index(Vec<Block>);
 
-// Only populated after reading and checking the blocks. Closed nodes are
-// immutable and node IDs are append-only until a collection invalidates Base.
+// Only populated after reading and checking the blocks.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Base {
     sealed: Vec<bool>,
@@ -41,10 +56,53 @@ pub(super) struct Base {
 }
 
 impl Base {
-    pub(super) fn invalidate_from(&mut self, earliest: usize) {
-        if earliest < self.sealed.len() {
-            *self = Self::default();
+    pub(super) fn remap(&mut self, map: &[Id], first_change: usize) {
+        if first_change >= self.sealed.len() {
+            return;
         }
+        // A cover also contains child IDs. Rewrite these and any heavily
+        // fragmented block. A leaf has no embedded IDs to patch.
+        self.sealed.fill(false);
+        self.index.0.retain_mut(|b| {
+            if b.kind != Kind::Closed {
+                return true;
+            }
+            if b.leaves.is_empty() {
+                return false;
+            }
+            b.rebase.clear();
+            let mut last = Some(0);
+            let mut dead = 0;
+            for (row, (physical, id)) in b.leaves.iter_mut().enumerate() {
+                if *id != usize::MAX {
+                    *id = map[*id];
+                }
+                let shift = if *id == usize::MAX {
+                    dead += 1;
+                    None
+                } else {
+                    Some(*physical - *id)
+                };
+                if shift != last {
+                    b.rebase.push((row, shift));
+                    last = shift;
+                }
+            }
+            if dead * 8 > b.leaves.len()
+                || b.rebase.len() > ROWS / 8
+                || b.raw > (b.leaves.len() - dead) * 1024
+            {
+                return false;
+            }
+            for &(_, id) in &b.leaves {
+                if id != usize::MAX {
+                    self.sealed[id] = true;
+                }
+            }
+            true
+        });
+        self.sealed
+            .truncate(map.iter().filter(|&&id| id != usize::MAX).count());
     }
 }
 
@@ -63,6 +121,7 @@ fn digest(kind: Kind, bytes: &[u8]) -> String {
         Kind::Open => [2],
         Kind::Lifts => [3],
         Kind::Deferred => [4],
+        Kind::Proof => [5],
     });
     sha.update(bytes);
     format!("{:x}", sha.finalize())
@@ -90,6 +149,9 @@ impl<F: FnMut(&[u8]) -> Result<()>> Writer<'_, F> {
             size: compressed.len(),
             raw: bytes.len(),
             hash,
+            page: None,
+            rebase: Vec::new(),
+            leaves: Vec::new(),
         });
         self.offset += compressed.len() as u64;
         Ok(())
@@ -112,17 +174,9 @@ impl Snapshot {
             previous: HashMap::new(),
         };
         let base = std::mem::take(&mut self.base);
-        self.nodes
-            .par_iter_mut()
-            .enumerate()
-            .try_for_each(|(id, node)| {
-                if base.sealed.get(id) == Some(&true) {
-                    return Ok(());
-                }
-                compact::reduce(node)
-            })?;
-        for b in base.index.0 {
+        for mut b in base.index.0 {
             if b.kind == Kind::Closed {
+                b.leaves = Vec::new();
                 writer.index.0.push(b);
             } else {
                 writer.previous.insert((b.kind, b.hash.clone()), b);
@@ -132,6 +186,8 @@ impl Snapshot {
         // ranges. New closed records are grouped separately across ranges.
         let mut closed = Vec::new();
         let mut charge = 0;
+        let mut leaves = Vec::new();
+        let mut leaf_charge = 0;
         for (page, group) in self.nodes.chunks(ROWS).enumerate() {
             let mut open = Vec::new();
             let mut open_charge = 0;
@@ -141,7 +197,9 @@ impl Snapshot {
                     ensure!(node.closed(), "sealed node reopened");
                     continue;
                 }
-                let (kind, rows, used) = if node.closed() {
+                let (kind, rows, used) = if node.closed() && node.edges.is_empty() {
+                    (Kind::Closed, &mut leaves, &mut leaf_charge)
+                } else if node.closed() {
                     (Kind::Closed, &mut closed, &mut charge)
                 } else {
                     (Kind::Open, &mut open, &mut open_charge)
@@ -157,6 +215,7 @@ impl Snapshot {
             writer.emit(Kind::Open, &open)?;
         }
         writer.emit(Kind::Closed, &closed)?;
+        writer.emit(Kind::Closed, &leaves)?;
         for chunk in self.lifts.make_contiguous().chunks(ROWS) {
             writer.emit(Kind::Lifts, chunk)?;
         }
@@ -168,7 +227,9 @@ impl Snapshot {
         self.deferred = Default::default();
         self.nodes = Vec::new();
         self.lifts = Default::default();
-        self.version = 4;
+        // A v4 reader assumes the old charges even when all proofs fit inline.
+        self.version = if self.compact_charges { 5 } else { 4 };
+        std::mem::take(&mut self.pages).save(&mut writer)?;
         self.blocks = Some(writer.index);
         Ok(self)
     }
@@ -178,13 +239,46 @@ impl Snapshot {
     pub fn unpack(
         &mut self,
         limit: usize,
+        read: impl FnMut(&str, u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.unpack_with(limit, None, read)
+    }
+
+    /// Coalesce consecutive block reads. Cold proof pages can be faulted
+    /// back in from the same immutable packs after the validation pass.
+    pub fn unpack_files(&mut self, limit: usize, directory: &Path) -> Result<()> {
+        let mut current: Option<(String, BufReader<File>, u64)> = None;
+        self.unpack_with(limit, Some(directory), |id, offset, size| {
+            if current.as_ref().is_none_or(|(name, _, _)| name != id) {
+                let reader = BufReader::with_capacity(1 << 20, open_pack(directory, id)?);
+                current = Some((id.to_owned(), reader, 0));
+            }
+            let (_, file, pos) = current.as_mut().unwrap();
+            if *pos != offset {
+                // Older packs interleave immutable and changed blocks. Keep
+                // any prefetched bytes when skipping a superseded record.
+                if let Ok(delta) = i64::try_from(i128::from(offset) - i128::from(*pos)) {
+                    file.seek_relative(delta)?;
+                } else {
+                    file.seek(SeekFrom::Start(offset))?;
+                }
+            }
+            *pos = offset + size as u64;
+            read_bytes(file, size)
+        })
+    }
+
+    fn unpack_with(
+        &mut self,
+        limit: usize,
+        directory: Option<&Path>,
         mut read: impl FnMut(&str, u64, usize) -> Result<Vec<u8>>,
     ) -> Result<()> {
-        if !matches!(self.version, 3 | 4) {
+        if !matches!(self.version, 3..=5) {
             ensure!(self.blocks.is_none(), "unexpected block index");
             return Ok(());
         }
-        let index = self.blocks.take().context("missing frontier block index")?;
+        let mut index = self.blocks.take().context("missing frontier block index")?;
         ensure!(
             self.nodes.is_empty() && self.lifts.is_empty() && self.deferred.is_empty(),
             "mixed inline and packed frontier"
@@ -199,6 +293,7 @@ impl Snapshot {
             "invalid frontier block budget"
         );
         let raw_limit = self.metrics.bytes.saturating_mul(2);
+        let mut proof_charge = 0u64;
         let mut raw = 0u64;
         let node_blocks = index
             .0
@@ -210,7 +305,25 @@ impl Snapshot {
             "missing frontier blocks"
         );
         for b in &index.0 {
-            raw = raw.saturating_add(b.raw as u64);
+            ensure!(
+                b.rebase.is_empty()
+                    || (self.version == 5 && b.kind == Kind::Closed && b.rebase.len() <= ROWS / 8),
+                "invalid leaf mapping"
+            );
+            if b.kind == Kind::Proof {
+                ensure!(
+                    self.version == 5 && self.compact_charges && b.page.is_some(),
+                    "bad proof page index"
+                );
+                proof_charge = proof_charge.saturating_add(pages::charge(b) as u64);
+                ensure!(
+                    proof_charge <= self.metrics.bytes,
+                    "oversized proof archive"
+                );
+            } else {
+                ensure!(b.page.is_none(), "page number on node block");
+                raw = raw.saturating_add(b.raw as u64);
+            }
             ensure!(
                 raw <= raw_limit
                     && (1..=MAX_RAW).contains(&b.raw)
@@ -223,40 +336,108 @@ impl Snapshot {
         }
         let mut nodes = vec![None; usize::try_from(count)?];
         let mut sealed = vec![false; nodes.len()];
-        for b in &index.0 {
+        // A fork can mix open blocks from many generations. Read node
+        // blocks in pack order. Job blocks must preserve the saved FIFO.
+        let mut ordered: Vec<_> = index
+            .0
+            .iter_mut()
+            .filter(|b| matches!(b.kind, Kind::Open | Kind::Closed))
+            .collect();
+        ordered.sort_unstable_by(|a, b| (&a.pack, a.offset).cmp(&(&b.pack, b.offset)));
+        for b in ordered {
             let compressed = read(&b.pack, b.offset, b.size)?;
-            let bytes = zstd::bulk::decompress(&compressed, b.raw)?;
+            let bytes = b.decode(&compressed)?;
+            let rows = decode::<(usize, Node)>(&bytes)?;
+            let leaves = self.version == 5
+                && b.kind == Kind::Closed
+                && rows.iter().all(|(_, n)| n.closed() && n.edges.is_empty());
             ensure!(
-                bytes.len() == b.raw && digest(b.kind, &bytes) == b.hash,
-                "frontier block digest mismatch"
+                leaves || b.rebase.is_empty(),
+                "mapping requires closed leaves"
             );
-            match b.kind {
-                Kind::Open | Kind::Closed => {
-                    for (id, node) in decode::<(usize, Node)>(&bytes)? {
-                        ensure!(
-                            id < nodes.len()
-                                && nodes[id].is_none()
-                                && node.closed() == (b.kind == Kind::Closed),
-                            "invalid or duplicate frontier node"
-                        );
-                        sealed[id] = node.closed();
-                        nodes[id] = Some(node);
-                    }
+            let mut changes = b.rebase.iter().peekable();
+            let mut shift = Some(0);
+            let mut retired = 0;
+            for (row, (physical, node)) in rows.into_iter().enumerate() {
+                if changes.peek().is_some_and(|(start, _)| *start == row) {
+                    shift = changes.next().unwrap().1;
                 }
+                let Some(delta) = shift else {
+                    b.leaves.push((physical, usize::MAX));
+                    retired += 1;
+                    continue;
+                };
+                let id = physical.checked_sub(delta).context("invalid leaf ID")?;
+                ensure!(
+                    id < nodes.len()
+                        && nodes[id].is_none()
+                        && node.closed() == (b.kind == Kind::Closed),
+                    "invalid or duplicate frontier node"
+                );
+                if leaves {
+                    b.leaves.push((physical, id));
+                }
+                sealed[id] = node.closed();
+                nodes[id] = Some(node);
+            }
+            ensure!(
+                changes.next().is_none() && retired * 8 <= b.leaves.len(),
+                "invalid leaf runs"
+            );
+        }
+        for b in index
+            .0
+            .iter()
+            .filter(|b| matches!(b.kind, Kind::Lifts | Kind::Deferred))
+        {
+            let bytes = b.decode(&read(&b.pack, b.offset, b.size)?)?;
+            match b.kind {
                 Kind::Lifts => self.lifts.extend(decode::<LiftJob>(&bytes)?),
                 Kind::Deferred => self.deferred.extend(decode::<(Id, Edge)>(&bytes)?),
+                _ => unreachable!(),
             }
         }
         self.nodes = nodes
             .into_iter()
             .collect::<Option<_>>()
             .context("missing frontier node")?;
-        // Old packs retained full traces. Migrate those records once.
-        if self.version == 4 {
+        // Load summaries once, after all handles have their final node IDs.
+        if self.version == 5 {
+            self.pages
+                .load(&self.nodes, &index, directory, limit, read)?;
+        }
+        if self.version >= 4 {
+            index.0.retain(|b| b.kind != Kind::Proof);
             self.base = Base { sealed, index };
         }
         self.version = 2;
         Ok(())
+    }
+}
+
+fn open_pack(dir: &Path, id: &str) -> Result<File> {
+    let path = dir.join(format!("{id}.sdb"));
+    let file =
+        File::open(&path).with_context(|| format!("missing frontier pack {}", path.display()))?;
+    ensure!(file.metadata()?.is_file(), "not a regular frontier pack");
+    Ok(file)
+}
+
+fn read_bytes(reader: &mut impl Read, size: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; size];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+impl Block {
+    fn decode(&self, packed: &[u8]) -> Result<Vec<u8>> {
+        ensure!(packed.len() == self.size, "frontier block length mismatch");
+        let bytes = zstd::bulk::decompress(packed, self.raw)?;
+        ensure!(
+            bytes.len() == self.raw && digest(self.kind, &bytes) == self.hash,
+            "frontier block digest mismatch"
+        );
+        Ok(bytes)
     }
 }
 

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
     env,
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, Write},
     path::Path,
 };
 use sudriter_telemetry::{View, ident};
@@ -254,24 +254,6 @@ fn save_checkpoint(path: &Path, saved: &mut Checkpoint) -> Result<u64> {
     Ok(bytes)
 }
 
-fn load_blocks(dir: &Path, graph: &mut frontier::Snapshot, mib: usize) -> Result<()> {
-    let mut current: Option<(String, fs::File)> = None;
-    graph.unpack(mib.saturating_mul(1 << 20), |id, offset, size| {
-        if current.as_ref().is_none_or(|(name, _)| name != id) {
-            let path = dir.join(format!("{id}.sdb"));
-            let file = fs::File::open(&path)
-                .with_context(|| format!("missing frontier pack {}", path.display()))?;
-            ensure!(file.metadata()?.is_file(), "not a regular frontier pack");
-            current = Some((id.to_owned(), file));
-        }
-        let (_, file) = current.as_mut().unwrap();
-        file.seek(SeekFrom::Start(offset))?;
-        let mut data = vec![0; size];
-        file.read_exact(&mut data)?;
-        Ok(data)
-    })
-}
-
 pub struct History {
     pub name: String,
     pub completed: Option<Value>,
@@ -444,7 +426,9 @@ impl History {
         }
         check_bounds(t, meta, &saved)?;
         if let Some(graph) = &mut saved.frontier {
-            load_blocks(&history.dir, graph, frontier_mib).context("invalid frontier blocks")?;
+            graph
+                .unpack_files(frontier_mib.saturating_mul(1 << 20), &history.dir)
+                .context("invalid frontier blocks")?;
         }
         if saved.totals.rules.is_none() && saved.visualis {
             let file = format!("{digest}.json");

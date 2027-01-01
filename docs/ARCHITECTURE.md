@@ -151,53 +151,91 @@ that problem, a session, verified terms and the reported lower bound. On
 resume, the host rechecks every coefficient and reconstructs any lower bound
 stronger than flattening using the applicable capacity or packing check.
 
-The version 4 frontier manifest indexes binary blocks by pack ID, offset,
+The version 5 frontier manifest indexes binary blocks by pack ID, offset,
 compressed length, raw length, kind and SHA-256 of the kind and raw data.
-Each block contains at most 1,024 records encoded with bincode 2 standard
-settings and compressed as an independent Zstandard frame. The binary
+Node and queue blocks contain at most 1,024 records encoded with bincode 2
+standard settings. Each block is an independent Zstandard frame. The binary
 layout depends on field order, enum ordinals and integer encoding. Bump
-the format version for incompatible changes. The loader bounds block
-sizes and total decoded bytes before restoring the graph.
+the format version for incompatible changes. The loader bounds block sizes
+and aggregate decoding work before restoring the graph.
 
 At 75% of the frontier budget, the scheduler prefers greater depth within
 each priority tier. FIFO turns continue. Ordinary priorities return at 50%.
-Each refuted child releases both reserved lift slots on every incoming edge.
-The manifest flag `release_refuted_slots` selects this accounting. A missing
-flag selects the original charge for validation, then the scheduler credits
-the slots once when rebuilding parent links.
+Only active nodes need queue keys, cover cursors and cancellation tokens.
+A refuted node releases its witness reservation and both lift reservations
+on each incoming edge. It no longer needs reverse links. Single-entry hash
+buckets store an ID directly. Collisions still require full tensor and cap
+comparisons.
 
 At 87.5% occupancy, or earlier on blocked allocations, the coordinator can
 drain CPU jobs and collect obsolete edges. Further passes are spaced by
-growth or by a substantial batch of obsolete edges. The final pass runs
-before handing off an unfinished frontier for checkpointing. Collection retains all edges still attached to open nodes. Witnesses and self-contained refutations need no children. Cover proofs retain exactly their chosen hyperplane. Traversal starts at the root and every settled node, preserving verified witnesses and independent refutations with their premises. A detached proof becomes a parent exclusion only after an exact quotient match. The coordinator compacts IDs in memory,
-remaps live jobs and queues, and rejects late device replies for older
-ID ranges. Root replies remain valid. No collection writes to disk.
+growth or by a substantial batch of obsolete edges. Before checkpointing
+it removes remaining obsolete edges. Open nodes keep their exact prefixes.
+Witnesses and self-contained refutations need no children. Cover proofs
+retain exactly their chosen hyperplane. Traversal from the root preserves
+every reachable premise, including shared proofs.
 
-A collection counts toward the stall guard only when memory is under pressure and nodes were actually removed. The first such collection establishes the baseline. Three further collections without a new high in retained refutations, retained exclusions, settled root directions or completed root fibers pause the strategy with `ReclaimStalled`. Expansions and repeated exclusion events cannot reset this count. The high values and streak survive resume. A larger memory budget or new evidence clears the pause.
+Detached closed nodes are optional. Collection considers the newest ones
+first, charging their node and edge sizes against a cache target of 1/16 of
+the frontier limit, clamped to 64 KiB through 128 MiB. A detached cover
+requires all its premises to be retained. Partially referenced proof pages
+remain fully charged to the frontier. If the CPU queues drain while work
+is waiting for memory, a final pass can release the entire optional cache
+even when there are no obsolete edges. The coordinator remaps IDs, live
+jobs and queues in memory. It rejects late device replies for older ID
+ranges. Root replies remain valid. Collection does no checkpoint I/O.
 
-Between collections, node IDs are append-only and closed nodes are immutable.
-If compaction changes the previously packed prefix, the next save builds
-a fresh base. Earlier manifests and packs remain untouched.
-A validated restore remembers which IDs already have sealed records.
-Each subsequent save carries forward those references and packs newly
-closed nodes separately. Open nodes use stable ID ranges. Matching open
-and FIFO blocks also retain their previous references. A new target starts
-a fresh graph without inherited references. A fork needs only its own
-manifest and the referenced packs. Version 1 and 2 inline JSON graphs
-and version 3 packs produce a new binary base at their next save.
+A pressure window can be a collection under pressure that removes nodes
+or an exhausted offline CPU sweep with pending allocations. The first
+window establishes a baseline. Three further windows without a new high
+in retained refutations, retained exclusions, settled root directions or
+completed root fibers pause the strategy with `ReclaimStalled`. Expansions
+and repeated exclusion events cannot reset this count. The high values and
+streak survive resume. A larger budget or new evidence clears the pause.
 
-A local decision record keeps the ordered step opcodes, directions, axes
-and projections. The writer strips deterministic label traces from Labels,
-Four and Restricted steps, including those nested in covers, restrictions,
-axis swaps and projections. If this would not save space the original SDT
-frame is kept. Each record retains the original byte charge for scheduling,
-the expanded SDT size for proof budgets and the first 128 bits of SHA-256
-over the original step bytes. The entire block including the input tensor
-and cap is covered by the block digest. When a premise is materialized,
-the solver regenerates the optimized partition traces for the selected
-directions and checks the length and fingerprint. The standalone verifier
-still receives a complete ordinary SDT certificate. Changes to the
-optimized trace generator must preserve the version 4 reconstruction path.
+Sealed leaves have no embedded child IDs. Checkpoints group them separately
+from covers. When collection shifts node numbers, a manifest can reuse a
+leaf block with runs of row positions and ID offsets. A null offset skips
+retired rows. The mapping always refers directly to the physical block.
+Blocks with over 1/8 retired rows, more than 128 runs or an excessive raw
+size are repacked. Covers affected by renumbering are written again. Open
+nodes use fixed ID ranges. Matching open and queue blocks reuse their old
+references. A fork needs only its own manifest and the referenced packs.
+
+Workers strip deterministic label traces from Labels, Four and Restricted
+steps, including nested covers, restrictions, swaps and projections. If
+this saves no space, the original SDT frame is kept. The compact record
+keeps the opcodes, directions, axes and projections, expanded SDT size
+and the first 128 bits of SHA-256 over the original step bytes. The solver
+regenerates traces on demand, checks the length and fingerprint and sends
+a complete ordinary SDT certificate to the standalone verifier. Changes
+to trace generation must preserve reconstruction of version 4 records.
+
+The coordinator batches compact bodies up to a target of 256 KiB or
+8,192 records. A smaller compressed page replaces the inline bodies.
+Each node retains a stable page ID, byte range and a summary for checking
+proof limits. Pages are charged once at the greater of compressed size
+and 1/64 of raw size, plus metadata. New compressed pages live in RAM until
+the final save. Subsequent saves reuse the same pages across ID changes.
+Unused pages disappear from future manifests without editing old packs.
+
+Restore reads node and proof blocks in pack and offset order in separate
+passes with 1 MiB read-ahead. It validates hashes and disjoint proof ranges,
+derives summaries from the opcodes and keeps up to 64 MiB or 1/16 of the
+budget, whichever is smaller, of the saved compressed pages. Expanding a
+cold premise reads and verifies the page once and retains its compressed
+copy in the space already charged. An extra 8 MiB LRU holds decoded bytes.
+The graph budget excludes this temporary cache and worker scratch space.
+
+Versions 1 and 2 use inline JSON and versions 3 and 4 use older packs.
+The loader validates the original counters before upgrading. The flags
+`release_refuted_slots` and `compact_charges` distinguish legacy lift
+reservations and full-frame charges. The upgrade credits each once.
+Large detached forests are trimmed before indexing when the old lift
+accounting and queues allow it. During cover audits the caller's pool
+precomputes tensor symmetries in batches. The coordinator uses the same
+verified generators across all seeds at a parent and applies results in
+node ID order.
 
 The CLI batches checkpoint writes in a 4 MiB buffer. It syncs and publishes the new immutable pack before publishing its
 manifest and then updating the latest-ID pointers. An interruption between
