@@ -237,6 +237,10 @@ pub(super) struct Node {
     pub phase: Phase,
     #[serde(skip)]
     pub summary: OnceLock<Summary>,
+    // At saturation the node allowance can still hold an independent
+    // subset of verified directions. Never trust these hints from disk.
+    #[serde(skip)]
+    pub blockers: Option<Box<[[u32; 32]; 3]>>,
     pub edges: Vec<Edge>,
     pub revision: u64,
     pub queued_at: Option<u64>,
@@ -248,6 +252,7 @@ impl Node {
             cap,
             phase: Phase::Fresh,
             summary: OnceLock::new(),
+            blockers: None,
             edges: vec![],
             revision: 0,
             queued_at: None,
@@ -392,12 +397,23 @@ impl Snapshot {
             .saturating_mul(Self::FIBER_BYTES)
     }
 
+    pub(super) fn refresh_blocked(&mut self, axis: usize, mut basis: [u32; 32]) {
+        let root = &self.nodes[0];
+        if let Some(extra) = &root.blockers {
+            for &v in &extra[axis] {
+                sudriter_cert::insert(&mut basis, v);
+            }
+        }
+        self.metrics.blocked_axes[axis] = geometry::blocked(&root.tensor, axis, &basis);
+    }
+
     pub(super) fn root_progress(&mut self, basis: &mut [[u32; 32]; 3], e: Edge) {
         match self.nodes[e.to].direction() {
             Direction::Feasible => {
                 self.metrics.root_feasible[e.axis] += 1;
                 self.metrics.feasible_rank[e.axis] +=
                     u64::from(sudriter_cert::insert(&mut basis[e.axis], e.x));
+                self.refresh_blocked(e.axis, basis[e.axis]);
             }
             Direction::Excluded => (),
             Direction::Open => return,
@@ -410,10 +426,16 @@ impl Snapshot {
         self.metrics.root_fibers = self.completed_fibers.len() as u64;
         self.metrics.root_settled = 0;
         self.metrics.root_feasible = [0; 3];
+        self.metrics.blocked_axes = [false; 3];
         self.metrics.feasible_rank = [0; 3];
         for i in 0..self.nodes[0].edges.len() {
             let e = self.nodes[0].edges[i];
             self.root_progress(&mut basis, e);
+        }
+        if self.nodes[0].blockers.is_some() {
+            for (axis, rows) in basis.iter().enumerate() {
+                self.refresh_blocked(axis, *rows);
+            }
         }
         basis
     }
@@ -482,7 +504,13 @@ impl Snapshot {
                 Direction::Open => (),
             }
         }
-        // Both projections preserve the edge order (axis, x).
+        if let Some(extra) = &self.nodes[id].blockers {
+            for (axis, rows) in extra.iter().enumerate() {
+                feasible[axis].extend(rows.iter().copied().filter(|&x| x != 0));
+                feasible[axis].sort_unstable();
+                feasible[axis].dedup();
+            }
+        }
         (excluded, feasible)
     }
 
@@ -775,12 +803,12 @@ impl Snapshot {
         }
         ensure!(bytes <= limit, "saved frontier exceeds --frontier-mib");
         ensure!(
-            // Detached, individually replayable proofs remain in the cache
-            // after collection. No orphaned work or models are admitted.
+            // Closed models and proofs are independently checked cache entries.
+            // Detached open work is invalid.
             incoming
                 .iter()
                 .zip(&self.nodes)
-                .all(|(&has_parent, n)| has_parent || (n.refuted() && n.cap < cap))
+                .all(|(&has_parent, n)| has_parent || (n.closed() && n.cap < cap))
                 && self.metrics.closed == closed
                 && self.metrics.open == self.nodes.len() as u64 - closed
                 && self.metrics.max_depth == depth as u64

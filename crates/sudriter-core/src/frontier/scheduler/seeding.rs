@@ -9,19 +9,46 @@ impl Scheduler<'_> {
         b: &Budget,
         exchange: &dyn Exchange,
     ) -> Result<()> {
-        let root = &self.graph.nodes[0];
+        self.seed_at(0, seed, b, Some(exchange))
+    }
+
+    fn seed_at(
+        &mut self,
+        parent: Id,
+        seed: &[Term],
+        b: &Budget,
+        exchange: Option<&dyn Exchange>,
+    ) -> Result<()> {
+        let root = &self.graph.nodes[parent];
         let cap = root.cap;
-        if seed.len() <= cap || b.expired() {
+        if b.expired() {
             return Ok(());
         }
         let tensor = root.tensor.clone();
         let mut result = Ok(());
         feasible_orbit(&tensor, cap, seed, b, |axis, x, raw| {
-            let previous = self.graph.nodes[0].edge(axis, x);
-            let Some(edge) = previous.or_else(|| self.connect(0, axis, x)) else {
-                // Storage for more hints is optional. Reconsider the parent
-                // using the verified directions that did fit.
-                self.schedule(0);
+            if self.links[parent].live == 0 || self.graph.nodes[parent].closed() {
+                return false;
+            }
+            let previous = self.graph.nodes[parent].edge(axis, x);
+            let Some(edge) = previous.or_else(|| self.connect(parent, axis, x)) else {
+                // Keep actual verified directions, never linear combinations
+                // as models. Only their span matters to cover selection.
+                let node = &mut self.graph.nodes[parent];
+                let rows = &mut node.blockers.get_or_insert_with(Default::default)[axis];
+                let mut basis = [0; 32];
+                for &v in rows.iter() {
+                    sudriter_cert::insert(&mut basis, v);
+                }
+                if sudriter_cert::insert(&mut basis, x) {
+                    *rows.iter_mut().find(|v| **v == 0).unwrap() = x;
+                    node.revision = node.revision.wrapping_add(1);
+                    if parent == 0 {
+                        self.graph.refresh_blocked(axis, self.root_basis[axis]);
+                    }
+                }
+                self.invalidate_direction(parent, axis, x);
+                self.schedule(parent);
                 // Later directions in this orbit may already have a
                 // reservation. Settling them can cancel many siblings.
                 return true;
@@ -40,6 +67,7 @@ impl Scheduler<'_> {
             }
             let node = &self.graph.nodes[edge.to];
             if let Phase::Witness(w, _) = &node.phase
+                && let Some(exchange) = exchange
                 && exchange.enabled()
                 && exchange.send(
                     self.device_base + edge.to,
@@ -55,28 +83,103 @@ impl Scheduler<'_> {
         result
     }
 
+    // Called after validating every saved tensor, edge and witness and
+    // before admitting any work. A saved cursor is only an enumeration hint.
+    pub(in crate::frontier) fn revalidate(&mut self) -> Result<()> {
+        let budget = Budget::new(usize::MAX, Duration::from_secs(u32::MAX as u64));
+        for id in 0..self.graph.nodes.len() {
+            if self.links[id].live == 0 {
+                continue;
+            }
+            let node = &self.graph.nodes[id];
+            if node.closed()
+                || node.cap == 0
+                || (!matches!(node.phase, Phase::Generate { .. })
+                    && !node.edges.iter().any(|e| !self.graph.nodes[e.to].closed()))
+            {
+                continue;
+            }
+            // A legacy Waiting or Revisit node may have lost its cursor.
+            // Keep a surviving cover's open prefix and all settled edges.
+            let unknown = self.links[id].cursor.is_none();
+            let mut basis = [[0; 32]; 3];
+            let anchors: Vec<_> = node
+                .edges
+                .iter()
+                .copied()
+                .filter(|e| {
+                    matches!(self.graph.nodes[e.to].phase, Phase::Witness(..))
+                        && sudriter_cert::insert(&mut basis[e.axis], e.x)
+                })
+                .collect();
+            if self.seed.is_some()
+                && let Some(seed) = self.projected(id)
+            {
+                self.seed_at(id, &seed, &budget, None)?;
+            }
+            for e in anchors {
+                let t = &self.graph.nodes[id].tensor;
+                let Phase::Witness(w, _) = &self.graph.nodes[e.to].phase else {
+                    unreachable!()
+                };
+                let mut raw = w.clone();
+                geometry::child(t, e.axis, e.x).1.restore(&mut raw);
+                let model = lifting::orbit_parent(t, e.axis, e.x, &raw)
+                    .context("invalid quotient section during cover audit")?;
+                self.seed_at(id, &model, &budget, None)?;
+            }
+            if unknown {
+                self.check_prefix(id);
+            }
+        }
+        Ok(())
+    }
+
+    // Older checkpoints can store a waiting parent without its former
+    // hyperplane. Retain open edges only on a currently usable cover.
+    fn check_prefix(&mut self, id: Id) {
+        let node = &self.graph.nodes[id];
+        if !node.edges.iter().any(|e| !self.graph.nodes[e.to].closed()) {
+            return;
+        }
+        let (cuts, feasible) = self.graph.masks(id);
+        if feasible.iter().all(Vec::is_empty) {
+            return;
+        }
+        let keep = geometry::choose_cover(&node.tensor, node.cap, &cuts, &feasible);
+        let stale = |e: &Edge| keep.is_none_or(|(a, h)| a != e.axis || parity(h, e.x) == 0);
+        if node
+            .edges
+            .iter()
+            .any(|e| stale(e) && !self.graph.nodes[e.to].closed())
+        {
+            self.discard_open(id, stale);
+            self.schedule(id);
+        }
+    }
+
     /// A model can arrive directly from a quotient worker without a useful
     /// incumbent at the root. Close the feasible input span under the group
     /// before the next admission. Linear maps of a basis suffice for the
     /// span, and each orbit still produces individual verified witnesses.
     pub(super) fn extend_inputs(&mut self, b: &Budget, exchange: &dyn Exchange) -> Result<()> {
-        let [a, b_rank, _] = self.graph.metrics.feasible_rank;
-        if self.transported == Some([a, b_rank]) {
+        let ranks = self.graph.metrics.feasible_rank;
+        if self.transported == Some(ranks) {
             return Ok(());
         }
         let root = &self.graph.nodes[0];
-        let full = root.tensor.dims[0] as u64;
-        if [a, b_rank] == [full; 2] {
+        let full = root.tensor.dims.map(|n| n as u64);
+        if ranks == full {
             self.transported = None;
             return Ok(());
         }
-        let mut basis = [[0; 32]; 2];
+        let mut basis = [[0; 32]; 3];
         let inputs: Vec<_> = root
             .edges
             .iter()
             .copied()
             .filter(|e| {
-                e.axis < 2
+                ranks[e.axis] < full[e.axis]
                     && self.graph.nodes[e.to].direction() == Direction::Feasible
                     && sudriter_cert::insert(&mut basis[e.axis], e.x)
             })
@@ -100,34 +203,44 @@ impl Scheduler<'_> {
                 break;
             }
             self.seed_orbit(&parent, b, exchange)?;
-            if self.graph.metrics.feasible_rank[..2] == [full; 2] {
+            if self.graph.metrics.feasible_rank == full {
                 break;
             }
         }
-        let [a, b_rank, _] = self.graph.metrics.feasible_rank;
-        self.transported = Some([a, b_rank]);
+        self.transported = Some(self.graph.metrics.feasible_rank);
         Ok(())
     }
 
     /// Retire pending work for a disproven cover. Keep every settled edge,
     /// including the blocker. Other parents can still use a shared sibling.
     pub(super) fn invalidate_cover(&mut self, parent: Id, witness: Edge) {
+        self.invalidate_direction(parent, witness.axis, witness.x);
+    }
+
+    fn invalidate_direction(&mut self, parent: Id, a: usize, x: u32) {
         let (axis, h) = match self.graph.nodes[parent].phase {
             Phase::Generate { axis, h, .. } => (axis, h),
             _ => match self.links[parent].cursor {
                 Some((axis, h, _)) => (axis, h),
+                None if self.links[parent].inherited_prefix => return self.check_prefix(parent),
                 None => return,
             },
         };
-        if witness.axis != axis || parity(h, witness.x) == 0 {
+        if a != axis || parity(h, x) == 0 {
             return;
         }
+        self.discard_open(parent, |e| e.axis == axis && parity(h, e.x) != 0);
+    }
+
+    fn discard_open(&mut self, parent: Id, stale: impl Fn(&Edge) -> bool) {
+        self.graph.metrics.invalidated_covers += 1;
+        self.graph.nodes[parent].revision = self.graph.nodes[parent].revision.wrapping_add(1);
         self.links[parent].cursor = None;
         self.graph.nodes[parent].phase = Phase::Revisit;
         let mut edges = std::mem::take(&mut self.graph.nodes[parent].edges);
         let before = edges.len();
         edges.retain(|e| {
-            if e.axis != axis || parity(h, e.x) == 0 || self.graph.nodes[e.to].closed() {
+            if !stale(e) || self.graph.nodes[e.to].closed() {
                 return true;
             }
             self.links[e.to]

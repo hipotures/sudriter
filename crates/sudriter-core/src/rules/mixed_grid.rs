@@ -196,7 +196,7 @@ impl Rule for MixedGrid {
                 grid.cells
                     .par_iter_mut()
                     .enumerate()
-                    .with_min_len(4)
+                    .with_min_len(if b.branch_stop.is_some() { m * n } else { 4 })
                     .for_each(|(i, cell)| {
                         if b.expired() {
                             return;

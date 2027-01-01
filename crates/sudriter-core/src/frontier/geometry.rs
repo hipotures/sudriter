@@ -62,6 +62,13 @@ fn wide_masks(n: usize, blocked: &[u32]) -> impl Iterator<Item = u32> {
     })
 }
 
+// A non-concise axis can run out of nonzero contractions even before
+// the feasible directions span the whole coordinate space.
+pub(super) fn blocked(t: &TensorF2, axis: usize, directions: &[u32]) -> bool {
+    wide_masks(t.dims[axis], directions)
+        .all(|h| t.contraction(axis, h).into_iter().all(|row| row == 0))
+}
+
 // With f(x) = -1 for excluded directions and a large positive penalty for
 // blocked ones, (Wf(0) - Wf(h))/2 equals the cost adjustment over h.x = 1.
 // The two sets may contain duplicates. A blocked direction always wins.

@@ -71,3 +71,45 @@ target/"$host"/instrument/sudriter bench tests/dense.json --cap 14 --rounds 2
 llvm-profdata merge -o target/pgo/training.profdata target/pgo/records
 RUSTFLAGS="-Cprofile-use=$PWD/target/pgo/training.profdata -Ctarget-cpu=native" cargo build --locked --release --target "$host" --bin sudriter
 ```
+
+## Parallel frontier and lock profile
+
+The Linux sampler in `tests/scaling.rs` records process CPU ticks and
+timestamped `ps -L` snapshots. Build it with
+`rustc --edition 2024 -O tests/scaling.rs -o target/sample`. For each
+arm use a fresh state directory, a distinct output prefix and the same
+input. Both arms use the release CUDA build with the GPU disabled.
+
+```sh
+export VISUALIS_SPOOL="$(visualis spool)"
+target/release/sudriter generate ss 4 --out /tmp/ss4-input.json
+SUDRITER_STATE_DIR="$PWD/runs/scale-A1" target/sample runs/scale-A1 20 \
+  target/release/sudriter solve /tmp/ss4-input.json --cap 24 \
+  --gpu off --threads 16 --pin physical --frontier-mib 1024 \
+  --session "Frontier scaling" --experiment "A1 · CPU baseline"
+```
+
+The baseline was d621e58. Each measurement used twelve proof workers
+and four walkers. The sampler reports all threads including management
+threads. For the proof column below, use snapshots with elapsed time
+below 20 seconds and count only the proof pool. In these recordings
+the pool followed the main thread and, on A, sixteen parked verifier
+threads. The WCHAN fraction measures observations, not time in a syscall.
+Rates use the 20-second search budget. The input and placement were fixed,
+while scheduling and walk randomness varied.
+
+| Arm | CPU cores | All futex observations | Proof futex observations | Expansions/s | Refutations/s |
+|---|---:|---:|---:|---:|---:|
+| A3 | 13.517 | 3014/4865 | 382/1668 | 3992.75 | 1850.45 |
+| B3 | 15.953 | 403/2584 | 0/1632 | 3435.55 | 2188.75 |
+| A4 | 13.682 | 2973/4830 | 355/1656 | 4318.10 | 2012.30 |
+| B4 | 15.955 | 406/2584 | 1/1632 | 3461.20 | 2180.20 |
+
+In a separate three-second baseline trace with 15 total workers,
+`strace -fk -e trace=futex` and symbolized stacks identified 110 mutex
+waits at `SyncWaker::notify`, 55 at `SyncWaker::register` and 154 at
+Rayon's `wake_specific_thread`. The completion queue now returns
+batches without the channel waker. The proof pool still uses Rayon for
+stealing. B averaged 13.10% more refutations and 17.02% fewer expansions
+per second in these two pairs. The baseline did not reproduce a sustained
+drop to 1.5 cores.

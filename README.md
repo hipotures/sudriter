@@ -55,9 +55,17 @@ cannot publish a final checkpoint. Run from the same directory or set
 `SUDRITER_STATE_DIR` to a shared local directory. Keep the same Visualis
 spool available.
 
-Before checkpointing, the solver removes unreachable branches and cancelled
-lifts in RAM. It retains shared premises, open search cursors and the edges
-needed to reconstruct a proof. Collection does not trigger a disk write.
+On resume the solver checks active covers against verified quotient models
+and symmetries inferred from the tensor. It drops obsolete open branches,
+keeps shared work, and retains verified models, refutations and their premises.
+Collection does not trigger a disk write.
+
+Three consecutive collections under pressure that evict nodes without
+advancing the retained proof or root counters pause this search strategy.
+The result is `UNKNOWN` with `rule=ReclaimStalled`. The checkpoint keeps
+this status. Increase `--frontier-mib` on resume to allow more work.
+New retained evidence can also clear the pause.
+
 Each checkpoint has a JSON manifest. New or changed frontier blocks go
 into one compressed `.sdb` file per segment. Unchanged blocks can refer to
 older packs. **Keep the packs together with the manifests** when moving or
@@ -159,7 +167,7 @@ sudriter rank mm10.json --time-limit 120 --warmup-secs 2 --witness best.json
 sudriter rank mm10.json --resume --time-limit 120
 ```
 
-If any mode exceeds 32 coordinates, the wide path uses native 128-bit CPU flips or CUDA walks on exact residual subspaces. Its proof methods are flattening and projected contraction capacity. Recursive quotient search uses the small-mode backend and requires an eligible cover axis of dimension 2 through 11. Use `generate::wide_mm` or `generate::wide_product` in Rust for the complete input range.
+If any mode exceeds 32 coordinates, the wide path uses native 128-bit CPU flips or CUDA walks on exact residual subspaces. Its proof methods are flattening and projected contraction capacity. Recursive quotient search uses the small-mode backend and can explore cover axes of dimension 2 through 32. The certificate format allows up to 1,024 children per direct cover. Use `generate::wide_mm` or `generate::wide_product` in Rust for the complete input range.
 
 | Generator | Coordinates |
 |---|---|

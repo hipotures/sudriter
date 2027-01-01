@@ -1,10 +1,54 @@
-//! Keep the live proof DAG and the immutable cache of refuted quotients.
+//! Keep the live proof DAG and the immutable cache of settled quotients.
 //! Only the coordinator runs this, with no outstanding CPU completions.
 use super::*;
 
 const DEAD: Id = usize::MAX;
+// Require three complete, destructive pressure windows after the baseline.
+const STALLED_WINDOWS: u64 = 3;
 
 impl Scheduler<'_> {
+    // Count net advances. An exclusion reattached to a regenerated parent
+    // increases the cumulative event counter even if no new cut survived.
+    fn proof_progress(&self) -> [u64; 4] {
+        let m = &self.graph.metrics;
+        [m.refuted, m.exclusions, m.root_settled, m.root_fibers]
+    }
+
+    fn observe_eviction(&mut self) {
+        let current = self.proof_progress();
+        let m = &mut self.graph.metrics;
+        let mut advanced = self.limit as u64 > m.reclaim_limit;
+        for (high, count) in m.reclaim_progress.iter_mut().zip(current) {
+            advanced |= count > *high;
+            *high = (*high).max(count);
+        }
+        m.reclaim_limit = self.limit as u64;
+        m.reclaim_streak = if advanced {
+            0
+        } else {
+            m.reclaim_streak.saturating_add(1)
+        };
+        m.reclaim_stalled = m.reclaim_streak >= STALLED_WINDOWS;
+    }
+
+    // Consult after applying any newly available seeds on restore. A larger
+    // budget or new evidence can unblock this strategy. No proof decision
+    // depends on the guard, which can only park unfinished work.
+    pub(super) fn reclaim_paused(&mut self) -> bool {
+        let m = &self.graph.metrics;
+        if m.reclaim_stalled
+            && (self.limit as u64 > m.reclaim_limit
+                || self
+                    .proof_progress()
+                    .into_iter()
+                    .zip(m.reclaim_progress)
+                    .any(|(count, high)| count > high))
+        {
+            self.observe_eviction();
+        }
+        self.graph.metrics.reclaim_stalled
+    }
+
     pub(super) fn device_node(&self, token: usize) -> Option<Id> {
         if token == 0 {
             return Some(0);
@@ -80,13 +124,15 @@ impl Scheduler<'_> {
         if self.graph.nodes.len() != map.len() {
             self.device_base += map.len();
         }
-        self.index.retain(|_, bucket| {
-            bucket.retain_mut(|id| {
-                *id = map[*id];
-                *id != DEAD
+        for shard in &mut self.index {
+            shard.retain(|_, bucket| {
+                bucket.retain_mut(|id| {
+                    *id = map[*id];
+                    *id != DEAD
+                });
+                !bucket.is_empty()
             });
-            !bucket.is_empty()
-        });
+        }
         let mut ids = map.iter();
         self.links.retain(|_| *ids.next().unwrap() != DEAD);
         self.ready.clear();
@@ -132,6 +178,8 @@ impl Scheduler<'_> {
 
     fn prune(&mut self) -> Vec<Id> {
         debug_assert!(!self.graph.nodes[0].closed());
+        let pressure = self.graph.metrics.memory_pending != 0
+            || self.graph.metrics.bytes as usize >= self.limit - self.limit / 8;
         self.obsolete_edges = 0;
         let g = &mut self.graph;
         let mut first_change = g.nodes.len();
@@ -166,12 +214,11 @@ impl Scheduler<'_> {
         let mut map = vec![DEAD; g.nodes.len()];
         mark(&g.nodes, &mut map, 0);
         // A model or shorter proof can cancel an entire ancestor branch.
-        // Its refutations still hold for their exact tensor and cap. Keep
-        // them and their recipe premises in the hash index for future hits.
-        // No detached refutation can exclude a parent direction until an
-        // actual quotient edge has been matched against that cached tensor.
+        // All settled results still hold for their exact tensor and cap.
+        // Keep both models and refutations in the index. Only an actual
+        // quotient edge can associate them with a parent direction.
         for (id, node) in g.nodes.iter().enumerate() {
-            if node.refuted() {
+            if node.closed() {
                 mark(&g.nodes, &mut map, id);
             }
         }
@@ -209,7 +256,7 @@ impl Scheduler<'_> {
         let m = &mut g.metrics;
         let before = m.bytes;
         let exclusions = m.exclusions;
-        let refutations = m.refuted;
+        let settled = (m.closed, m.refuted);
         m.closed = 0;
         m.refuted = 0;
         m.exclusions = 0;
@@ -224,7 +271,7 @@ impl Scheduler<'_> {
             m.bytes += (n.bytes() - cuts * Node::lift_reserve(n.cap.saturating_sub(1))) as u64;
         }
         m.open = next as u64 - m.closed;
-        debug_assert_eq!(m.refuted, refutations);
+        debug_assert_eq!((m.closed, m.refuted), settled);
         m.witnesses = m.closed - m.refuted;
         m.collections = m.collections.saturating_add(1);
         m.collected_nodes = m.collected_nodes.saturating_add((map.len() - next) as u64);
@@ -232,6 +279,9 @@ impl Scheduler<'_> {
             .collected_exclusions
             .saturating_add(exclusions - m.exclusions);
         m.reclaimed_bytes = m.reclaimed_bytes.saturating_add(before - m.bytes);
+        if pressure && next < map.len() {
+            self.observe_eviction();
+        }
         map
     }
 }
@@ -263,10 +313,14 @@ mod tests {
     }
 
     #[test]
-    fn detached_models_and_unresolved_nodes_are_not_cache_entries() {
+    fn detached_models_require_verification_and_open_orphans_are_rejected() {
         let parent = diagonal();
         let child = geometry::child(&parent, 0, 1).0;
-        for phase in [Phase::Fresh, Phase::Witness(child.terms(), Origin::Local)] {
+        for (phase, accepted) in [
+            (Phase::Fresh, false),
+            (Phase::Witness(vec![], Origin::Local), false),
+            (Phase::Witness(child.terms(), Origin::Local), true),
+        ] {
             let mut g = Snapshot::new(parent.clone(), 4);
             let mut orphan = Node::new(child.clone(), 3);
             orphan.phase = phase;
@@ -277,8 +331,73 @@ mod tests {
             g.metrics.max_depth = 1;
             g.metrics.bytes += orphan.bytes() as u64;
             g.nodes.push(orphan);
-            assert!(g.validate(&parent, 4, LIMIT).is_err());
+            assert_eq!(g.validate(&parent, 4, LIMIT).is_ok(), accepted);
         }
+    }
+
+    #[test]
+    fn destructive_windows_park_a_stalled_strategy_across_restore() {
+        let mut s = scheduler(5);
+        let model = s.connect(0, 0, 1).unwrap();
+        let terms = s.graph.nodes[model.to].tensor.terms();
+        s.candidate(model.to, terms, Origin::Local).unwrap();
+        let masks = s.graph.masks(0);
+        for window in 0..=STALLED_WINDOWS {
+            // Simulate re-admission of the same unsuccessful open branch.
+            // Its blocker is already verified and contributes no new evidence.
+            s.connect(0, 0, 3).unwrap();
+            s.graph.nodes[0].phase = Phase::Generate {
+                axis: 0,
+                h: 1,
+                next: 1,
+            };
+            s.invalidate_cover(0, model);
+            s.postpone(0, LIMIT);
+            s.graph.metrics.expanded += 1;
+            s.graph.metrics.cumulative_exclusions += 1;
+            s.collect();
+            assert_eq!(s.graph.metrics.reclaim_streak, window);
+            assert_eq!(s.reclaim_paused(), window == STALLED_WINDOWS);
+            assert_eq!(s.graph.masks(0), masks);
+            assert_eq!(s.graph.nodes.len(), 2);
+            s.schedule(0);
+        }
+        let g = s.into_checkpoint();
+        g.validate(&diagonal(), 5, LIMIT).unwrap();
+        let saved = serde_json::to_vec(&g).unwrap();
+        let mut s = Scheduler::new(serde_json::from_slice(&saved).unwrap(), LIMIT, None);
+        assert!(s.reclaim_paused());
+        assert!(!s.graph.nodes[0].closed());
+        assert_eq!(s.graph.metrics.exclusions, 0);
+        s.limit *= 2;
+        assert!(!s.reclaim_paused());
+        assert_eq!(s.graph.metrics.reclaim_streak, 0);
+    }
+
+    #[test]
+    fn retained_progress_resets_stall_but_replacing_lost_exclusions_does_not() {
+        let mut s = scheduler(5);
+        s.observe_eviction();
+        for i in 0..4 {
+            for _ in 0..STALLED_WINDOWS {
+                s.observe_eviction();
+            }
+            assert!(s.reclaim_paused());
+            let m = &mut s.graph.metrics;
+            match i {
+                0 => m.refuted += 1,
+                1 => m.exclusions += 1,
+                2 => m.root_settled += 1,
+                _ => m.root_fibers += 1,
+            }
+            assert!(!s.reclaim_paused());
+            assert_eq!(s.graph.metrics.reclaim_streak, 0);
+        }
+        s.graph.metrics.exclusions -= 1;
+        s.observe_eviction();
+        s.graph.metrics.exclusions += 1;
+        s.observe_eviction();
+        assert_eq!(s.graph.metrics.reclaim_streak, 2);
     }
 
     #[test]
@@ -436,11 +555,12 @@ mod tests {
     fn collection_wakes_generator_remaps_lifts_and_rejects_stale_device_ids() {
         let mut s = scheduler(5);
         let p = s.connect(0, 0, 1).unwrap().to;
-        let dead = s.connect(p, 0, 1).unwrap().to;
-        assert_eq!(s.connect(p, 0, 2).unwrap().to, dead);
+        let cached = s.connect(p, 0, 1).unwrap().to;
+        assert_eq!(s.connect(p, 0, 2).unwrap().to, cached);
+        let dead = s.connect(p, 0, 3).unwrap().to;
         let live = s.connect(0, 0, 3).unwrap().to;
         assert!(dead < live);
-        for id in [dead, p] {
+        for id in [cached, p] {
             s.candidate(id, s.graph.nodes[id].tensor.terms(), Origin::Local)
                 .unwrap();
         }
@@ -453,23 +573,25 @@ mod tests {
         let limit = s.graph.metrics.bytes as usize;
         let mut s = Scheduler::new(s.graph, limit, None);
         assert!(s.connect(live, 0, 1).is_none());
-        s.sweep = Some(2..4);
-        s.trials = Some(3..4);
+        s.sweep = Some(2..5);
+        s.trials = Some(3..5);
         assert!(s.collection_due());
         s.collect();
         assert_eq!(s.graph.metrics.collected_nodes, 1);
         assert_eq!(s.graph.metrics.memory_pending, 0);
         assert_eq!(s.graph.lifts.len(), 1);
         assert_eq!(s.graph.lifts[0].parent, 0);
-        assert_eq!(s.sweep, Some(2..3));
-        assert_eq!(s.trials, Some(2..3));
+        assert_eq!(s.sweep, Some(2..4));
+        assert_eq!(s.trials, Some(3..4));
         assert_eq!(s.device_node(dead), None);
         assert_eq!(s.device_node(0), Some(0));
         assert_eq!(s.device_node(s.device_base + 2), Some(2));
-        assert!(s.links[2].queued.is_some());
-        assert_eq!(s.graph.nodes[0].edge(0, 3).unwrap().to, 2);
+        assert!(s.graph.nodes[cached].closed());
+        assert!(s.links[cached].parents.is_empty());
+        assert!(s.links[3].queued.is_some());
+        assert_eq!(s.graph.nodes[0].edge(0, 3).unwrap().to, 3);
         s.graph.validate(&diagonal(), 5, s.limit).unwrap();
-        assert!(s.connect(2, 0, 1).is_some());
+        assert!(s.connect(3, 0, 1).is_some());
         s.graph.validate(&diagonal(), 5, s.limit).unwrap();
     }
 

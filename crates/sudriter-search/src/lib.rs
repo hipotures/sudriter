@@ -508,6 +508,9 @@ impl Race<'_> {
             } else {
                 Ok(())
             };
+            if self.activity.frontier.metrics().reclaim_stalled {
+                stop.store(true, Release);
+            }
             if let Some(worker) = handle {
                 worker
                     .join()

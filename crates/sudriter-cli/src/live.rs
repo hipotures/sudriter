@@ -342,6 +342,10 @@ impl Live {
             "SAT" => format!("Verified decomposition meets {target}"),
             "UNSAT" | "VERIFIED" => format!("Certified · {target} impossible"),
             "TIME LIMIT" => format!("Time limit · {target} unresolved"),
+            "UNKNOWN" if tree.reclaim_stalled => format!(
+                "Frontier paused · {} collections without proof progress · {target} unresolved",
+                tree.reclaim_streak
+            ),
             "UNKNOWN" => format!("Search ended · {target} unresolved"),
             "STOPPED" => format!("Stopped · {target} unresolved"),
             "FAILED" => "Run failed".to_string(),
@@ -376,8 +380,19 @@ impl Live {
         } else {
             String::new()
         };
+        let blocked: String = tree
+            .blocked_axes
+            .iter()
+            .zip(['A', 'B', 'C'])
+            .filter_map(|(hit, label)| hit.then_some(label))
+            .collect();
+        let coverage = if blocked.is_empty() {
+            String::new()
+        } else {
+            format!(" · Covers blocked on {blocked}")
+        };
         format!(
-            "{} · {range} · {detail}{}{reclaimed}",
+            "{} · {range} · {detail}{coverage}{}{reclaimed}",
             self.problem,
             memory_indicator(tree)
         )

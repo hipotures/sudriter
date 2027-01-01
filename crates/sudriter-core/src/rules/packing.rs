@@ -68,6 +68,9 @@ fn spectrum(t: &TensorF2, axis: usize, b: &Budget, pairs: bool) -> Option<Spectr
     };
     if masks <= block {
         scan(0)
+    } else if b.branch_stop.is_some() {
+        // Outer work stealing already balances independent descendants.
+        (0..masks / block).try_fold(Spectrum::empty(), |a, part| Some(a.merge(scan(part)?)))
     } else {
         (0..masks / block)
             .into_par_iter()

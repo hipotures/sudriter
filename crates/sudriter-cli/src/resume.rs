@@ -518,8 +518,19 @@ impl History {
             "Restoring frontier at cap {target} with {} threads",
             rayon::current_num_threads()
         );
+        let seed = parent
+            .model
+            .iter()
+            .map(|w| {
+                Ok([
+                    u32::try_from(w[0])?,
+                    u32::try_from(w[1])?,
+                    u32::try_from(w[2])?,
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
         state
-            .restore(snapshot, &input, target)
+            .restore_with_seed(snapshot, &input, target, Some(&seed))
             .context("invalid checkpoint frontier")?;
         let m = state.metrics();
         eprintln!(

@@ -1,63 +1,265 @@
-//! Construct quotient witnesses by transporting a checked root decomposition.
-//! Each witness blocks its direction for a cover refutation. It gives no
-//! exclusion and need not lift to a decomposition at the parent cap.
+//! A verified quotient model blocks a cover but need not lift at its parent.
+//! Infer candidate linear symmetries from contraction spaces, then check the
+//! action on every tensor entry. Missing a symmetry only costs a search hint.
 
-use crate::{Budget, TensorF2, Term, generate, ones};
+use crate::{Budget, TensorF2, Term, ones, rank};
 use sudriter_cert::{image, insert, quotient_map};
 
-/// Upper-triangle coordinates in the same order as generate::ss.
-fn entry(n: usize, i: usize, j: usize) -> u32 {
-    let (a, b) = (i.min(j), i.max(j));
-    1 << (a * n + b - a * (a + 1) / 2)
-}
-
-/// Pull a linear functional back through A -> P A P^T, P = I + E_ij.
-/// On the diagonal, the two copies of A_ij cancel over F2.
-fn pull(n: usize, i: usize, j: usize, x: u32) -> u32 {
-    let mut y = x;
-    for k in 0..n {
-        if x & entry(n, i, k) != 0 {
-            y ^= entry(n, j, if k == i { j } else { k });
+/// Fit a linear map to a spanning set of (input, output) pairs. Return
+/// the images of the coordinate vectors, rejecting inconsistent pairs.
+fn fit(n: usize, pairs: impl IntoIterator<Item = (u32, u32)>) -> Option<Vec<u32>> {
+    let mut pivots = [(0, 0); 32];
+    for (mut x, mut y) in pairs {
+        loop {
+            if x == 0 {
+                if y != 0 {
+                    return None;
+                }
+                break;
+            }
+            let p = &mut pivots[x.trailing_zeros() as usize];
+            if p.0 == 0 {
+                *p = (x, y);
+                break;
+            }
+            x ^= p.0;
+            y ^= p.1;
         }
     }
-    y
+    let mut columns = vec![0; n];
+    for i in (0..n).rev() {
+        let (x, y) = pivots[i];
+        if x == 0 {
+            return None;
+        }
+        columns[i] = ones(x & (x - 1)).fold(y, |acc, j| acc ^ columns[j]);
+    }
+    Some(columns)
 }
 
-// Elementary additions generate GL(n,2). All these generators are
-// involutions, so a depth-first traversal needs only one mutable model.
-#[derive(Clone, Copy)]
-enum Generator {
-    Add(usize, usize),
-    Swap,
+fn units(n: usize) -> Vec<u32> {
+    (0..n).map(|i| 1 << i).collect()
+}
+
+#[derive(PartialEq)]
+struct Generator {
+    to: [usize; 3],
+    rows: [Vec<u32>; 3],
 }
 
 impl Generator {
-    fn factor(self, n: usize, axis: usize, x: u32) -> (usize, u32) {
-        match self {
-            Self::Swap if axis < 2 => (1 - axis, x),
-            Self::Swap => (2, ones(x).fold(0, |v, k| v | 1 << (k % n * n + k / n))),
-            Self::Add(i, j) if axis == 0 => (0, pull(n, i, j, x)),
-            Self::Add(i, j) if axis == 1 => (1, pull(n, j, i, x)),
-            Self::Add(i, j) => {
-                // P^-1 C P. First add row j to i, then column i to j.
-                let row = (1u32 << n) - 1;
-                let column = ((1u32 << (n * n)) - 1) / row;
-                let y = x ^ (((x >> (j * n)) & row) << (i * n));
-                (2, y ^ (((y >> i) & column) << j))
-            }
-        }
+    fn factor(&self, axis: usize, x: u32) -> (usize, u32) {
+        (self.to[axis], image(&self.rows[axis], x))
     }
 
-    fn transport(self, n: usize, terms: &mut [Term]) {
-        // (P A P^T)(P^-T B P^-1) = P(AB)P^-1 and BA = (AB)^T.
+    fn transport(&self, terms: &mut [Term]) {
         for term in terms {
-            let previous = *term;
-            for (axis, x) in previous.into_iter().enumerate() {
-                let (a, y) = self.factor(n, axis, x);
+            for (axis, x) in (*term).into_iter().enumerate() {
+                let (a, y) = self.factor(axis, x);
                 term[a] = y;
             }
         }
     }
+
+    // The DFS uses each generator as its own inverse. Check this on bases
+    // and independently verify the full transformed multiplication table.
+    fn valid(&self, t: &TensorF2) -> bool {
+        for (axis, &n) in t.dims.iter().enumerate() {
+            for x in units(n) {
+                let (a, y) = self.factor(axis, x);
+                if self.factor(a, y) != (axis, x) {
+                    return false;
+                }
+            }
+        }
+        let mut terms = t.terms();
+        self.transport(&mut terms);
+        t.verified(&terms)
+    }
+}
+
+struct Point {
+    mask: u32,
+    space: Vec<u32>,
+}
+
+// Infer involutions on contraction labels. Independent low-rank row spaces
+// give anchors. If a pair spans exactly one further low-rank space, that
+// third point must follow the pair under any automorphism of the incidence
+// structure. Substitute one anchor by a third point and propagate through
+// all pairs to determine a candidate linear map on the original labels.
+fn candidates(t: &TensorF2, a: usize, budget: &Budget) -> Vec<Vec<u32>> {
+    // Limit discovery work, never the number of coordinates verified.
+    const PROBES: usize = 2048;
+    const POINTS: usize = 64;
+    let n = t.dims[a];
+    let mut result = vec![units(n)];
+    let mut points = Vec::new();
+    let mut best = usize::MAX;
+    let end = (1u64 << n).min(PROBES as u64);
+    for mask in units(n)
+        .into_iter()
+        .chain((1..end as u32).filter(|x| !x.is_power_of_two()))
+    {
+        if budget.expired() {
+            return result;
+        }
+        let mut basis = [0; 32];
+        let r = t
+            .contraction(a, mask)
+            .into_iter()
+            .filter(|&x| insert(&mut basis, x))
+            .count();
+        if r == 0 || r > best || 2 * r > t.dims[2] {
+            continue;
+        }
+        if r < best {
+            points.clear();
+            best = r;
+        }
+        if points.len() < POINTS {
+            points.push(Point {
+                mask,
+                space: basis.into_iter().filter(|&x| x != 0).collect(),
+            });
+        }
+    }
+    if rank(points.iter().map(|p| p.mask)) < n {
+        return result;
+    }
+    let mut span = [0; 32];
+    let mut anchors = Vec::new();
+    for (i, p) in points.iter().enumerate() {
+        let mut next = span;
+        if p.space.iter().all(|&x| insert(&mut next, x)) {
+            anchors.push(i);
+            span = next;
+        }
+    }
+    if anchors.len() == n {
+        // The labels already form a basis. Adjacent exchanges generate
+        // all permutations when they extend to tensor automorphisms.
+        for pair in anchors.windows(2) {
+            if let Some(rows) = fit(
+                n,
+                anchors.iter().map(|&i| {
+                    let j = if i == pair[0] {
+                        pair[1]
+                    } else if i == pair[1] {
+                        pair[0]
+                    } else {
+                        i
+                    };
+                    (points[i].mask, points[j].mask)
+                }),
+            ) {
+                result.push(rows);
+            }
+        }
+        return result;
+    }
+    if anchors.len() * (anchors.len() + 1) / 2 < n {
+        return result;
+    }
+    let mut joins = vec![vec![None; points.len()]; points.len()];
+    for (i, p) in points.iter().enumerate() {
+        if budget.expired() {
+            return result;
+        }
+        for (j, q) in points[..i].iter().enumerate() {
+            let mut span = [0; 32];
+            if !p
+                .space
+                .iter()
+                .chain(&q.space)
+                .all(|&x| insert(&mut span, x))
+            {
+                continue;
+            }
+            let mut third = points.iter().enumerate().filter(|(k, r)| {
+                let mut tmp = span;
+                *k != i && *k != j && r.space.iter().all(|&x| !insert(&mut tmp, x))
+            });
+            if let Some((k, _)) = third.next()
+                && third.next().is_none()
+            {
+                joins[i][j] = Some(k);
+                joins[j][i] = Some(k);
+            }
+        }
+    }
+    let labels = |base: &[usize]| {
+        let mut labels: Vec<_> = base.iter().map(|&i| points[i].mask).collect();
+        for (k, &i) in base.iter().enumerate() {
+            for &j in &base[..k] {
+                labels.push(joins[i][j].map_or(0, |p| points[p].mask));
+            }
+        }
+        labels
+    };
+    let before = labels(&anchors);
+    for (k, &i) in anchors.iter().enumerate() {
+        // The two contraction bases may have been chosen independently.
+        // Allow a third point from any incident line, even when its other
+        // endpoint is not itself a selected anchor.
+        for &replacement in joins[i].iter().flatten() {
+            if anchors.contains(&replacement) {
+                continue;
+            }
+            let mut after = anchors.clone();
+            after[k] = replacement;
+            // A map on contraction labels acts by its transpose on terms.
+            if let Some(rows) = fit(n, before.iter().copied().zip(labels(&after)))
+                && rank(rows.iter().copied()) == n
+            {
+                result.push(rows);
+            }
+        }
+    }
+    result
+}
+
+fn generators(t: &TensorF2, budget: &Budget) -> Vec<Generator> {
+    let mut result = Vec::new();
+    for c in 0..3 {
+        let [a, b] = [(c + 1) % 3, (c + 2) % 3];
+        let u = t.permute([a, b, c]);
+        let [m, n, d] = u.dims;
+        let mut try_pair = |v: &TensorF2, left: &[u32], right: &[u32], swap: bool| {
+            // Complete the action on the third mode by linearity.
+            let Some(columns) = fit(d, v.bits.iter().copied().zip(u.bits.iter().copied())) else {
+                return;
+            };
+            let mut rows: [Vec<u32>; 3] = Default::default();
+            rows[a] = left.to_vec();
+            rows[b] = right.to_vec();
+            rows[c] = units(d).into_iter().map(|x| image(&columns, x)).collect();
+            let mut to = [0, 1, 2];
+            if swap {
+                to.swap(a, b);
+            }
+            let g = Generator { to, rows };
+            if g.valid(t) && !result.contains(&g) {
+                result.push(g);
+            }
+        };
+        if m == n {
+            try_pair(&u.permute([1, 0, 2]), &units(m), &units(n), true);
+        }
+        let rights = candidates(&u, 1, budget);
+        for (i, left) in candidates(&u, 0, budget).iter().enumerate() {
+            if budget.expired() {
+                return result;
+            }
+            let v = u.map(0, left);
+            for (j, right) in rights.iter().enumerate() {
+                if i + j != 0 {
+                    try_pair(&v.map(1, right), left, right, false);
+                }
+            }
+        }
+    }
+    result
 }
 
 struct Frame {
@@ -84,15 +286,9 @@ impl Frame {
     }
 }
 
-pub(super) fn symmetric_order(t: &TensorF2) -> Option<usize> {
-    let n = t.dims[2].isqrt();
-    (n >= 2 && n * n == t.dims[2] && generate::ss(n).ok().as_ref() == Some(t)).then_some(n)
-}
-
-/// Seed canonical symmetric products using the full input orbits and an
-/// independent spanning subset of the output orbits. Each emitted witness
-/// is in raw quotient coordinates and has at most cap - 1 terms.
-/// A false callback or cancellation stops the traversal immediately.
+/// Project verified seeds on each eligible direction. Follow all discovered
+/// symmetries, even if they exchange modes. The identity works on every tensor.
+/// Each callback receives a verified witness in raw quotient coordinates.
 pub fn feasible_orbit(
     t: &TensorF2,
     cap: usize,
@@ -100,39 +296,30 @@ pub fn feasible_orbit(
     budget: &Budget,
     mut emit: impl FnMut(usize, u32, Vec<Term>) -> bool,
 ) {
-    if cap == 0 || budget.expired() || t.validate().is_err() {
+    if cap == 0 || budget.expired() || t.validate().is_err() || !t.verified(seed) {
         return;
     }
-    let Some(n) = symmetric_order(t) else {
-        return;
-    };
-    if !t.verified(seed) {
-        return;
-    }
-    let mut generators = vec![Generator::Swap];
-    for i in 0..n {
-        for j in 0..n {
-            if i != j {
-                generators.push(Generator::Add(i, j));
-            }
-        }
-    }
-    // Narrow symmetric inputs have at most 15 coordinates. The output
-    // orbit can be much larger, so close its span under the generators.
-    // Images of dependent directions are in the span of the basis images.
-    // The same hyperplanes are blocked by this basis.
-    let mut inputs = [vec![false; 1 << t.dims[0]], vec![false; 1 << t.dims[1]]];
-    let mut output = [0; 32];
+    let actions = std::cell::OnceCell::new();
+    // Bound the DFS on large orbits by retaining a spanning subset. Images
+    // of dependent directions lie in the span of the basis images. This
+    // blocks exactly the same hyperplanes as the entire orbit.
+    let mut basis = [[0; 32]; 3];
+    let mut seen: [std::collections::HashSet<u32>; 3] = Default::default();
     let mut discover = |axis: usize, x: u32| {
-        if axis == 2 {
-            insert(&mut output, x)
+        let independent = insert(&mut basis[axis], x);
+        let widest = t.dims.iter().filter(|&&d| d >= t.dims[axis]).count() == 1;
+        if widest || seen[axis].len() >= 1024 {
+            independent
         } else {
-            !std::mem::replace(&mut inputs[axis][x as usize], true)
+            seen[axis].insert(x)
         }
     };
     let mut stack = Vec::new();
     let mut model = seed.to_vec();
     for axis in 0..3 {
+        if t.dims[axis] < 2 {
+            continue;
+        }
         if budget.expired() {
             return;
         }
@@ -158,17 +345,18 @@ pub fn feasible_orbit(
                         return;
                     }
                 }
-                if let Some(&g) = generators.get(frame.next) {
+                let generators = actions.get_or_init(|| generators(t, budget));
+                if let Some(g) = generators.get(frame.next) {
                     frame.next += 1;
-                    let (axis, x) = g.factor(n, frame.axis, frame.x);
+                    let (axis, x) = g.factor(frame.axis, frame.x);
                     if discover(axis, x) {
-                        g.transport(n, &mut model);
+                        g.transport(&mut model);
                         stack.push(Frame { axis, x, next: 0 });
                     }
                 } else {
                     stack.pop();
                     if let Some(parent) = stack.last() {
-                        generators[parent.next - 1].transport(n, &mut model);
+                        generators[parent.next - 1].transport(&mut model);
                     }
                 }
             }
@@ -179,7 +367,7 @@ pub fn feasible_orbit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parity, rank};
+    use crate::{generate, parity, rank};
     use std::{collections::BTreeSet, time::Duration};
 
     fn seed() -> Vec<Term> {
@@ -215,20 +403,47 @@ mod tests {
             let t = generate::ss(n).unwrap();
             let original = t.terms();
             let mut model = original.clone();
-            for i in 0..n {
-                for j in 0..n {
-                    let g = if i == j {
-                        Generator::Swap
-                    } else {
-                        Generator::Add(i, j)
-                    };
-                    g.transport(n, &mut model);
-                    assert!(t.verified(&model));
-                    g.transport(n, &mut model);
-                    assert_eq!(model, original);
-                }
+            let actions = generators(&t, &budget());
+            assert!(!actions.is_empty());
+            for g in actions {
+                g.transport(&mut model);
+                assert!(t.verified(&model));
+                g.transport(&mut model);
+                assert_eq!(model, original);
             }
         }
+    }
+
+    #[test]
+    fn arbitrary_axes_and_noncanonical_bases() {
+        let t = generate::ss(3).unwrap();
+        let (t, _, _) = generate::dense(t, 57).unwrap();
+        let t = t.permute([2, 0, 1]);
+        let actions = generators(&t, &budget());
+        assert!(actions.len() > 1);
+        for g in actions {
+            assert!(g.valid(&t));
+        }
+    }
+
+    #[test]
+    fn generic_coordinate_permutations_and_direct_projections() {
+        let mut t = TensorF2::zero([3; 3]);
+        for x in units(3) {
+            t.add([x, x, x]);
+        }
+        let mut seed = t.terms();
+        // Keep two extra copies of a direction so only its quotient
+        // immediately fits the child cap. The others require transport.
+        seed.extend([[1, 1, 1]; 2]);
+        let mut masks = [0; 3];
+        feasible_orbit(&t, 3, &seed, &budget(), |a, x, w| {
+            assert_eq!(w.len(), 2);
+            assert!(t.quotient(a, x).verified(&w));
+            masks[a] |= x;
+            true
+        });
+        assert_eq!(masks, [7; 3]);
     }
 
     #[test]
@@ -249,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_lookalikes_bad_models_and_insufficient_drops_and_honor_cancellation() {
+    fn verify_altered_inputs_and_reject_bad_models_or_insufficient_drops() {
         let t = generate::ss(4).unwrap();
         let mut seed = seed();
         let mut altered = t.clone();
@@ -266,6 +481,12 @@ mod tests {
         seed.push([1; 3]);
         assert!(altered.verified(&seed));
         feasible_orbit(&t, 32, &seed, &budget(), fail);
-        feasible_orbit(&altered, 32, &seed, &budget(), fail);
+        let mut direct = false;
+        feasible_orbit(&altered, 32, &seed, &budget(), |a, x, w| {
+            assert!(altered.quotient(a, x).verified(&w));
+            direct |= a == 0 && x == 108;
+            true
+        });
+        assert!(direct);
     }
 }

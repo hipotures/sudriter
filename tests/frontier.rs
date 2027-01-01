@@ -140,7 +140,15 @@ fn gate_1b_matrix_descent() {
 }
 
 fn diagnostics(tensor: TensorF2, name: &str, cap: &str, check_overlap: bool) {
-    let out = run(&fixture(&tensor), "solve", name, 15, &["--cap", cap]);
+    // Keep the full overlap interval independent of the pressure guard.
+    // The tight-memory gate below exercises early termination separately.
+    let out = run(
+        &fixture(&tensor),
+        "solve",
+        name,
+        15,
+        &["--cap", cap, "--frontier-mib", "4096"],
+    );
     let front = &out["frontier"];
     println!("{name} frontier={front}");
     assert_eq!(
@@ -260,6 +268,31 @@ fn gate_3b_matrix_frontier() {
         "22",
         false,
     );
+}
+
+#[test]
+#[ignore = "requires an idle CUDA device"]
+fn stalled_frontier_stops_and_checkpoints_before_deadline() {
+    let _guard = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = fixture(&generate::ss(4).unwrap());
+    let out = run(
+        &dir,
+        "solve",
+        "Test · CUDA proof stall under memory pressure",
+        10,
+        &["--cap", "31", "--frontier-mib", "64"],
+    );
+    let tree = &out["frontier"];
+    println!("guard at {} ms, frontier={tree}", out["wall_ms"]);
+    assert_eq!(out["verdict"], "UNKNOWN");
+    assert_eq!(out["rule"], "ReclaimStalled");
+    assert!(out["wall_ms"].as_f64().unwrap() < 10_000.);
+    assert_eq!(tree["reclaim_stalled"], true);
+    assert_eq!(tree["idle"], true);
+    assert!(count(tree, "reclaim_streak") >= 3);
+    assert!(count(tree, "collected_nodes") > 0);
+    assert!(count(tree, "open") > 0);
+    assert!(dir.join(out["checkpoint"].as_str().unwrap()).is_file());
 }
 
 #[test]

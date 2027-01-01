@@ -184,6 +184,11 @@ impl Rule for TightCover {
             b.stats.planned.fetch_add(total, Relaxed);
             let children: Option<Vec<_>> = directions(n, h)
                 .into_par_iter()
+                .with_min_len(if b.branch_stop.is_some() {
+                    total as usize
+                } else {
+                    1
+                })
                 .map(|y| {
                     let mut cell = NodeState::new(q.quotient(1, y), r - 2);
                     let result = leaf(&mut cell, &small);

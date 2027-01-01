@@ -202,7 +202,6 @@ struct Problem {
     backend: Box<dyn ConstructiveBackend>,
     walk_workers: usize,
     pool: rayon::ThreadPool,
-    check: rayon::ThreadPool,
     cpus: Arc<Vec<usize>>,
     live: Mutex<Live>,
     control: Control,
@@ -302,8 +301,7 @@ impl Problem {
     fn verify(&self, r: usize, bytes: &[u8]) -> Result<String> {
         self.stage("VERIFY", Some(r), "check")?;
         let start = Instant::now();
-        let (p, raw) = self
-            .check
+        let (p, raw) = pool(self.opt.threads as usize, &self.cpus)?
             .install(|| sudriter_cert::verify_input(&self.t, r, bytes))?;
         let mut l = self.lock();
         l.verify = Some(ms(start));
@@ -390,6 +388,11 @@ impl Problem {
     fn inconclusive(&self, cap: usize, rank_mode: bool, best: &[wide::Term]) -> Result<Value> {
         let rule = if self.control.interrupted.load(Relaxed) {
             "Interrupted"
+        } else if self.lock().activity.frontier.metrics().reclaim_stalled {
+            eprintln!(
+                "Frontier paused after repeated collections without proof progress. Increase --frontier-mib or supply a better seed."
+            );
+            "ReclaimStalled"
         } else {
             ensure!(Instant::now() >= self.until, "premature end of search");
             "TimeLimit"
@@ -520,7 +523,10 @@ impl Problem {
                     if best.len() <= r {
                         continue;
                     }
-                    if self.control.interrupted.load(Relaxed) || Instant::now() >= self.until {
+                    if activity.frontier.metrics().reclaim_stalled
+                        || self.control.interrupted.load(Relaxed)
+                        || Instant::now() >= self.until
+                    {
                         return self.inconclusive(r, direct.is_none(), &best);
                     }
                     // OPEN is local to this pass. Keep the experiment alive.
@@ -726,6 +732,9 @@ fn main() -> Result<()> {
     } else {
         warm
     };
+    // The full-size verifier is needed only during restore or after the
+    // search. Do not retain a second parked worker pool during the race.
+    drop(verifier);
     let title = history.as_ref().map_or(title.as_str(), |h| h.name.as_str());
     let control = Control::install()?;
     let backend: Box<dyn ConstructiveBackend> = if rounds > 0 {
@@ -763,7 +772,6 @@ fn main() -> Result<()> {
         backend,
         walk_workers,
         pool,
-        check: verifier,
         cpus: Arc::new(cpus),
         control,
         live: Mutex::new(live),
@@ -825,8 +833,7 @@ fn main() -> Result<()> {
         };
     }
     if let (Some(h), Ok(out)) = (&history, &mut result) {
-        p.check
-            .install(|| h.finish(&mut p.lock(), p.opt.time_limit, out))?;
+        self::pool(n, &p.cpus)?.install(|| h.finish(&mut p.lock(), p.opt.time_limit, out))?;
     }
     let stopped = p.control.finish(&p.lock().summary())?;
     p.lock().publish(

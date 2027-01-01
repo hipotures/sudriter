@@ -26,6 +26,18 @@ use std::time::Instant;
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Metrics {
     pub idle: bool,
+    #[serde(default)]
+    pub reclaim_progress: [u64; 4],
+    #[serde(default)]
+    pub reclaim_streak: u64,
+    #[serde(default)]
+    pub reclaim_limit: u64,
+    #[serde(default)]
+    pub reclaim_stalled: bool,
+    #[serde(default)]
+    pub invalidated_covers: u64,
+    #[serde(default)]
+    pub blocked_axes: [bool; 3],
     /// Edges with verified models or refutations, including shared children.
     #[serde(default)]
     pub root_settled: u64,
@@ -178,7 +190,18 @@ impl FrontierState {
         *self.saved.lock().unwrap() = None;
         *self.progress.lock().unwrap() = Default::default();
     }
-    pub fn restore(&self, mut saved: Snapshot, t: &TensorF2, cap: usize) -> Result<()> {
+    pub fn restore(&self, saved: Snapshot, t: &TensorF2, cap: usize) -> Result<()> {
+        self.restore_with_seed(saved, t, cap, None)
+    }
+
+    pub fn restore_with_seed(
+        &self,
+        mut saved: Snapshot,
+        t: &TensorF2,
+        cap: usize,
+        seed: Option<&[Term]>,
+    ) -> Result<()> {
+        ensure!(seed.is_none_or(|w| t.verified(w)), "invalid frontier seed");
         let limit = self.limit.load(Relaxed);
         let refuted = saved.validate(t, cap, limit)?;
         saved.upgrade(limit)?;
@@ -194,6 +217,9 @@ impl FrontierState {
         m.restored = m.open + m.closed;
         m.restored_closed = m.closed;
         m.restored_exclusions = m.exclusions;
+        let mut engine = scheduler::Scheduler::new(saved, limit, seed);
+        engine.revalidate()?;
+        let saved = engine.into_checkpoint();
         self.publish(&saved);
         *self.saved.lock().unwrap() = Some(saved);
         Ok(())

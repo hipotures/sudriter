@@ -10,6 +10,7 @@ serde.workspace = true
 anyhow.workspace = true
 sudriter-cert.workspace = true
 rayon.workspace = true
+crossbeam-queue = "0.3"
 libc.workspace = true
 bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
 sha2.workspace = true
