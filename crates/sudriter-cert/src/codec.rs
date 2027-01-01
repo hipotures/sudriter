@@ -106,6 +106,7 @@ impl<W: Write> Output<W> {
             Step::PuncturedCode(a) => self.put(&[19, *a])?,
             Step::MixedDistancePacking(a) => self.put(&[20, *a])?,
             Step::BasisPricing(a, n) => self.put(&[21, *a, *n])?,
+            Step::SubcodeSpectrum(a, n) => self.put(&[22, *a, *n])?,
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -299,6 +300,7 @@ impl<'a> Input<'a> {
             19 => Step::PuncturedCode(self.byte()?),
             20 => Step::MixedDistancePacking(self.byte()?),
             21 => Step::BasisPricing(self.byte()?, self.byte()?),
+            22 => Step::SubcodeSpectrum(self.byte()?, self.byte()?),
             16 => {
                 let a = self.byte()?;
                 let n = self.byte()?;

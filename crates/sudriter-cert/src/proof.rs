@@ -37,6 +37,7 @@ pub enum Step {
     Multiplicity(Box<Multiplicity>),
     TightCover(Box<TightCover>),
     BasisPricing(u8, u8),
+    SubcodeSpectrum(u8, u8),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -65,6 +66,7 @@ impl Step {
             | Self::PuncturedCode(_)
             | Self::MixedDistancePacking(_) => "Packing",
             Self::BasisPricing(..) => "BasisPricing",
+            Self::SubcodeSpectrum(..) => "SubcodeSpectrum",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -154,6 +156,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         Step::PuncturedCode(a) => crate::coding::verify(t, axis(a)?, r, true)?,
         Step::MixedDistancePacking(a) => crate::coding::verify(t, axis(a)?, r, false)?,
         Step::BasisPricing(a, n) => crate::coding::pricing::verify(t, axis(a)?, r, *n)?,
+        Step::SubcodeSpectrum(a, n) => crate::coding::pricing::spectrum::verify(t, axis(a)?, r, *n)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

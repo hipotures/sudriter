@@ -1,11 +1,16 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "pricing_tests.rs"]
+mod pricing_tests;
+
 /// Used after Packing leaves a fresh child or a restored root open.
 pub(super) fn scan(state: &mut NodeState, b: &Budget) -> RuleOutcome {
     for rule in [
         &rules::punctured_code::PuncturedCode as &dyn Rule,
         &rules::mixed_distance_packing::MixedDistancePacking,
         &rules::basis_pricing::BasisPricing,
+        &rules::subcode_spectrum::SubcodeSpectrum,
     ] {
         let result = dispatch(rule, state, EventMask::ROOT, b);
         if !matches!(result, RuleOutcome::Open) {

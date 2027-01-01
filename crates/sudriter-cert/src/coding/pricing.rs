@@ -6,6 +6,8 @@ use anyhow::{Result, ensure};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+pub(crate) mod spectrum;
+
 const SCALE: u64 = 1 << 20;
 const LIMIT: usize = 512;
 const ROUNDS: u8 = 160;
