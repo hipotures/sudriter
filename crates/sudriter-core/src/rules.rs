@@ -163,6 +163,12 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
         if packing_done && rule.id() == RuleId::Packing {
             continue;
         }
+        // The root scan tries both coding leaves after Packing on every open child.
+        if packing_done
+            && matches!(rule.id(), RuleId::PuncturedCode | RuleId::MixedDistancePacking)
+        {
+            continue;
+        }
         if b.expired() {
             return Open;
         }

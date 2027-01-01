@@ -1378,6 +1378,9 @@ impl<'a> Scheduler<'a> {
                                 &local,
                             );
                         }
+                        if matches!(answer, RuleOutcome::Open) {
+                            answer = coding::scan(&mut state, &local);
+                        }
                         (id, prepare(&state, answer), local.stats)
                     })
                     .collect::<Vec<_>>()
@@ -2276,6 +2279,31 @@ mod tests {
                 && edge * 6 <= EDGE_BYTES * 5
         );
     }
+    #[test]
+    fn root_scan_accounts_for_coding_once_before_descent() {
+        let mut t = TensorF2::zero([5; 3]);
+        for i in 0..5 {
+            t.add([1 << i; 3]);
+        }
+        let mut s = engine(&t, 7);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let b = Budget::new(8192, Duration::from_secs(5));
+        s.scan_root(&b, &pool, &Offline).unwrap();
+        let ids = [RuleId::PuncturedCode, RuleId::MixedDistancePacking];
+        let counts = ids.map(|id| s.graph.totals.calls[id as usize]);
+        assert!(counts.iter().all(|&n| n > 0));
+        s.scan_root(&b, &pool, &Offline).unwrap();
+        assert_eq!(ids.map(|id| s.graph.totals.calls[id as usize]), counts);
+        let id = s.graph.nodes[0].edges[0].to;
+        let child = &s.graph.nodes[id];
+        assert!(child.edges.is_empty() && s.links[id].packing_done);
+        let mut state = NodeState::new(child.tensor.clone(), child.cap);
+        rules::solve_after_scan(&mut state, &b, s.links[id].packing_done);
+        for rule in ids {
+            assert_eq!(b.stats.calls[rule as usize].load(Relaxed), 0);
+        }
+    }
+
     #[test]
     fn scan_covers_more_than_128_directions_before_descent() {
         let mut t = TensorF2::zero([9, 9, 9]);
