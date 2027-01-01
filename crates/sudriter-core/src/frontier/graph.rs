@@ -22,6 +22,7 @@ pub(super) enum Recipe {
     Local(#[serde(with = "certificate_bytes")] Vec<u8>),
     /// The edges store child ids. Expand in checker order only on demand.
     Cover(usize, u32),
+    Decisions(compact::Decisions),
 }
 
 // Copy compressed SDT frames as byte slices. The legacy JSON reader
@@ -274,6 +275,7 @@ impl Node {
             + self.edges.len() * EDGE_BYTES
             + match &self.phase {
                 Phase::Refuted(Recipe::Local(bytes)) => bytes.len(),
+                Phase::Refuted(Recipe::Decisions(d)) => d.charge(),
                 Phase::Witness(w, _) => w.len() * size_of::<Term>(),
                 _ => 0,
             }
@@ -283,6 +285,7 @@ impl Node {
     pub fn bytes(&self) -> usize {
         let payload = match &self.phase {
             Phase::Refuted(Recipe::Local(bytes)) => bytes.len(),
+            Phase::Refuted(Recipe::Decisions(d)) => d.charge(),
             _ => 0,
         };
         1024 + self.tensor.bits.len() * 4
@@ -443,6 +446,7 @@ impl Snapshot {
                     let (p, size) = sudriter_cert::decode(&node.tensor, node.cap, bytes)?;
                     Summary::local(&p, size)?
                 }
+                Phase::Refuted(Recipe::Decisions(d)) => Summary::local(&d.steps()?, d.size())?,
                 Phase::Refuted(Recipe::Cover(a, h)) => Summary {
                     cost: self.measure_cover(id, *a, *h, depth)?,
                     projection: None,
@@ -508,6 +512,7 @@ impl Snapshot {
             Phase::Refuted(Recipe::Local(bytes)) => {
                 Ok(sudriter_cert::decode(&node.tensor, node.cap, bytes)?.0)
             }
+            Phase::Refuted(Recipe::Decisions(d)) => d.expand(&node.tensor, node.cap),
             Phase::Refuted(Recipe::Cover(a, h)) => self.expand_cover(id, *a, *h),
             _ => anyhow::bail!("open premise"),
         }
@@ -710,6 +715,7 @@ impl Snapshot {
                 Phase::Refuted(Recipe::Local(z)) => {
                     sudriter_cert::checked_frame(z)?;
                 }
+                Phase::Refuted(Recipe::Decisions(d)) => d.check()?,
                 _ => (),
             }
             Ok(())

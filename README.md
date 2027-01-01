@@ -62,9 +62,12 @@ backing up the state directory. Deleting an older pack can break a later
 resume. The CLI reports new manifest and pack bytes in
 `checkpoint_bytes_written`. The two small latest-ID pointers are separate.
 
-Old standalone JSON checkpoints remain readable. The first save after
-loading one writes a binary base. Later saves reuse those blocks. New
-proofs still use disk space, and the live frontier still needs RAM.
+Version 4 stores the ordered cuts, projections and quotient directions for
+eligible local proofs. It regenerates the long partition traces only when
+building evidence and checks that they match the original fingerprint.
+The live frontier still needs RAM. The first save after loading an old
+standalone JSON checkpoint or version 3 pack writes a new binary base.
+Later saves reuse those blocks.
 
 * `--resume` selects the latest matching local checkpoint. An explicit
   `--resume ID` selects the checkpoint printed by a previous run. For example,
@@ -72,7 +75,7 @@ proofs still use disk space, and the live frontier still needs RAM.
   previous `solve` on that input with the same cap.
 * A continuation inherits the session and experiment group. It checks the
   bounds, graph structure and storage checksums before the search clock
-  starts. Saved local proofs stay compressed until needed. Only the proofs
+  starts. Saved decisions stay compact until needed. Only the proofs
   included in the final certificate require replay when the root closes.
   Restoring a frontier skips warmup and continues at the saved target.
   Increase `--frontier-mib` if the saved graph exceeds the new limit.

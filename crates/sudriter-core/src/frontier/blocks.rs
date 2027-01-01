@@ -1,7 +1,8 @@
-//! Version 3 on disk. A manifest directly addresses each live block, even
+//! Version 4 on disk. A manifest directly addresses each live block, even
 //! across forks. No replay of a chain of intermediate manifests is required.
 use super::{graph::*, *};
 use anyhow::Context;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
@@ -103,6 +104,15 @@ impl Snapshot {
             previous: HashMap::new(),
         };
         let base = std::mem::take(&mut self.base);
+        self.nodes
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(id, node)| {
+                if base.sealed.get(id) == Some(&true) {
+                    return Ok(());
+                }
+                compact::reduce(node)
+            })?;
         for b in base.index.0 {
             if b.kind == Kind::Closed {
                 writer.index.0.push(b);
@@ -150,7 +160,7 @@ impl Snapshot {
         self.deferred = Default::default();
         self.nodes = Vec::new();
         self.lifts = Default::default();
-        self.version = 3;
+        self.version = 4;
         self.blocks = Some(writer.index);
         Ok(self)
     }
@@ -162,7 +172,7 @@ impl Snapshot {
         limit: usize,
         mut read: impl FnMut(&str, u64, usize) -> Result<Vec<u8>>,
     ) -> Result<()> {
-        if self.version != 3 {
+        if !matches!(self.version, 3 | 4) {
             ensure!(self.blocks.is_none(), "unexpected block index");
             return Ok(());
         }
@@ -233,7 +243,10 @@ impl Snapshot {
             .into_iter()
             .collect::<Option<_>>()
             .context("missing frontier node")?;
-        self.base = Base { sealed, index };
+        // Old packs retained full traces. Migrate those records once.
+        if self.version == 4 {
+            self.base = Base { sealed, index };
+        }
         self.version = 2;
         Ok(())
     }

@@ -37,7 +37,7 @@ pub(super) fn decide(
 
 // Keep potentially large quotient proofs borrowed while trying other axes.
 // Materialize the proof tree only once a complete partition closes.
-pub(super) fn decide_in(s: &NodeState, b: &Budget, deny: &[Vec<u32>; 2]) -> RuleOutcome<Vec<u8>> {
+pub(crate) fn decide_in(s: &NodeState, b: &Budget, deny: &[Vec<u32>; 2]) -> RuleOutcome<Vec<u8>> {
     let t = &s.tensor;
     if !fits(s) {
         return Open;

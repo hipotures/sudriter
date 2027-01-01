@@ -141,7 +141,7 @@ that problem, a session, verified terms and the reported lower bound. On
 resume, the host rechecks every coefficient and reconstructs any lower bound
 stronger than flattening using the applicable capacity or packing check.
 
-The version 3 frontier manifest indexes binary blocks by pack ID, offset,
+The version 4 frontier manifest indexes binary blocks by pack ID, offset,
 compressed length, raw length, kind and SHA-256 of the kind and raw data.
 Each block contains at most 1,024 records encoded with bincode 2 standard
 settings and compressed as an independent Zstandard frame. The binary
@@ -156,7 +156,20 @@ closed nodes separately. Open nodes use stable ID ranges. Matching open
 and FIFO blocks also retain their previous references. A new target starts
 a fresh graph without inherited references. A fork needs only its own
 manifest and the referenced packs. Version 1 and 2 inline JSON graphs
-produce a complete binary base at their next save.
+and version 3 packs produce a new binary base at their next save.
+
+A local decision record keeps the ordered step opcodes, directions, axes
+and projections. The writer strips deterministic label traces from Labels,
+Four and Restricted steps, including those nested in covers, restrictions,
+axis swaps and projections. If this would not save space the original SDT
+frame is kept. Each record retains the original byte charge for scheduling,
+the expanded SDT size for proof budgets and the first 128 bits of SHA-256
+over the original step bytes. The entire block including the input tensor
+and cap is covered by the block digest. When a premise is materialized,
+the solver regenerates the optimized partition traces for the selected
+directions and checks the length and fingerprint. The standalone verifier
+still receives a complete ordinary SDT certificate. Changes to the
+optimized trace generator must preserve the version 4 reconstruction path.
 
 The CLI syncs and publishes the new immutable pack before publishing its
 manifest and then updating the latest-ID pointers. An interruption between
@@ -169,8 +182,9 @@ offsets, root probe decisions and cumulative frontier counters. Before
 starting the next segment the host checks the root identity, memory budget,
 quotient edges and caps, cover completeness and lift inputs. The verifier
 pool checks quotient tensors, models and storage checksums in parallel.
-Local proofs stay compressed until first use, when decoding checks the
-tensor and cap binding and supplies a cached size summary. Saved exclusions
+Full local frames stay compressed until first use, when decoding checks the
+tensor and cap binding and supplies a cached size summary. Compact records
+supply size summaries without regenerating the traces. Saved exclusions
 guide search. A root refutation must pass semantic verification against the
 original tensor before it can establish a new bound. The scheduler rebuilds
 parent links, the deduplication index and work priorities. Restoring this graph

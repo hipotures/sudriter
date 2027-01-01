@@ -807,7 +807,8 @@ fn main() -> Result<()> {
         };
     }
     if let (Some(h), Ok(out)) = (&history, &mut result) {
-        h.finish(&mut p.lock(), p.opt.time_limit, out)?;
+        p.check
+            .install(|| h.finish(&mut p.lock(), p.opt.time_limit, out))?;
     }
     let stopped = p.control.finish(&p.lock().summary())?;
     p.lock().publish(

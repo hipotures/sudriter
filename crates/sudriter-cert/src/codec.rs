@@ -401,6 +401,29 @@ impl<'a> Input<'a> {
         })
     }
 }
+/// Internal checkpoint opcodes, without a certificate header. The caller
+/// must supply the original input and verify the completed proof separately.
+pub fn checkpoint_steps(p: &Step) -> Result<Vec<u8>> {
+    let mut w = Output {
+        out: Vec::new(),
+        size: 0,
+        objects: Objects::default(),
+    };
+    w.node(p, 0)?;
+    Ok(w.out)
+}
+
+pub fn read_checkpoint_steps(bytes: &[u8]) -> Result<Step> {
+    ensure!(bytes.len() <= MAX_BYTES, "oversized checkpoint steps");
+    let mut input = Input {
+        bytes,
+        objects: Objects::default(),
+    };
+    let p = input.node(0)?;
+    ensure!(input.bytes.is_empty(), "trailing checkpoint steps");
+    Ok(p)
+}
+
 pub fn decode(t: &TensorF2, r: usize, input: &[u8]) -> Result<(Step, usize)> {
     t.validate()?;
     decode_bound(binding(t, r), input)

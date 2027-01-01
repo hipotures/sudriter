@@ -512,7 +512,7 @@ fn large_root_reports_real_skips_and_rechecks_packing_on_resume() {
         let file = dir.join(out["checkpoint"].as_str().unwrap());
         let manifest = read(&file);
         let graph = &manifest["frontier"];
-        assert_eq!(graph["version"], 3);
+        assert_eq!(graph["version"], 4);
         assert_eq!(graph["nodes"], serde_json::json!([]));
         assert_eq!(graph["lifts"], serde_json::json!([]));
         assert_eq!(graph["metrics"], out["frontier"]);
