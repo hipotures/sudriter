@@ -119,6 +119,9 @@ pub fn leaf(s: &mut NodeState, b: &Budget) -> RuleOutcome {
     Open
 }
 pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
+    solve_after_scan(s, b, false)
+}
+pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool) -> RuleOutcome {
     // Use the two shortest axes for packed slices. The witness stores the
     // involution so that the checker always starts in the caller's coordinates.
     let d = s.tensor.dims;
@@ -129,7 +132,7 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
         let mut node = NodeState::new(s.tensor.permute(order), s.cap);
         let mut child = b.clone();
         child.axes = order;
-        let result = solve(&mut node, &child);
+        let result = solve_after_scan(&mut node, &child, packing_done);
         s.capacity_hint = node.capacity_hint.map(|(bound, a)| (bound, order[a]));
         s.packing_hint = node.packing_hint.map(|(bound, a, k)| (bound, order[a], k));
         return match result {
@@ -145,6 +148,9 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
     }
     let pass = b.stats.root_pass.get_or_init(|| RootPass::new(d, s.cap));
     for rule in ROOTS {
+        if packing_done && rule.id() == RuleId::Packing {
+            continue;
+        }
         if b.expired() {
             return Open;
         }

@@ -176,6 +176,7 @@ fn projected_model(
 
 #[derive(Default)]
 struct Links {
+    packing_done: bool,
     parents: Vec<(Id, Edge)>,
     live: usize,
     // Both hints are derived from the graph and rebuilt on resume.
@@ -279,6 +280,7 @@ struct Proposal {
 
 enum Work {
     Explore {
+        packing_done: bool,
         revision: u64,
         fresh: bool,
         excluded: [Vec<u32>; 3],
@@ -356,6 +358,7 @@ impl Work {
     fn perform(self, id: Id, mut s: NodeState, b: Budget) -> Completion {
         let update = match self {
             Self::Explore {
+                packing_done,
                 revision,
                 fresh,
                 excluded,
@@ -363,7 +366,7 @@ impl Work {
                 bans,
             } => {
                 let result = if fresh {
-                    let result = rules::solve(&mut s, &b);
+                    let result = rules::solve_after_scan(&mut s, &b, packing_done);
                     prepare(&s, result)
                 } else {
                     let bans = ProofBudget::bans(s.tensor(), bans);
@@ -451,13 +454,7 @@ impl<'a> Scheduler<'a> {
     pub(super) fn new(mut graph: Snapshot, limit: usize, seed: Option<&'a [Term]>) -> Self {
         let root = &graph.nodes[0];
         let root_sample = if root.cap > root.tensor.dims.into_iter().max().unwrap() + 5 {
-            // A normalized child packs its two shortest axes. Use at most
-            // an eighth of the budget for this initial breadth preference.
-            let max_charge = 1024
-                + root.tensor.bits.len() * 4
-                + root.cap * size_of::<Term>()
-                + Node::edge_bytes(root.cap - 1);
-            (limit / 8 / max_charge).clamp(1, 128)
+            MAX_COVER_CHILDREN
         } else {
             0
         };
@@ -1118,6 +1115,7 @@ impl<'a> Scheduler<'a> {
         Ok(Some((
             id,
             Work::Explore {
+                packing_done: self.links[id].packing_done,
                 revision: node.revision,
                 fresh,
                 excluded,
@@ -1303,6 +1301,101 @@ impl<'a> Scheduler<'a> {
         Ok(())
     }
 
+    // Freeze the chosen cover for one pass. No descendant can generate
+    // grandchildren until the last batch has returned. Admission still
+    // observes the normal memory limit and canonical sharing rules.
+    fn scan_root(
+        &mut self,
+        b: &Budget,
+        pool: &rayon::ThreadPool,
+        exchange: &dyn Exchange,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        let root = &self.graph.nodes[0];
+        if root.cap == 0 || root.closed() || b.expired() {
+            return Ok(());
+        }
+        let (cuts, models) = self.graph.masks(0);
+        let cover = match root.phase {
+            Phase::Generate { axis, h, .. } => Some((axis, h)),
+            _ => geometry::choose_cover(&root.tensor, root.cap, &cuts, &models),
+        };
+        let Some((axis, h)) = cover else {
+            return Ok(());
+        };
+        let n = root.tensor.dims[axis];
+        if 1usize << (n - 1) > MAX_COVER_CHILDREN {
+            return Ok(());
+        }
+        let directions = sudriter_cert::directions(n, h);
+        for batch in directions.chunks(32) {
+            if b.expired() || self.graph.nodes[0].closed() {
+                break;
+            }
+            let mut ids = BTreeSet::new();
+            let mut full = false;
+            for &x in batch {
+                let edge = self.graph.nodes[0]
+                    .edge(axis, x)
+                    .or_else(|| self.connect(0, axis, x));
+                let Some(e) = edge else {
+                    full = true;
+                    break;
+                };
+                self.inspect_child(e, exchange);
+                if matches!(self.graph.nodes[e.to].phase, Phase::Fresh)
+                    && !self.links[e.to].packing_done
+                {
+                    ids.insert(e.to);
+                }
+            }
+            let jobs: Vec<_> = ids
+                .into_iter()
+                .map(|id| {
+                    let node = &self.graph.nodes[id];
+                    (id, NodeState::new(node.tensor.clone(), node.cap))
+                })
+                .collect();
+            let results = pool.install(|| {
+                jobs.into_par_iter()
+                    .map(|(id, mut state)| {
+                        let mut local = b.clone();
+                        local.stats = Arc::default();
+                        local.frontier = true;
+                        local.branch_stop = Some(Arc::default());
+                        let mut answer = dispatch(
+                            &rules::concision::Concision,
+                            &mut state,
+                            EventMask::ROOT,
+                            &local,
+                        );
+                        if matches!(answer, RuleOutcome::Open) {
+                            answer = dispatch(
+                                &rules::packing::Packing,
+                                &mut state,
+                                EventMask::ROOT,
+                                &local,
+                            );
+                        }
+                        (id, prepare(&state, answer), local.stats)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (id, answer, stats) in results {
+                self.graph.totals.include(&stats);
+                match answer {
+                    RuleOutcome::Open => self.links[id].packing_done = !b.expired(),
+                    RuleOutcome::Excluded(p) => self.refute(id, p, false)?,
+                    RuleOutcome::Model(w) => self.candidate(id, w, Origin::Local)?,
+                }
+            }
+            if full {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn run(
         &mut self,
         state: &FrontierState,
@@ -1386,6 +1479,7 @@ impl<'a> Scheduler<'a> {
             self.seed_len = seed.len();
             self.seed_orbit(seed, b, exchange)?;
         }
+        self.scan_root(b, pool, exchange)?;
         if exchange.enabled() {
             exchange.exclude(self.graph.masks(0).0);
             self.send(0, exchange);
@@ -2159,6 +2253,27 @@ mod tests {
         assert_eq!(s.ready.first().unwrap().id, id);
     }
 
+    #[test]
+    fn scan_covers_more_than_128_directions_before_descent() {
+        let mut t = TensorF2::zero([9, 9, 9]);
+        for i in 0..9 {
+            t.add([1 << i; 3]);
+        }
+        let mut s = engine(&t, 16);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        s.scan_root(&Budget::new(8192, Duration::from_secs(5)), &pool, &Offline)
+            .unwrap();
+        assert_eq!(s.graph.nodes[0].edges.len(), 256);
+        for e in &s.graph.nodes[0].edges {
+            let node = &s.graph.nodes[e.to];
+            assert!(node.closed() || s.links[e.to].packing_done);
+            assert!(node.edges.is_empty());
+        }
+        s.graph.validate(&t, 16, s.limit).unwrap();
+    }
     #[test]
     fn root_sampling_does_not_starve_older_jobs() {
         let t = diagonal();

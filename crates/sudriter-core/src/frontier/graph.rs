@@ -48,7 +48,7 @@ mod certificate_bytes {
 const HEADER: usize = 4 + 1 + 32;
 // Search can stream larger covers. A serialized Cover opcode must still
 // fit the SDT v2 decoder, including when nested in a cached premise.
-const MAX_COVER_CHILDREN: usize = 1024;
+pub(super) const MAX_COVER_CHILDREN: usize = 1024;
 pub(super) fn varint(x: usize) -> usize {
     (usize::BITS - x.leading_zeros()).max(1).div_ceil(7) as usize
 }
