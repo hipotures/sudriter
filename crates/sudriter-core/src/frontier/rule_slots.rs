@@ -9,6 +9,7 @@ const LEGACY: usize = 18;
 #[serde(untagged)]
 enum Slots<T> {
     Current([T; N]),
+    TwentyThree([T; 23]),
     TwentyTwo([T; 22]),
     TwentyOne([T; 21]),
     Twenty([T; 20]),
@@ -19,6 +20,11 @@ impl<T: Copy + Default> Slots<T> {
     fn expand(self) -> [T; N] {
         match self {
             Self::Current(a) => a,
+            Self::TwentyThree(old) => {
+                let mut a = [T::default(); N];
+                a[..23].copy_from_slice(&old);
+                a
+            }
             Self::TwentyTwo(old) => {
                 let mut a = [T::default(); N];
                 a[..22].copy_from_slice(&old);

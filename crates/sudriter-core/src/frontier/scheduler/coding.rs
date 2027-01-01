@@ -12,6 +12,7 @@ pub(super) fn scan(state: &mut NodeState, b: &Budget) -> RuleOutcome {
         &rules::basis_pricing::BasisPricing,
         &rules::subcode_spectrum::SubcodeSpectrum,
         &rules::higher_rank_pricing::HigherRankPricing,
+        &rules::triple_packing::TriplePacking,
     ] {
         let result = dispatch(rule, state, EventMask::ROOT, b);
         if !matches!(result, RuleOutcome::Open) {
