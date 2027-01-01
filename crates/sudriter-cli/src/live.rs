@@ -32,6 +32,18 @@ impl Flips {
     }
 }
 
+fn memory_indicator(tree: frontier::Metrics) -> String {
+    if tree.limited == 0 && tree.memory_pending == 0 {
+        return String::new();
+    }
+    format!(
+        " · Memory {:.2} MiB ({} denied, {} waiting)",
+        tree.bytes as f64 / 1_048_576.0,
+        tree.limited,
+        tree.memory_pending
+    )
+}
+
 fn compact_flips(count: u64) -> String {
     let mut value = count as f64;
     let mut suffix = "";
@@ -271,10 +283,7 @@ impl Live {
             "WARMUP" => format!("{} searching for a shorter decomposition", self.engine),
             "BOUNDARY_RACE" if self.engine == "—" => "Measuring CPU reductions".to_string(),
             "BOUNDARY_RACE" if tree.idle && tree.memory_pending > 0 => {
-                format!(
-                    "{} nodes waiting for memory · {} searching for {target}",
-                    tree.memory_pending, self.engine
-                )
+                format!("CPU stalled · {} searching for {target}", self.engine)
             }
             "BOUNDARY_RACE"
                 if (tree.idle || tree.expanded == 0)
@@ -293,7 +302,11 @@ impl Live {
             "VERIFY" => "Checking proof".to_string(),
             _ => "Finished".to_string(),
         };
-        format!("{} · {range} · {detail}", self.problem)
+        format!(
+            "{} · {range} · {detail}{}",
+            self.problem,
+            memory_indicator(tree)
+        )
     }
     pub fn publish(&mut self, status: &str, event: &str) -> Result<()> {
         let Some(v) = &self.view else { return Ok(()) };
@@ -425,8 +438,8 @@ impl Live {
             let rows = if m.cut { &mut cuts } else { &mut calls };
             rows.push(json!({"wall":m.first_ns as f64/1e9,"rule":NAMES[m.rule],"count":m.count,"span_us":(m.last_ns-m.first_ns)/1000}));
         }
-        // Visualis continuation links require unchanged declarations for old
-        // dataset IDs. Emit the same observation to both table versions.
+        // Keep the numeric snapshots for continuations. The visible table
+        // omits memory columns because Visualis always shows every header.
         let front = json!({"expanded":tree.expanded,"open":tree.open,"closed":tree.closed,
             "max_depth":tree.max_depth,"cache_hits":tree.cache_hits,"exclusions":tree.exclusions,
             "restored":tree.restored,"memory":tree.bytes as f64 / 1_048_576.0,"limited":tree.limited});
@@ -435,6 +448,15 @@ impl Live {
         detailed["refuted"] = json!(tree.refuted);
         detailed["memory_pending"] = json!(tree.memory_pending);
         detailed["proof_limits"] = json!(tree.proof_limits);
+        let mut summary = detailed.clone();
+        summary
+            .as_object_mut()
+            .unwrap()
+            .retain(|field, _| !matches!(field.as_str(), "memory" | "limited" | "memory_pending"));
+        let exchange = json!({"dispatched":tree.dispatched,"candidates":tree.candidates,"lifted":tree.lifted,
+            "gpu_lifts":tree.gpu_lifts,"lift_hits":tree.lift_hits});
+        let exchange_totals = sudriter_telemetry::EXCHANGE
+            .map(|(field, label)| json!({"activity":label,"count":exchange[field]}));
         v.sample(
             status,
             json!({"history":history,"progress":[row],"rule_totals":totals,"targets":targets,
@@ -442,8 +464,9 @@ impl Live {
             "root_pass":metrics::root_pass(c),
             "descendant_rules":descendants,
             "proof_frontier":[front],"proof_frontier_v2":[detailed],
-            "exchange":[{"dispatched":tree.dispatched,"candidates":tree.candidates,"lifted":tree.lifted,
-                "gpu_lifts":tree.gpu_lifts,"lift_hits":tree.lift_hits}],
+            "frontier_summary":[summary],
+            "frontier_history":[{"wall":wall,"open":tree.open,"refuted":tree.refuted,"exclusions":tree.exclusions}],
+            "exchange":[exchange],"exchange_totals":exchange_totals,
             "flip_summary":[flips],"flip_counts":run.rows(cumulative),
             "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]}),
         )
@@ -453,6 +476,31 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_indicator_only_appears_for_denials_or_waits() {
+        let mut tree = frontier::Metrics {
+            bytes: 3 * 524_288,
+            proof_limits: 6,
+            ..Default::default()
+        };
+        assert_eq!(memory_indicator(tree), "");
+        tree.memory_pending = 2;
+        assert_eq!(
+            memory_indicator(tree),
+            " · Memory 1.50 MiB (0 denied, 2 waiting)"
+        );
+        tree.limited = 7;
+        assert_eq!(
+            memory_indicator(tree),
+            " · Memory 1.50 MiB (7 denied, 2 waiting)"
+        );
+        tree.memory_pending = 0;
+        assert_eq!(
+            memory_indicator(tree),
+            " · Memory 1.50 MiB (7 denied, 0 waiting)"
+        );
+    }
 
     #[test]
     fn compact_counters_keep_the_table_exact() {

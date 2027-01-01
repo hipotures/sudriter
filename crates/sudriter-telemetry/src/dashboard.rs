@@ -11,6 +11,14 @@ const KPI: &[(&str, &str)] = &[
     ("flips", "Flips"),
     ("total_flips", "Σ Flips"),
 ];
+pub const EXCHANGE: [(&str, &str); 5] = [
+    ("dispatched", "Tasks to GPU"),
+    ("candidates", "Candidates to CPU"),
+    ("lifted", "Lift chunks"),
+    ("gpu_lifts", "GPU lifts started"),
+    ("lift_hits", "Parent models"),
+];
+
 fn dataset(id: &str, mode: &str, fields: &str) -> Value {
     let dimensions = fields
         .split_ascii_whitespace()
@@ -19,7 +27,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "time" => "time",
                 "shape" | "basis" | "phase" | "gpu" | "check" | "event" | "kind" | "rule"
                 | "verdict" | "stage" | "residual_rank" | "engine" | "flips" | "total_flips"
-                | "this_run" | "all_runs" | "result" | "action" | "reason" => "string",
+                | "this_run" | "all_runs" | "result" | "action" | "reason" | "activity" => "string",
                 "wall" | "solve_ms" | "verify_ms" | "time_ms" | "raw" | "zstd" | "share"
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
                 | "cpu" | "cuda" | "memory" => "number",
@@ -35,15 +43,12 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             } else if name == "ran_count" {
                 d["label"] = json!("Calls");
             } else if id == "exchange" {
-                d["label"] = json!(match name {
-                    "dispatched" => "Tasks to GPU",
-                    "candidates" => "Candidates to CPU",
-                    "lifted" => "Lift chunks",
-                    "gpu_lifts" => "GPU lifts started",
-                    "lift_hits" => "Parent models",
-                    _ => name,
-                });
-            } else if matches!(id, "proof_frontier" | "proof_frontier_v2") {
+                let (_, label) = EXCHANGE.iter().find(|(field, _)| *field == name).unwrap();
+                d["label"] = json!(label);
+            } else if matches!(
+                id,
+                "proof_frontier" | "proof_frontier_v2" | "frontier_summary"
+            ) {
                 d["label"] = json!(match name {
                     "max_depth" => "Max depth",
                     "cache_hits" => "Cache hits",
@@ -158,6 +163,13 @@ fn chart(
         if id == "frontier" {
             s["stack"] = json!("cells")
         }
+        if id == "frontier_trend" {
+            s["step"] = json!("end");
+            s["showSymbol"] = json!(false);
+            if y == "open" {
+                s["lineStyle"] = json!({"width":3});
+            }
+        }
         if id == "bounds" {
             s["step"] = json!("end");
             s["name"] = json!(if y == "best" {
@@ -173,7 +185,7 @@ fn chart(
         series.push(s)
     }
     let mut axes = vec![json!({"type":"value","name":left,"min":0})];
-    if matches!(id, "bounds" | "frontier" | "hist") {
+    if matches!(id, "bounds" | "frontier" | "frontier_trend" | "hist") {
         axes[0]["minInterval"] = json!(1)
     }
     if !right.is_empty() {
@@ -241,11 +253,12 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  json!({"id":"result","kind":"kpi","title":"Result","datasets":["outcome"],"field":"result","reduce":"last"}),
  bounds(),
  timeline(),
- json!({"id":"tree","kind":"table","title":"Current frontier · closed nodes include models and refutations","datasets":["proof_frontier_v2"],
- "description":"Closed equals nodes with a verified model plus refuted nodes. Exclusions count parent directions ruled out by child refutations. One shared child can rule out several directions. Memory denials accumulate across runs. Waiting for memory counts distinct open nodes currently postponed."}),
+ chart("frontier_trend","Proof frontier over time","frontier_history","wall","Count","",&["open","refuted","exclusions"]),
+ json!({"id":"tree","kind":"table","title":"Current frontier","datasets":["frontier_summary"],
+ "description":"Closed includes nodes with a verified model and refuted nodes. One refuted child can exclude several parent directions. Counts reset at each new target."}),
  json!({"id":"child_rules","kind":"table","title":"Current frontier · child nodes, root revisits and nested calls","datasets":["descendant_rules"],
  "description":"Includes work restored for this target. Prunes count local cuts. Successful lifts appear as parent models in the CPU ↔ GPU table."}),
- json!({"id":"bridge","kind":"table","title":"Current target · CPU ↔ GPU and parent models from Lift","datasets":["exchange"]}),
+ json!({"id":"bridge","kind":"table","title":"CPU ↔ GPU and lifts","datasets":["exchange_totals"]}),
  json!({"id":"root_decisions","kind":"table","title":"Initial root pass only · direct rule probes for this target","datasets":["root_pass"],
  "description":"Skipped applies only to the initial root. A rule can still run on a smaller quotient, inside another rule or when a child refutation reaches the parent. Resume may show the saved root decisions."}),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),
@@ -275,6 +288,8 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
         "Root totals include nested calls and local cuts across targets and runs. Shares use the sum of inclusive rule times. ",
         "Lean coverage counts rule files with checked theorems."
     );
+    // Visualis caps columns at the widget count and stretches the last widget
+    // across unused columns. Keep the two rule tables last after one full row.
     let mut definition = json!({"run":run,"description":description,
  "datasets":[dataset("progress","append",&format!("time shape nnz basis phase event target best lower wall threads gpu raw zstd check solve_ms verify_ms flip_rate lifts warmup_end sat_hit unsat_proven {}",fields.join(" "))),
  dataset("history","append","wall best lower warmup_end sat_hit unsat_proven"),
@@ -284,9 +299,12 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  dataset("rule_cost","snapshot","rule calls hits time_ms share yield_sec"),
  dataset("root_pass","snapshot","rule action shape target reason"),
  dataset("descendant_rules","snapshot","rule ran_count prunes time_ms"),
+ dataset("frontier_history","append","wall open refuted exclusions"),
+ dataset("frontier_summary","snapshot","expanded open closed witnesses refuted max_depth cache_hits exclusions restored proof_limits"),
  dataset("proof_frontier","snapshot","expanded open closed max_depth cache_hits exclusions restored memory limited"),
  dataset("proof_frontier_v2","snapshot","expanded open closed witnesses refuted max_depth cache_hits exclusions restored memory limited memory_pending proof_limits"),
- dataset("exchange","snapshot","dispatched candidates lifted gpu_lifts lift_hits"),
+ dataset("exchange","snapshot",&EXCHANGE.map(|(field, _)| field).join(" ")),
+ dataset("exchange_totals","snapshot","activity count"),
  dataset("decision","snapshot","gap verdict stage"),
  dataset("walks","append","wall cpu cuda lifts"),
  dataset("flip_summary","snapshot","engine flips total_flips"),
@@ -296,11 +314,13 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  "widgets":widgets,"layout":[{"title":"Sudriter","panels":[{"title":"Result","columns":1,"widgets":["result"]}]},
  {"title":"Search","panels":[
  {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
- {"title":"Convergence","columns":1,"widgets":["bounds"]},
- {"title":"CPU reductions","columns":1,"widgets":["tree","child_rules","root_decisions","timeline"]},
+ {"title":"Convergence","columns":2,"widgets":["bounds","frontier_trend"]},
+ {"title":"Proof frontier","columns":1,"widgets":["tree"]},
+ {"title":"Current target","columns":3,"widgets":["counts","jobs","bridge","child_rules","root_decisions"]},
+ {"title":"CPU reductions","columns":1,"widgets":["timeline"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},
  {"title":"Rule efficiency","columns":2,"widgets":["cost","breakdown"]},
- {"title":"Construction and lifting","columns":2,"widgets":["walk","hist","counts","jobs","bridge"]},
+ {"title":"Construction and lifting","columns":2,"widgets":["walk","hist"]},
  {"title":"Evidence","columns":2,"widgets":["timing","sizes","score"]}]}]});
     if !grid {
         definition["widgets"]

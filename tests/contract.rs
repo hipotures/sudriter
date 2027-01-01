@@ -107,9 +107,21 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
     let def = read(&path);
     assert_eq!(def["experiment_id"], id);
     assert_eq!(def["session"]["id"], "sudriter-contract");
-    assert_eq!(def["layout"][1]["panels"].as_array().unwrap().len(), 7);
+    let panels = def["layout"][1]["panels"].as_array().unwrap();
+    assert_eq!(panels.len(), 9);
+    assert_eq!(panels[1]["columns"], 2);
     assert_eq!(
-        def["layout"][1]["panels"][0]["widgets"],
+        panels[1]["widgets"],
+        serde_json::json!(["bounds", "frontier_trend"])
+    );
+    assert_eq!(panels[2]["widgets"], serde_json::json!(["tree"]));
+    assert_eq!(panels[3]["columns"], 3);
+    assert_eq!(
+        panels[3]["widgets"],
+        serde_json::json!(["counts", "jobs", "bridge", "child_rules", "root_decisions"])
+    );
+    assert_eq!(
+        panels[0]["widgets"],
         serde_json::json!([
             "best",
             "lower",
@@ -123,6 +135,29 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         ])
     );
     let widgets = def["widgets"].as_array().unwrap();
+    let tree = widgets.iter().find(|w| w["id"] == "tree").unwrap();
+    assert_eq!(tree["datasets"], serde_json::json!(["frontier_summary"]));
+    let bridge = widgets.iter().find(|w| w["id"] == "bridge").unwrap();
+    assert_eq!(bridge["datasets"], serde_json::json!(["exchange_totals"]));
+    let trend = widgets
+        .iter()
+        .find(|w| w["id"] == "frontier_trend")
+        .unwrap();
+    assert_eq!(trend["datasets"], serde_json::json!(["frontier_history"]));
+    let dataset = def["datasets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "frontier_history")
+        .unwrap();
+    assert_eq!(dataset["mode"], "append");
+    let series = trend["option"]["series"].as_array().unwrap();
+    assert_eq!(series.len(), 3);
+    for (line, field) in series.iter().zip(["open", "refuted", "exclusions"]) {
+        assert_eq!(line["type"], "line");
+        assert_eq!(line["step"], "end");
+        assert_eq!(line["encode"], serde_json::json!({"x":"wall","y":field}));
+    }
     assert_eq!(widgets.iter().filter(|w| w["kind"] == "kpi").count(), 10);
     for kpi in widgets.iter().filter(|w| w["kind"] == "kpi") {
         assert!(kpi["title"].as_str().unwrap().chars().count() <= 7);
@@ -134,6 +169,37 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         let sample = read(&path);
         assert_eq!(sample["experiment_id"], id);
         let progress = &sample["datasets"]["progress"][0];
+        let data = &sample["datasets"];
+        let point = &data["frontier_history"][0];
+        assert_eq!(point["wall"], progress["wall"]);
+        let detail = &data["proof_frontier_v2"][0];
+        for field in ["open", "refuted", "exclusions"] {
+            assert_eq!(point[field], detail[field]);
+        }
+        let mut visible = detail.clone();
+        for field in ["memory", "limited", "memory_pending"] {
+            visible.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        assert_eq!(data["frontier_summary"][0], visible);
+        assert_eq!(
+            data["outcome"][0]["result"]
+                .as_str()
+                .unwrap()
+                .contains(" · Memory "),
+            detail["limited"] != 0 || detail["memory_pending"] != 0
+        );
+        let rows = data["exchange_totals"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for (row, field) in rows.iter().zip([
+            "dispatched",
+            "candidates",
+            "lifted",
+            "gpu_lifts",
+            "lift_hits",
+        ]) {
+            assert_eq!(row["count"], data["exchange"][0][field]);
+        }
+        assert_eq!(rows[4]["activity"], "Parent models");
         let decision = &sample["datasets"]["decision"][0];
         for field in ["stage", "verdict"] {
             assert!(decision[field].as_str().unwrap().len() <= 7);
@@ -528,13 +594,9 @@ fn rule_totals_are_cumulative_sorted_and_independent_of_sample_count() {
         paths.sort();
         let mut totals = Vec::new();
         let def = read(&batch.join("definitions/00000001.json"));
-        assert!(
-            def["widgets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|w| w["id"] != "frontier")
-        );
+        let widgets = def["widgets"].as_array().unwrap();
+        assert!(widgets.iter().all(|w| w["id"] != "frontier"));
+        assert!(widgets.iter().any(|w| w["id"] == "frontier_trend"));
         let mut observed = 0;
         for file in paths {
             let sample = read(&file);

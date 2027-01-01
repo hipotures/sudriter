@@ -94,11 +94,15 @@ An isolated installation may set `SUDRITER_NV_RUSTC` to the absolute path of the
 
 The dashboard shows the shortest checked decomposition (**Found ≤**), the proven lower bound (**Proof ≥**), their **Gap**, the current **Target**, the mathematical **Verdict** and the execution **Stage**. For example, UNKNOWN with TIMEOUT means the budget ended before the target was decided. An exact boundary has gap zero.
 
-**Engine** identifies the flip backend selected after device detection. **Flips** shows successful moves and their average per second for this run. For example, `315B 2.6B/s` means about 315 billion moves at 2.6 billion per second. **Σ Flips** counts moves across the entire chain of resumed runs. The **Exact flip counts** table under **Construction and lifting** separates CPU and GPU contributions for both periods. The rate chart uses the interval between samples. A GPU run can inherit CPU flips without starting a CPU walker.
+**Engine** identifies the flip backend selected after device detection. **Flips** shows successful moves and their average per second for this run. For example, `315B 2.6B/s` means about 315 billion moves at 2.6 billion per second. **Σ Flips** counts moves across the entire chain of resumed runs. The **Exact flip counts** table separates CPU and GPU contributions for both periods. The rate chart uses the interval between samples. A GPU run can inherit CPU flips without starting a CPU walker.
 
 **Rule totals** lists root passes across targets and resumed runs, ordered by call count. **Hits** counts proven exclusions. **Share** uses the sum of inclusive rule times as its denominator. The mixed projection chart counts cells in the current grid. An empty chart is expected when no grid was scheduled.
 
-**Proof frontier**, **Frontier rules including root revisits** and **CPU ↔ GPU** show work for the current target, including restored work. Check depth and open nodes to follow quotient descent, then look at exclusions to see how much evidence returned to parents. A lift attempt counts work even if it yields no solution. The JSON fields are `frontier`, `descendant_metrics` and, for CUDA concurrency diagnostics, `race_windows`.
+**Proof frontier over time** plots open nodes, refuted nodes and excluded parent directions against elapsed seconds. A falling **open** line means the frontier is shrinking. One refuted child can exclude several directions. Counts include restored work and reset when the target changes.
+
+**Result** shows frontier memory in MiB only when an allocation was denied or a node is waiting. Denials accumulate across resumes of the same target. The waiting count is current.
+
+**CPU ↔ GPU and lifts** lists one count per activity for the current target. A lift attempt counts work even if it yields no solution. The JSON fields are `frontier`, `descendant_metrics` and, for CUDA concurrency diagnostics, `race_windows`.
 
 An inconclusive search can still improve the lower bound. The checker independently verifies a contraction capacity dual or a binary packing bound against the original tensor. To export a partial proof separately, run `solve` at one below the new lower bound and verify its certificate at the same cap.
 
