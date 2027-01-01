@@ -1501,6 +1501,7 @@ impl<'a> Scheduler<'a> {
         let workers = pool.current_num_threads();
         let mut active = 0;
         let mut last_update = Instant::now();
+        let mut revalidation = state.revalidation_timer();
         // Keep a second wave ready for thieves. A single-owner priority
         // queue supplies batches. Each task holds immutable tensors, its own
         // counters and cancellation token. No worker ever locks the DAG.
@@ -1512,6 +1513,7 @@ impl<'a> Scheduler<'a> {
         pool.in_place_scope(|scope| -> Result<()> {
             loop {
                 let expired = b.expired();
+                let mut revalidating = false;
                 if !expired && !self.graph.nodes[0].closed() {
                     if let Some(seed) = exchange.improved_seed(self.seed_len) {
                         self.seed_len = seed.len();
@@ -1529,10 +1531,25 @@ impl<'a> Scheduler<'a> {
                     self.update_order();
                     // Drain CPU completions before moving IDs. The device
                     // continues independently and uses generation tokens.
-                    let draining = self.collection_due();
-                    if draining && active == 0 {
+                    let collecting = self.collection_due();
+                    if collecting && active == 0 {
                         self.collect();
                         continue;
+                    }
+                    if let Some(timer) = &mut revalidation
+                        && !collecting && !self.graph.nodes[0].closed() && timer.due()
+                    {
+                        if active == 0 {
+                            let before = self.graph.metrics;
+                            state.publish(&self.graph);
+                            timer.begin(&before);
+                            let result = pool.install(|| self.revalidate_with_budget(b));
+                            timer.finish(&before, &self.graph.metrics, matches!(result, Ok(true)));
+                            state.publish(&self.graph);
+                            result?;
+                            continue;
+                        }
+                        revalidating = true;
                     }
                     if exchange.enabled() {
                         for _ in 0..8 {
@@ -1556,7 +1573,8 @@ impl<'a> Scheduler<'a> {
                     // each small set of admissions. No GPU event gates a job.
                     let mut batch = Vec::new();
                     for _ in 0..capacity * 2 {
-                        if draining
+                        if collecting
+                            || revalidating
                             || active >= capacity
                             || self.graph.nodes[0].closed()
                             || b.expired()
@@ -1671,6 +1689,7 @@ impl<'a> Scheduler<'a> {
                 let Some(first) = receiver.pop() else {
                     if active >= capacity
                         || expired
+                        || revalidating
                         || self.ready.is_empty()
                         || self.collection_due()
                     {
@@ -2154,6 +2173,35 @@ mod tests {
         assert!(g.masks(parent).1[1].contains(&2));
         assert_eq!(g.metrics.expanded, 0);
         assert_eq!(g.metrics.open, 2);
+    }
+
+    #[test]
+    fn periodic_revalidation_respects_cancellation_and_checks_projected_models() {
+        let mut t = TensorF2::zero([4, 5, 5]);
+        for i in 0usize..5 {
+            t.add([1 << i.saturating_sub(1), 1 << i, 1 << i]);
+        }
+        let seed = t.terms();
+        let mut s = Scheduler::new(Snapshot::new(t.clone(), 4), 1 << 20, Some(&seed));
+        s.graph.nodes[0].phase = Phase::Generate { axis: 0, h: 1, next: 1 };
+        s.connect(0, 0, 3).unwrap();
+        let b = Budget::new(1024, Duration::from_secs(10));
+        b.interrupted.store(true, Relaxed);
+        assert!(!s.revalidate_with_budget(&b).unwrap());
+        assert!(!s.revalidate_with_budget(&Budget::new(1, Duration::ZERO)).unwrap());
+        assert_eq!(s.graph.metrics.root_settled, 0);
+        assert_eq!(s.graph.metrics.invalidated_covers, 0);
+
+        b.interrupted.store(false, Relaxed);
+        assert!(s.revalidate_with_budget(&b).unwrap());
+        assert!(s.graph.masks(0).1[0].contains(&1));
+        assert!(s.graph.metrics.invalidated_covers > 0);
+        assert_eq!(s.graph.metrics.expanded, 0);
+        assert_eq!(s.graph.metrics.cumulative_refuted, 0);
+        assert_eq!(s.graph.metrics.cumulative_exclusions, 0);
+        let state = FrontierState::default();
+        state.restore_with_seed(s.into_checkpoint(), &t, 4, Some(&seed)).unwrap();
+        state.take_snapshot().unwrap().validate(&t, 4, 1 << 20).unwrap();
     }
 
     #[test]

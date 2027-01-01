@@ -102,6 +102,29 @@ for version 5 snapshots.
 * The first run always starts without `--resume`. A `--witness` file is a
   separate output. It does not replace a checkpoint.
 
+## Periodic frontier revalidation
+
+Use `--revalidate-secs 60` with `rank` or `solve` to recheck live quotient
+models in memory. The default is zero (off). A resume always performs its
+initial validation. Set the interval on each invocation, for example
+
+```sh
+sudriter rank input.json --resume ID --revalidate-secs 60 --time-limit 300
+```
+
+The scheduler stops admitting CPU work, drains outstanding tasks and
+propagates verified models through the live graph. The next interval starts
+when the pass finishes. This work counts against the time limit and creates
+no checkpoint. Ctrl+C can interrupt the pass and save the verified prefix
+through the normal exit path.
+
+The Visualis **Periodic revalidation** table and the final JSON
+`revalidation` field report completed passes and total seconds for this
+invocation. The last duration includes the drain. The before/after counts,
+new models and invalidated covers describe the latest pass. A decrease in
+live nodes can result from removing unreachable work. Check root coverage,
+refutations and exclusions per wall second when comparing intervals.
+
 ## Sampling rule inputs
 
 Add `--debug` to `rank`, `solve` or `bench` to collect a bounded sample of

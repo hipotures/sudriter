@@ -89,6 +89,13 @@ impl Scheduler<'_> {
     // before admitting any work. A saved cursor is only an enumeration hint.
     pub(in crate::frontier) fn revalidate(&mut self) -> Result<()> {
         let budget = Budget::new(usize::MAX, Duration::from_secs(u32::MAX as u64));
+        self.revalidate_with_budget(&budget)?;
+        Ok(())
+    }
+
+    // At a drained barrier each entry is independently verified. An interrupted
+    // pass can safely retain the prefix already applied to the live graph.
+    pub(super) fn revalidate_with_budget(&mut self, budget: &Budget) -> Result<bool> {
         // A closed node cannot reopen. Only precompute immutable symmetry
         // data, in small batches. Live paths, newly settled directions and
         // the actual graph mutations still follow the original ID order.
@@ -97,9 +104,14 @@ impl Scheduler<'_> {
             .nodes
             .iter()
             .enumerate()
-            .filter_map(|(id, n)| (!n.closed() && n.cap != 0).then_some(id))
+            .filter_map(|(id, n)| {
+                (!n.closed() && n.cap != 0 && self.links[id].live > 0).then_some(id)
+            })
             .collect();
         for batch in open.chunks(256) {
+            if budget.expired() {
+                return Ok(false);
+            }
             let prepared: Vec<_> = batch
                 .par_iter()
                 .map(|&id| {
@@ -112,13 +124,16 @@ impl Scheduler<'_> {
                             .iter()
                             .any(|e| matches!(self.graph.nodes[e.to].phase, Phase::Witness(..)))
                     {
-                        orbit::Actions::prepare(&n.tensor, &budget)
+                        orbit::Actions::prepare(&n.tensor, budget)
                     } else {
                         orbit::Actions::default()
                     }
                 })
                 .collect();
             for (&id, actions) in batch.iter().zip(prepared) {
+                if budget.expired() {
+                    return Ok(false);
+                }
                 if self.links[id].live == 0 {
                     continue;
                 }
@@ -146,9 +161,12 @@ impl Scheduler<'_> {
                 if self.seed.is_some()
                     && let Some(seed) = self.projected(id)
                 {
-                    self.seed_at(id, &seed, &budget, None, &actions)?;
+                    self.seed_at(id, &seed, budget, None, &actions)?;
                 }
                 for e in anchors {
+                    if budget.expired() {
+                        return Ok(false);
+                    }
                     let t = &self.graph.nodes[id].tensor;
                     let Phase::Witness(w, _) = &self.graph.nodes[e.to].phase else {
                         unreachable!()
@@ -157,14 +175,14 @@ impl Scheduler<'_> {
                     geometry::child(t, e.axis, e.x).1.restore(&mut raw);
                     let model = lifting::orbit_parent(t, e.axis, e.x, &raw)
                         .context("invalid quotient section during cover audit")?;
-                    self.seed_at(id, &model, &budget, None, &actions)?;
+                    self.seed_at(id, &model, budget, None, &actions)?;
                 }
                 if unknown {
                     self.check_prefix(id);
                 }
             }
         }
-        Ok(())
+        Ok(!budget.expired())
     }
 
     // Older checkpoints can store a waiting parent without its former

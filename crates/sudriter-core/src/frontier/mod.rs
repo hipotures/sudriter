@@ -10,6 +10,8 @@ pub use fibers::fiber_id;
 pub use orbit::feasible_orbit;
 mod lifting;
 mod scheduler;
+mod revalidation;
+pub use revalidation::RevalidationStats;
 mod rule_slots;
 #[cfg(feature = "replay-fixtures")]
 pub mod testing;
@@ -178,6 +180,7 @@ pub struct FrontierState {
     limit: AtomicUsize,
     saved: Mutex<Option<Snapshot>>,
     progress: Mutex<(Metrics, Totals)>,
+    revalidation: Option<Mutex<RevalidationStats>>,
 }
 impl Default for FrontierState {
     fn default() -> Self {
@@ -185,6 +188,7 @@ impl Default for FrontierState {
             limit: AtomicUsize::new(1 << 30),
             saved: Mutex::default(),
             progress: Mutex::default(),
+            revalidation: None,
         }
     }
 }

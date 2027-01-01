@@ -31,7 +31,8 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "wall" | "solve_ms" | "verify_ms" | "time_ms" | "raw" | "zstd" | "share"
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
                 | "budget_used" | "page_ram" | "read_mib" | "cpu" | "cuda" | "memory"
-                | "expanded_s" | "refuted_s" | "exclusions_s" => "number",
+                | "expanded_s" | "refuted_s" | "exclusions_s"
+                | "total_s" | "last_s" | "drain_s" => "number",
                 _ => "integer",
             };
             let mut d = json!({"id":name,"type":ty});
@@ -65,6 +66,18 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             } else if id == "exchange" {
                 let (_, label) = EXCHANGE.iter().find(|(field, _)| *field == name).unwrap();
                 d["label"] = json!(label);
+            } else if id == "revalidation" {
+                d["label"] = json!(match name {
+                    "interval_s" => "Interval (s)",
+                    "drain_s" => "Drain (s)",
+                    "last_s" => "Last (s)",
+                    "total_s" => "Total (s)",
+                    "live_before" => "Live before",
+                    "live_after" => "Live after",
+                    "models" => "New models",
+                    "covers" => "Invalidated covers",
+                    _ => name,
+                });
             } else if matches!(
                 id,
                 "proof_frontier" | "proof_frontier_v2" | "frontier_summary"
@@ -288,6 +301,25 @@ fn timeline() -> Value {
 pub fn definition(cadence: u64, seconds: u64) -> Value {
     definition_for(cadence, seconds, true)
 }
+
+pub fn add_revalidation_panel(def: &mut Value) {
+    def["datasets"].as_array_mut().unwrap().push(dataset(
+        "revalidation",
+        "snapshot",
+        "interval_s stage passes total_s drain_s last_s live_before live_after models covers",
+    ));
+    def["widgets"].as_array_mut().unwrap().push(json!({
+        "id":"revalidation","kind":"table","title":"Periodic revalidation",
+        "datasets":["revalidation"],
+        "description":"Passes counts completed checks in this run. Total and last include waiting for CPU tasks to drain. Live counts, new models and invalidated covers describe the latest pass. Restore is excluded."
+    }));
+    let panels = def["layout"][1]["panels"].as_array_mut().unwrap();
+    let index = panels.iter().position(|p| p["title"] == "Proof frontier").unwrap();
+    panels.insert(index + 1, json!({
+        "title":"Revalidation","columns":1,"widgets":["revalidation"]
+    }));
+}
+
 pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
     let mut widgets: Vec<_> = KPI.iter().map(|&(field,title)| {
         let data = match field {
@@ -398,6 +430,30 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revalidation_is_an_optional_snapshot_for_both_layouts() {
+        for grid in [false, true] {
+            let mut def = definition_for(5, 120, grid);
+            assert!(!def.to_string().contains("revalidation"));
+            add_revalidation_panel(&mut def);
+            let dataset = def["datasets"].as_array().unwrap().last().unwrap();
+            assert_eq!(dataset["id"], "revalidation");
+            assert_eq!(dataset["mode"], "snapshot");
+            let dims = dataset["dimensions"].as_array().unwrap();
+            for (name, ty) in [
+                ("passes", "integer"),
+                ("stage", "string"),
+                ("last_s", "number"),
+                ("live_before", "integer"),
+                ("live_after", "integer"),
+            ] {
+                assert!(dims.iter().any(|d| d["id"] == name && d["type"] == ty));
+            }
+            assert!(def["layout"][1]["panels"].as_array().unwrap().iter()
+                .any(|panel| panel["widgets"] == json!(["revalidation"])));
+        }
+    }
 
     #[test]
     fn frontier_charts_keep_history_and_separate_counts_from_rates() {

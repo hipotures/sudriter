@@ -174,6 +174,7 @@ pub struct Display<'a> {
     pub title: &'a str,
     pub problem: String,
     pub cap: Option<usize>,
+    pub revalidate_secs: u64,
 }
 
 fn milestone(wall: f64, field: &str, value: usize) -> Value {
@@ -199,6 +200,9 @@ impl Live {
                 secs,
                 rules::mixed_grid::MixedGrid::eligible(dims, display.cap),
             );
+            if display.revalidate_secs > 0 {
+                sudriter_telemetry::add_revalidation_panel(&mut def);
+            }
             if let Some(h) = history {
                 h.annotate(&mut def);
             }
@@ -594,6 +598,9 @@ impl Live {
             "exchange":[exchange],"exchange_totals":exchange_totals,
             "flip_summary":[flips],"flip_counts":run.rows(cumulative),
             "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]});
+        if let Some(stats) = a.frontier.revalidation() {
+            datasets["revalidation"] = json!([stats]);
+        }
         if status == "running" {
             self.snapshots.omit_unchanged(&mut datasets);
         }

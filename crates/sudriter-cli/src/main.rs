@@ -39,6 +39,7 @@ Search options (rank and solve)
   --time-limit SEC  Total search time, including warmup (120 s by default).
   --warmup-secs SEC Defaults to 60 for rank, 0 for solve and resumed searches.
   --frontier-mib N  Limit the retained proof frontier (1024 MiB by default).
+  --revalidate-secs SEC  Recheck live projections periodically (0 disables).
   --debug[=FILE]    Save sampled CPU rule inputs at exit, including Ctrl+C.
 
 Resume an unfinished search (rank or solve only)
@@ -146,6 +147,10 @@ struct Options {
 }
 #[derive(Args)]
 struct Experiment {
+    /// Seconds of frontier search between in-memory revalidation passes.
+    /// Zero disables periodic revalidation, including on resume.
+    #[arg(long, value_name = "SECONDS", default_value_t = 0)]
+    revalidate_secs: u64,
     /// Experiment name in Visualis. Inherited on resume.
     #[arg(long = "experiment", visible_alias = "name", value_name = "NAME")]
     name: Option<String>,
@@ -769,8 +774,10 @@ fn main() -> Result<()> {
     }
     // Validate the graph before opening a new Visualis experiment or starting
     // its clock. A warmup could invalidate the restored rank boundary.
-    let frontier = frontier::FrontierState::default();
+    let mut frontier = frontier::FrontierState::default();
     frontier.configure(o.frontier_mib);
+    let revalidate_secs = experiment.as_ref().map_or(0, |e| e.revalidate_secs);
+    frontier.set_revalidate_secs(revalidate_secs);
     let warm = if let Some(h) = &mut history
         && verifier.install(|| h.restore_frontier(&frontier, &t, cap))?
     {
@@ -808,6 +815,7 @@ fn main() -> Result<()> {
             title,
             problem,
             cap,
+            revalidate_secs,
         },
         o.time_limit,
         history.as_ref(),
@@ -908,6 +916,11 @@ fn main() -> Result<()> {
     };
     if let Some(debug) = debug {
         debug.finish(&p, &mut result);
+    }
+    if let Ok(out) = &mut result
+        && let Some(stats) = p.lock().activity.frontier.revalidation()
+    {
+        out["revalidation"] = json!(stats);
     }
     checkpoint?;
     let stopped = p.control.finish(&p.lock().summary())?;
