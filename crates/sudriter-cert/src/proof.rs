@@ -19,6 +19,8 @@ pub enum Step {
     Flat(u8),
     Packing(u8, u8),
     PairPacking(u8),
+    PuncturedCode(u8),
+    MixedDistancePacking(u8),
     Contract(u8, u32),
     Dual(u8, Vec<(u32, u16)>),
     SubspaceDual(u8, Vec<u128>),
@@ -57,7 +59,10 @@ impl Step {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Flat(_) => "Concision",
-            Self::Packing(..) | Self::PairPacking(_) => "Packing",
+            Self::Packing(..)
+            | Self::PairPacking(_)
+            | Self::PuncturedCode(_)
+            | Self::MixedDistancePacking(_) => "Packing",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -144,6 +149,8 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
     match p {
         Step::Flat(a) => ensure!(t.support(axis(a)?).len() > r, "flattening"),
         Step::PairPacking(a) => crate::pair_packing::verify(t, axis(a)?, r)?,
+        Step::PuncturedCode(a) => crate::coding::verify(t, axis(a)?, r, true)?,
+        Step::MixedDistancePacking(a) => crate::coding::verify(t, axis(a)?, r, false)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

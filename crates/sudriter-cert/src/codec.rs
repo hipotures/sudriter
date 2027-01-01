@@ -103,6 +103,8 @@ impl<W: Write> Output<W> {
             Step::Flat(a) => self.put(&[1, *a])?,
             Step::Packing(a, k) => self.put(&[17, *a, *k])?,
             Step::PairPacking(a) => self.put(&[18, *a])?,
+            Step::PuncturedCode(a) => self.put(&[19, *a])?,
+            Step::MixedDistancePacking(a) => self.put(&[20, *a])?,
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -293,6 +295,8 @@ impl<'a> Input<'a> {
             1 => Step::Flat(self.byte()?),
             17 => Step::Packing(self.byte()?, self.byte()?),
             18 => Step::PairPacking(self.byte()?),
+            19 => Step::PuncturedCode(self.byte()?),
+            20 => Step::MixedDistancePacking(self.byte()?),
             16 => {
                 let a = self.byte()?;
                 let n = self.byte()?;
