@@ -70,8 +70,10 @@ pub mod inverse_triple;
 pub mod factor_rank_coverage;
 #[path = "rules/koszul_packing.rs"]
 pub mod koszul_packing;
+#[path = "rules/disjoint_support.rs"]
+pub mod disjoint_support;
 
-const ROOTS: [&dyn Rule; 24] = [
+const ROOTS: [&dyn Rule; 25] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -96,6 +98,7 @@ const ROOTS: [&dyn Rule; 24] = [
     &inverse_triple::InverseTriple,
     &factor_rank_coverage::FactorRankCoverage,
     &koszul_packing::KoszulPacking,
+    &disjoint_support::DisjointSupport,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -215,6 +218,9 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             continue;
         }
         if packing_done && rule.id() == RuleId::KoszulPacking {
+            continue;
+        }
+        if packing_done && rule.id() == RuleId::DisjointSupport {
             continue;
         }
         // The root scan tries both coding leaves after Packing on every open child.

@@ -127,6 +127,11 @@ impl<W: Write> Output<W> {
                 self.put(&[29, *a])?;
                 self.list(&w.pack()?)?;
             }
+            Step::DisjointSupport(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[30, *a])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -344,6 +349,12 @@ impl<'a> Input<'a> {
                 ensure!(a < 3, "invalid axis");
                 let len = self.int(crate::koszul_packing::MAX_BYTES as u32)?;
                 Step::KoszulPacking(a, crate::koszul_packing::Witness::unpack(self.take(len as usize)?)?)
+            }
+            30 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::disjoint_support::MAX_BYTES as u32)?;
+                Step::DisjointSupport(a, crate::disjoint_support::Witness::unpack(self.take(len as usize)?)?)
             }
             16 => {
                 let a = self.byte()?;

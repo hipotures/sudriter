@@ -52,8 +52,9 @@ pub enum RuleId {
     InverseTriple,
     FactorRankCoverage,
     KoszulPacking,
+    DisjointSupport,
 }
-pub const N: usize = 29;
+pub const N: usize = 30;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -84,6 +85,7 @@ pub const NAMES: [&str; N] = [
     "InverseTriple",
     "FactorRankCoverage",
     "KoszulPacking",
+    "DisjointSupport",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);

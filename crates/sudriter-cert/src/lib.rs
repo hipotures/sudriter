@@ -13,6 +13,7 @@ pub mod split_compatibility;
 pub mod inverse_triple;
 pub mod factor_rank_coverage;
 pub mod koszul_packing;
+pub mod disjoint_support;
 mod pair_packing;
 pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;
