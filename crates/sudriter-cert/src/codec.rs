@@ -116,6 +116,12 @@ impl<W: Write> Output<W> {
                 self.put(&[27, *a])?;
                 self.list(&w.pack()?)?;
             }
+            Step::FactorRankCoverage(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[28, *a])?;
+                self.list(&w.pack()?)?;
+                self.node(&w.child, d + 1)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -319,6 +325,14 @@ impl<'a> Input<'a> {
                 ensure!(a < 3, "invalid axis");
                 let len = self.int(crate::inverse_triple::MAX_BYTES as u32)?;
                 Step::InverseTriple(a, crate::inverse_triple::Witness::unpack(self.take(len as usize)?)?)
+            }
+            28 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::factor_rank_coverage::MAX_BYTES as u32)?;
+                let buf = self.take(len as usize)?;
+                let child = self.node(d + 1)?;
+                Step::FactorRankCoverage(a, crate::factor_rank_coverage::Witness::unpack(buf, child)?)
             }
             16 => {
                 let a = self.byte()?;

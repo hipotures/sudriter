@@ -43,11 +43,13 @@ pub enum Step {
     MultiPuncture(u8),
     SplitCompatibility(u8),
     InverseTriple(u8, Box<crate::inverse_triple::Witness>),
+    FactorRankCoverage(u8, Box<crate::factor_rank_coverage::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
     pub fn cells(&self) -> usize {
         match self {
+            Self::FactorRankCoverage(_, w) => w.child.cells(),
             Self::Swap(_, p) | Self::Project(_, _, p) => p.cells(),
             Self::Cover(_, _, v) => v.iter().map(|p| 1 + p.cells()).sum(),
             Self::Grid(g) => g.cells.iter().flatten().map(|p| 1 + p.cells()).sum(),
@@ -77,6 +79,7 @@ impl Step {
             Self::MultiPuncture(..) => "MultiPuncture",
             Self::SplitCompatibility(..) => "SplitCompatibility",
             Self::InverseTriple(..) => "InverseTriple",
+            Self::FactorRankCoverage(..) => "FactorRankCoverage",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -172,6 +175,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         Step::MultiPuncture(a) => crate::multi::verify(t, axis(a)?, r)?,
         Step::SplitCompatibility(a) => crate::split_compatibility::verify(t, axis(a)?, r)?,
         Step::InverseTriple(a, w) => crate::inverse_triple::verify(t, axis(a)?, r, w)?,
+        Step::FactorRankCoverage(a, w) => crate::factor_rank_coverage::verify(t, axis(a)?, r, w)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

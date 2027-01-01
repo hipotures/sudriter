@@ -16,6 +16,7 @@ pub(super) fn scan(state: &mut NodeState, b: &Budget) -> RuleOutcome {
         &rules::multi_puncture::MultiPuncture,
         &rules::split_compatibility::SplitCompatibility,
         &rules::inverse_triple::InverseTriple,
+        &rules::factor_rank_coverage::FactorRankCoverage,
     ] {
         let result = dispatch(rule, state, EventMask::ROOT, b);
         if !matches!(result, RuleOutcome::Open) {

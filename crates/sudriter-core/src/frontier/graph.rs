@@ -94,6 +94,7 @@ impl Cost {
         let mut cost = Self::root(0);
         let mut visit = |child: &Step| cost.add(Self::local(child, depth + 1)?, (0, 0));
         match p {
+            Step::FactorRankCoverage(_, w) => visit(&w.child)?,
             Step::Swap(_, child) | Step::Project(_, _, child) => visit(child)?,
             Step::Cover(_, _, xs) => {
                 for child in xs {

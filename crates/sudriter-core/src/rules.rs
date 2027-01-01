@@ -66,8 +66,10 @@ pub mod multi_puncture;
 pub mod split_compatibility;
 #[path = "rules/inverse_triple.rs"]
 pub mod inverse_triple;
+#[path = "rules/factor_rank_coverage.rs"]
+pub mod factor_rank_coverage;
 
-const ROOTS: [&dyn Rule; 22] = [
+const ROOTS: [&dyn Rule; 23] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -90,6 +92,7 @@ const ROOTS: [&dyn Rule; 22] = [
     &multi_puncture::MultiPuncture,
     &split_compatibility::SplitCompatibility,
     &inverse_triple::InverseTriple,
+    &factor_rank_coverage::FactorRankCoverage,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -203,6 +206,9 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             continue;
         }
         if packing_done && rule.id() == RuleId::InverseTriple {
+            continue;
+        }
+        if packing_done && rule.id() == RuleId::FactorRankCoverage {
             continue;
         }
         // The root scan tries both coding leaves after Packing on every open child.
