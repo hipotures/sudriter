@@ -15,6 +15,7 @@ pub mod factor_rank_coverage;
 pub mod koszul_packing;
 pub mod disjoint_support;
 pub mod weight_distribution;
+pub mod integer_cuts;
 mod pair_packing;
 pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;

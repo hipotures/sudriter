@@ -74,8 +74,10 @@ pub mod koszul_packing;
 pub mod disjoint_support;
 #[path = "rules/weight_distribution.rs"]
 pub mod weight_distribution;
+#[path = "rules/integer_cuts.rs"]
+pub mod integer_cuts;
 
-const ROOTS: [&dyn Rule; 26] = [
+const ROOTS: [&dyn Rule; 27] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -102,6 +104,7 @@ const ROOTS: [&dyn Rule; 26] = [
     &koszul_packing::KoszulPacking,
     &disjoint_support::DisjointSupport,
     &weight_distribution::WeightDistribution,
+    &integer_cuts::IntegerCuts,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -227,6 +230,9 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             continue;
         }
         if packing_done && rule.id() == RuleId::WeightDistribution {
+            continue;
+        }
+        if packing_done && rule.id() == RuleId::IntegerCuts {
             continue;
         }
         // The root scan tries both coding leaves after Packing on every open child.

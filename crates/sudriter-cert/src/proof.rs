@@ -47,6 +47,7 @@ pub enum Step {
     KoszulPacking(u8, Box<crate::koszul_packing::Witness>),
     DisjointSupport(u8, Box<crate::disjoint_support::Witness>),
     WeightDistribution(u8, Box<crate::weight_distribution::Witness>),
+    IntegerCuts(u8, Box<crate::integer_cuts::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -86,6 +87,7 @@ impl Step {
             Self::KoszulPacking(..) => "KoszulPacking",
             Self::DisjointSupport(..) => "DisjointSupport",
             Self::WeightDistribution(..) => "WeightDistribution",
+            Self::IntegerCuts(..) => "IntegerCuts",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -185,6 +187,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         Step::KoszulPacking(a, w) => crate::koszul_packing::verify(t, axis(a)?, r, w)?,
         Step::DisjointSupport(a, w) => crate::disjoint_support::verify(t, axis(a)?, r, w)?,
         Step::WeightDistribution(a, w) => crate::weight_distribution::verify(t, axis(a)?, r, w)?,
+        Step::IntegerCuts(a, w) => crate::integer_cuts::verify(t, axis(a)?, r, w)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

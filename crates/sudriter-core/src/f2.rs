@@ -54,8 +54,9 @@ pub enum RuleId {
     KoszulPacking,
     DisjointSupport,
     WeightDistribution,
+    IntegerCuts,
 }
-pub const N: usize = 31;
+pub const N: usize = 32;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -88,6 +89,7 @@ pub const NAMES: [&str; N] = [
     "KoszulPacking",
     "DisjointSupport",
     "WeightDistribution",
+    "IntegerCuts",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);

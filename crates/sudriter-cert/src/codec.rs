@@ -137,6 +137,11 @@ impl<W: Write> Output<W> {
                 self.put(&[31, *a])?;
                 self.list(&w.pack()?)?;
             }
+            Step::IntegerCuts(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[32, *a])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -366,6 +371,12 @@ impl<'a> Input<'a> {
                 ensure!(a < 3, "invalid axis");
                 let len = self.int(crate::weight_distribution::MAX_BYTES as u32)?;
                 Step::WeightDistribution(a, crate::weight_distribution::Witness::unpack(self.take(len as usize)?)?)
+            }
+            32 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::integer_cuts::MAX_BYTES as u32)?;
+                Step::IntegerCuts(a, crate::integer_cuts::Witness::unpack(self.take(len as usize)?)?)
             }
             16 => {
                 let a = self.byte()?;

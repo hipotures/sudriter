@@ -20,6 +20,7 @@ pub(super) fn scan(state: &mut NodeState, b: &Budget) -> RuleOutcome {
         &rules::koszul_packing::KoszulPacking,
         &rules::disjoint_support::DisjointSupport,
         &rules::weight_distribution::WeightDistribution,
+        &rules::integer_cuts::IntegerCuts,
     ] {
         let result = dispatch(rule, state, EventMask::ROOT, b);
         if !matches!(result, RuleOutcome::Open) {
