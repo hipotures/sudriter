@@ -590,7 +590,7 @@ fn large_root_reports_real_skips_and_rechecks_packing_on_resume() {
         }
         let out = success(&mut segment(&dir, &args));
         assert_eq!(out["verdict"], "UNKNOWN");
-        assert_eq!(out["lower"], 26);
+        assert_eq!(out["lower"], 25);
         let file = dir.join(out["checkpoint"].as_str().unwrap());
         let manifest = read(&file);
         let graph = &manifest["frontier"];

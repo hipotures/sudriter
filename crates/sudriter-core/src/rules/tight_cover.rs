@@ -5,12 +5,6 @@ use sudriter_cert::{TightCover as Proof, classes::Basis, image, insert};
 
 pub struct TightCover;
 
-// Pairwise disjoint supports force one of the three projections to
-// use at most half of each input dimension simultaneously.
-fn room(a: usize, b: usize, r: usize) -> bool {
-    (r / 2 + 1).max(r.saturating_mul(2).saturating_add(1) / 3) <= (a / 2) * (b / 2)
-}
-
 // Solve P S <= S for the matrix entries of P. Keep only the invertible
 // solutions. No preferred coordinates or supplied symmetry group are needed.
 fn transports(t: &TensorF2) -> Vec<Vec<u32>> {
@@ -153,7 +147,6 @@ impl Rule for TightCover {
             && (3..=6).contains(&a)
             && (2..=8).contains(&b)
             && s.cap >= 2
-            && room(a, b, s.cap)
             && 2 * c > s.cap
             && 3 * c + 2 > 2 * s.cap
             && fits(s))
@@ -161,9 +154,6 @@ impl Rule for TightCover {
     fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
         let t = &s.tensor;
         let [a, n, _] = t.dims;
-        if !room(a, n, s.cap) {
-            return Open;
-        }
         let group = transports(t);
         if group.len() < 2 {
             return Open;
@@ -241,17 +231,4 @@ impl Rule for TightCover {
         }
         Open
     }
-}
-
-#[test]
-fn half_support_filter_runs_before_transport_search() {
-    assert!(!room(3, 5, 4));
-    assert!(!room(4, 5, 7));
-    assert!(room(4, 5, 6));
-    let mut s = NodeState::new(TensorF2::zero([4, 5, 6]), 7);
-    assert_eq!(TightCover.probe(&s, EventMask::ROOT), Applicability::Skip);
-    assert!(matches!(
-        TightCover.apply(&mut s, Budget::new(1, Duration::from_secs(1))),
-        Open
-    ));
 }
