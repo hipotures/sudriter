@@ -37,6 +37,13 @@ impl frontier::Exchange for Exchange<'_> {
     fn enabled(&self) -> bool {
         self.online.load(Acquire)
     }
+    fn improved_seed(&self, shorter_than: usize) -> Option<Vec<Term>> {
+        if (self.activity.best.load(Acquire) as usize) < shorter_than {
+            self.activity.best_model()
+        } else {
+            None
+        }
+    }
     fn observe(&self, start: Instant, end: Instant, nodes: u64, rules: u64) {
         self.activity.mark_cpu(start, end, nodes, rules);
     }

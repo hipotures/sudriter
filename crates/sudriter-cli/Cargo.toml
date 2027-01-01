@@ -68,6 +68,10 @@ required-features = ["frontier-bench"]
 name = "scorecard"
 path = "../../tests/scorecard.rs"
 
+[[example]]
+name = "fiber-probe"
+path = "../../tests/fiber_probe.rs"
+
 [[test]]
 name = "replay"
 path = "../../tests/replay.inc.rs"

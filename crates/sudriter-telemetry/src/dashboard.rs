@@ -30,7 +30,9 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 | "this_run" | "all_runs" | "result" | "action" | "reason" | "activity" => "string",
                 "wall" | "solve_ms" | "verify_ms" | "time_ms" | "raw" | "zstd" | "share"
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
-                | "cpu" | "cuda" | "memory" => "number",
+                | "cpu" | "cuda" | "memory" | "expanded_s" | "refuted_s" | "exclusions_s" => {
+                    "number"
+                }
                 _ => "integer",
             };
             let mut d = json!({"id":name,"type":ty});
@@ -42,6 +44,18 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 d["label"] = json!("Yield");
             } else if name == "ran_count" {
                 d["label"] = json!("Calls");
+            } else if id == "root_coverage" {
+                d["label"] = json!(match name {
+                    "root_settled" => "Settled",
+                    "models_a" => "A",
+                    "models_b" => "B",
+                    "models_c" => "C",
+                    "feasible_a" => "Rank A",
+                    "feasible_b" => "Rank B",
+                    "feasible_c" => "Rank C",
+                    "root_fibers" => "Fibers",
+                    _ => name,
+                });
             } else if id == "exchange" {
                 let (_, label) = EXCHANGE.iter().find(|(field, _)| *field == name).unwrap();
                 d["label"] = json!(label);
@@ -90,6 +104,9 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                     | "gap"
                     | "cpu"
                     | "cuda"
+                    | "expanded_s"
+                    | "refuted_s"
+                    | "exclusions_s"
                     | "sat_hit"
                     | "unsat_proven"
                     | "ratio"
@@ -115,6 +132,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "yield_sec" => "cuts/s",
                 "flip_rate" => "flips/s",
                 "cpu" | "cuda" => "M/s",
+                "expanded_s" | "refuted_s" | "exclusions_s" => "/s",
                 "memory" => "MiB",
                 "verify_rate" => "cells/s",
                 "emit_rate" => "MB/s",
@@ -166,9 +184,20 @@ fn chart(
         if id == "frontier_trend" {
             s["step"] = json!("end");
             s["showSymbol"] = json!(false);
-            if y == "open" {
-                s["lineStyle"] = json!({"width":3});
-            }
+            s["lineStyle"] = json!({"width":3});
+            s["name"] = json!("Open nodes");
+        }
+        if id == "frontier_speed" {
+            // Each sample measures the interval ending at this timestamp.
+            s["step"] = json!("start");
+            s["connectNulls"] = json!(false);
+            s["symbolSize"] = json!(4);
+            s["name"] = json!(match y {
+                "expanded_s" => "Expanded/s",
+                "refuted_s" => "Refuted/s",
+                "exclusions_s" => "Exclusions/s",
+                _ => y,
+            });
         }
         if id == "bounds" {
             s["step"] = json!("end");
@@ -253,9 +282,12 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  json!({"id":"result","kind":"kpi","title":"Result","datasets":["outcome"],"field":"result","reduce":"last"}),
  bounds(),
  timeline(),
- chart("frontier_trend","Proof frontier over time","frontier_history","wall","Count","",&["open","refuted","exclusions"]),
+ chart("frontier_trend","Open frontier nodes","frontier_history","wall","Nodes","",&["open"]),
+ chart("frontier_speed","Frontier throughput","frontier_rates","wall","Events/s","",&["expanded_s","refuted_s","exclusions_s"]),
+ json!({"id":"root_coverage","kind":"table","title":"Root directions and feasible span ranks","datasets":["root_coverage"],
+ "description":"Settled includes verified models and refutations. A, B and C count feasible directions. Rank measures their span on each axis. Fibers counts distinct completed lift problems for this target."}),
  json!({"id":"tree","kind":"table","title":"Current frontier","datasets":["frontier_summary"],
- "description":"Closed includes nodes with a verified model and refuted nodes. One refuted child can exclude several parent directions. Counts reset at each new target."}),
+ "description":"Closed includes retained models and refutations. One refutation can exclude several directions. Collection can reduce graph counts. Reclaimed memory includes released lift reservations and is cumulative per target."}),
  json!({"id":"child_rules","kind":"table","title":"Current frontier · child nodes, root revisits and nested calls","datasets":["descendant_rules"],
  "description":"Includes work restored for this target. Prunes count local cuts. Successful lifts appear as parent models in the CPU ↔ GPU table."}),
  json!({"id":"bridge","kind":"table","title":"CPU ↔ GPU and lifts","datasets":["exchange_totals"]}),
@@ -282,6 +314,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
         "Root decisions describe direct probes on the initial tensor. A skipped probe can run later on a quotient or in a nested call. ",
         "Frontier counters include child work, root revisits and lifts for the current target, including restored work. ",
         "Closed nodes include models and refutations. Exclusions count parent directions ruled out by child refutations. ",
+        "Frontier rates use work since the preceding sample. Each run and target starts with a fresh baseline. ",
         "Timeline markers group root pass events by rule in 100 ms intervals. The time is the first event and the span covers the first to last event in microseconds. ",
         "Engine identifies the flip backend. Flips shows the count and average per second for this run. Σ Flips includes all previous runs in this chain. ",
         "K, M, B and T denote thousands, millions, billions and trillions. ",
@@ -300,6 +333,8 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  dataset("root_pass","snapshot","rule action shape target reason"),
  dataset("descendant_rules","snapshot","rule ran_count prunes time_ms"),
  dataset("frontier_history","append","wall open refuted exclusions"),
+ dataset("frontier_rates","append","wall expanded_s refuted_s exclusions_s"),
+ dataset("root_coverage","snapshot","root_settled models_a models_b models_c feasible_a feasible_b feasible_c root_fibers"),
  dataset("frontier_summary","snapshot","expanded open closed witnesses refuted max_depth cache_hits exclusions restored proof_limits"),
  dataset("proof_frontier","snapshot","expanded open closed max_depth cache_hits exclusions restored memory limited"),
  dataset("proof_frontier_v2","snapshot","expanded open closed witnesses refuted max_depth cache_hits exclusions restored memory limited memory_pending proof_limits"),
@@ -315,7 +350,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  {"title":"Search","panels":[
  {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
  {"title":"Convergence","columns":2,"widgets":["bounds","frontier_trend"]},
- {"title":"Proof frontier","columns":1,"widgets":["tree"]},
+ {"title":"Proof frontier","columns":2,"widgets":["frontier_speed","root_coverage","tree"]},
  {"title":"Current target","columns":3,"widgets":["counts","jobs","bridge","child_rules","root_decisions"]},
  {"title":"CPU reductions","columns":1,"widgets":["timeline"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},
@@ -333,4 +368,45 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
             .retain(|p| p["widgets"][0] != "frontier");
     }
     definition
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontier_charts_keep_history_and_separate_counts_from_rates() {
+        let def = definition_for(5, 120, false);
+        let find = |group: &str, id: &str| {
+            def[group]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(
+            find("datasets", "frontier_history"),
+            &dataset("frontier_history", "append", "wall open refuted exclusions")
+        );
+        let trend = &find("widgets", "frontier_trend")["option"]["series"];
+        assert_eq!(trend.as_array().unwrap().len(), 1);
+        assert_eq!(trend[0]["encode"]["y"], "open");
+        let rates = find("datasets", "frontier_rates");
+        assert_eq!(rates["mode"], "append");
+        let speed = &find("widgets", "frontier_speed")["option"]["series"];
+        assert_eq!(speed.as_array().unwrap().len(), 3);
+        for (i, field) in ["expanded_s", "refuted_s", "exclusions_s"]
+            .iter()
+            .enumerate()
+        {
+            let dimension = &rates["dimensions"][i + 1];
+            assert_eq!(dimension["id"], *field);
+            assert_eq!(dimension["type"], "number");
+            assert_eq!(dimension["nullable"], true);
+            assert_eq!(speed[i]["encode"]["y"], *field);
+            assert_eq!(speed[i]["connectNulls"], false);
+        }
+        assert_eq!(find("datasets", "root_coverage")["mode"], "snapshot");
+    }
 }

@@ -53,6 +53,10 @@ On the small-mode backend, an open local pass can spawn a mandatory cover. Choos
 
 The scheduler considers axes of dimension 2 through 32. Through dimension 11 it scores masks by a Walsh transform and updates contractions in Gray order. For wider axes it tests a basis of masks orthogonal to the directions with verified quotient models and also tries prefix sums of that basis. Linearity guarantees that the basis detects a nonzero contraction if one exists in this subspace. This need not find the cheapest mask. The scheduler generates a single missing direction at a time and stores a 64-bit cursor. It checks a resumed prefix by counting distinct recorded edges. SDT v2 accepts at most 1,024 children in a single Cover step, so an oversized cover can supply exclusions and lifted models but cannot serve as direct refutation evidence.
 
+For a symmetric product the scheduler transports verified input witnesses by elementary congruences and by swapping the inputs and transposing the output. With an elementary generator P, the input substitutions are PAPᵀ and P⁻ᵀBP⁻¹. Their product is P(AB)P⁻¹. A quotient arriving without a root seed can first take the zero section and fill the remaining kernel slice by ordinary matrix factorization. The new kernel terms disappear in the transported quotient. Each emitted model passes both the raw quotient check and the normalized child check.
+
+A verified quotient witness marks a feasible direction. If h·x = 1, the current cover loses its generator and unshared, unsolved siblings. Settled edges remain available. Worker revisions guard against an old result reinstating the cover. The Walsh search rejects masks meeting any feasible direction. Only a refuted child contributes to the exclusion mask.
+
 Each child uses pivot coordinates of the quotient supports, with a section for lifting. Axis permutations are ordered by dimensions and then coefficient words. A hash lookup checks the full normalized tensor and cap before sharing a node. Exclusions are derived from refuted outgoing edges and impose no inherited assumptions. This shares identical normalized subproblems without assuming general linear equivalence. Proof emission expands a shared recipe at each use, with the corresponding projection and permutation steps. The checker needs no cache or node identities.
 
 One scheduler owns the graph and sends bounded jobs to a Rayon pool. It generates children lazily. At large gaps it samples a bounded set of root children early. Within two quotient steps of the five-generator range it can balance the short axes at comparable cover costs. Parent revisits, smaller gaps and denser exclusions take priority. At equal gaps and cut densities the scheduler prefers smaller children to generating further siblings. FIFO aging gives older work a turn. Tight gaps get larger local budgets. A refuted child excludes its direction in each live parent and triggers an exclusion event and a fresh pass. Closing a parent cancels work that no other live parent needs. The `--frontier-mib` budget covers estimated retained node, edge, recipe and lift storage. No disk spill is used. A refused allocation, missing cover or exhausted search budget cannot establish a refutation.
@@ -67,7 +71,11 @@ A revisit tries eligible pairs of axes by swapping both the problem and its excl
 
 For descendant nodes, MixedGrid estimates the cell count, the cost of the class tables and the smallest possible label deficit before scheduling work. It divides the node allowance across the cells. A high-gap descendant with zero excluded cells at the full cell allowance yields to the queue before trying more mask pairs. Skipping a grid leaves the node open. The original root grid search applies through combined width 16. Direct quotient covers support input widths through 11, with the wider scans sharing a root allowance. A child direction that fails to close stops that cover.
 
-For a verified child model the scheduler restores coordinates and searches the binary fiber choices in resumable Gray-order chunks. An exact matrix factorization supplies the missing kernel slice when it fits the parent cap. Successful lifts can continue up multiple edges. Up to 64 terms the cursor spans the full choice space. Larger models use disjoint windows of up to 20 terms. Eligible small matrices use 32 parallel lanes on AVX-512F/BW hosts or two groups of 16 on AVX2, with a scalar fallback. A failed lift is inconclusive.
+For a verified child with one free slot, write the missing slice as M + Σᵢ αᵢ bᵢ cᵢᵀ. Two row masks can reject a fiber if their images under M remain independent modulo the long factors of every product touched by either mask. In the resulting two-column projection the variable terms vanish and a rank-two minor survives. Otherwise, when the directional search fits, eliminate the α columns once and solve the remaining binary equations for v for each nonzero short factor u. The choice v = 0 includes zero residual. A successful back substitution reconstructs and verifies the entire parent.
+
+The completed-fiber identifier covers the root axis, direction, length and reduced row space of the unaffected outer products. The tensor and cap are fixed within a frontier. The identifier only counts work. It cannot certify an exclusion or suppress a lift. A completed reserved root job can exchange its slot for this identifier at a full memory budget.
+
+For other lifts, the scheduler restores coordinates and searches the binary fiber choices in resumable Gray-order chunks. An exact matrix factorization supplies the missing kernel slice when it fits the parent cap. Successful lifts can continue up multiple edges. Up to 64 terms the cursor spans the full choice space. Larger models use disjoint windows of up to 20 terms. Eligible small matrices use 32 parallel lanes on AVX-512F/BW hosts or two groups of 16 on AVX2, with a scalar fallback. A failed lift is inconclusive.
 
 ### Device execution
 
@@ -149,7 +157,23 @@ layout depends on field order, enum ordinals and integer encoding. Bump
 the format version for incompatible changes. The loader bounds block
 sizes and total decoded bytes before restoring the graph.
 
-For a fixed target, node IDs are append-only and closed nodes are immutable.
+At 75% of the frontier budget, the scheduler prefers greater depth within
+each priority tier. FIFO turns continue. Ordinary priorities return at 50%.
+Each refuted child releases both reserved lift slots on every incoming edge.
+The manifest flag `release_refuted_slots` selects this accounting. A missing
+flag selects the original charge for validation, then the scheduler credits
+the slots once when rebuilding parent links.
+
+At 87.5% occupancy, or earlier on blocked allocations, the coordinator can
+drain CPU jobs and collect obsolete edges. Further passes are spaced by
+growth or by a substantial batch of obsolete edges. The final pass runs
+before handing off an unfinished frontier for checkpointing. Collection retains all edges still attached to open nodes. Witnesses and self-contained refutations need no children. Cover proofs retain exactly their chosen hyperplane. Traversal starts at the root and every refuted node, so a cancelled branch cannot erase independent refutations or their premises. A detached proof becomes a parent exclusion only after an exact quotient match. The coordinator compacts IDs in memory,
+remaps live jobs and queues, and rejects late device replies for older
+ID ranges. Root replies remain valid. No collection writes to disk.
+
+Between collections, node IDs are append-only and closed nodes are immutable.
+If compaction changes the previously packed prefix, the next save builds
+a fresh base. Earlier manifests and packs remain untouched.
 A validated restore remembers which IDs already have sealed records.
 Each subsequent save carries forward those references and packs newly
 closed nodes separately. Open nodes use stable ID ranges. Matching open
@@ -171,7 +195,7 @@ directions and checks the length and fingerprint. The standalone verifier
 still receives a complete ordinary SDT certificate. Changes to the
 optimized trace generator must preserve the version 4 reconstruction path.
 
-The CLI syncs and publishes the new immutable pack before publishing its
+The CLI batches checkpoint writes in a 4 MiB buffer. It syncs and publishes the new immutable pack before publishing its
 manifest and then updating the latest-ID pointers. An interruption between
 publications can leave an unreferenced pack. Older manifests remain usable.
 The CLI reports the total new manifest and pack bytes for that segment.

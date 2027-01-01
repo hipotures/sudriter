@@ -2,8 +2,12 @@
 //! own local rule state and return immutable answers tagged with a revision.
 mod blocks;
 mod compact;
+mod fibers;
 mod geometry;
 mod graph;
+mod orbit;
+pub use fibers::fiber_id;
+pub use orbit::feasible_orbit;
 mod lifting;
 mod scheduler;
 #[cfg(feature = "replay-fixtures")]
@@ -11,7 +15,7 @@ pub mod testing;
 use crate::*;
 use anyhow::{Result, ensure};
 pub use graph::Snapshot;
-pub use lifting::{Chunk, lift_chunk};
+pub use lifting::{Chunk, FiberDecision, OneSlot, lift_chunk, one_slot};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Mutex,
@@ -22,6 +26,19 @@ use std::time::Instant;
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Metrics {
     pub idle: bool,
+    /// Edges with verified models or refutations, including shared children.
+    #[serde(default)]
+    pub root_settled: u64,
+    #[serde(default)]
+    pub root_feasible: [u64; 3],
+    #[serde(default)]
+    pub feasible_rank: [u64; 3],
+    #[serde(default)]
+    pub root_fibers: u64,
+    #[serde(default)]
+    pub cumulative_refuted: u64,
+    #[serde(default)]
+    pub cumulative_exclusions: u64,
     pub expanded: u64,
     pub open: u64,
     pub closed: u64,
@@ -50,6 +67,15 @@ pub struct Metrics {
     pub reopened: u64,
     pub bytes: u64,
     pub limited: u64,
+    /// Cumulative budget credits, including reservations for impossible lifts.
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+    #[serde(default)]
+    pub collected_nodes: u64,
+    #[serde(default)]
+    pub collected_exclusions: u64,
+    #[serde(default)]
+    pub collections: u64,
 }
 impl Metrics {
     fn close(&mut self, refuted: bool) {
@@ -57,6 +83,7 @@ impl Metrics {
         self.closed += 1;
         if refuted {
             self.refuted += 1;
+            self.cumulative_refuted += 1;
         } else {
             self.witnesses += 1;
         }
@@ -98,6 +125,10 @@ pub trait Exchange: Sync {
     /// Validate and publish a terminal answer before joining cancelled tasks.
     fn decide(&self, answer: RuleOutcome) -> Result<()>;
     fn enabled(&self) -> bool;
+    /// Return a new verified root incumbent only when its length improves.
+    fn improved_seed(&self, _shorter_than: usize) -> Option<Vec<Term>> {
+        None
+    }
     fn observe(&self, start: Instant, end: Instant, nodes: u64, rules: u64);
     fn send(&self, id: usize, t: &TensorF2, cap: usize, seed: Vec<Term>) -> bool;
     fn receive(&self) -> Option<Incoming>;
@@ -151,7 +182,12 @@ impl FrontierState {
         let limit = self.limit.load(Relaxed);
         let refuted = saved.validate(t, cap, limit)?;
         saved.upgrade(limit)?;
+        saved.rebuild_root_progress();
         let m = &mut saved.metrics;
+        m.cumulative_refuted = m.cumulative_refuted.max(refuted);
+        m.cumulative_exclusions = m
+            .cumulative_exclusions
+            .max(m.exclusions.saturating_add(m.collected_exclusions));
         m.refuted = refuted;
         m.witnesses = m.closed - refuted;
         m.memory_pending = 0;
@@ -184,9 +220,12 @@ impl FrontierState {
             // Root closure cancels the entire graph without walking it.
             engine.graph.metrics.memory_pending = 0;
         }
-        self.publish(&engine.graph);
         if !engine.graph.nodes[0].closed() && engine.graph.metrics.open > 0 {
-            *self.saved.lock().unwrap() = Some(engine.graph);
+            let saved = engine.into_checkpoint();
+            self.publish(&saved);
+            *self.saved.lock().unwrap() = Some(saved);
+        } else {
+            self.publish(&engine.graph);
         }
         Ok(())
     }

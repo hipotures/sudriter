@@ -917,7 +917,9 @@ mod tests {
         assert_eq!(a.gpu_batches.load(Relaxed), 2);
         let expected: u64 = once
             .records
-            .chunks_exact(RECORD)
+            .as_chunks::<RECORD>()
+            .0
+            .iter()
             .map(|w| u64::from(w[3]))
             .sum();
         assert!(expected > 0);
@@ -933,7 +935,14 @@ mod tests {
             true,
             &a,
         )?;
-        assert!(paired.records.chunks_exact(RECORD).all(|w| w[3] == 0));
+        assert!(
+            paired
+                .records
+                .as_chunks::<RECORD>()
+                .0
+                .iter()
+                .all(|w| w[3] == 0)
+        );
         assert_eq!(a.gpu_flips.load(Relaxed), expected);
         Ok(())
     }

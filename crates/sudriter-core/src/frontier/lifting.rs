@@ -4,12 +4,26 @@
 use crate::{Budget, TensorF2, Term, ones, valid};
 use sudriter_cert::insert;
 
+mod exact;
+pub use exact::{OneSlot, one_slot};
+
+/// A completed decision about a single supplied quotient decomposition.
+/// None of these outcomes can close a quotient direction as UNSAT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FiberDecision {
+    Model,
+    Minor,
+    Infeasible,
+}
+
 pub struct Chunk {
     pub model: Option<Vec<Term>>,
     /// First unexamined index. A successful lift needs no further work.
     pub next: Option<u64>,
-    /// Minimum kernel rank in this chunk, or usize::MAX before the first trial.
+    /// Minimum observed kernel rank, or usize::MAX when no rank was measured.
     pub residual: usize,
+    /// Only populated when one extra term suffices to define the whole search.
+    pub one_slot: Option<FiberDecision>,
 }
 
 // A full 64-term search fits the cursor space, including its last index.
@@ -150,16 +164,36 @@ struct Edge<'a> {
     terms: &'a [Term],
 }
 
-impl Edge<'_> {
-    /// Undo the quotient's deleted pivot coordinate. Eliminate the residual
-    /// into rank-one matrices with the kernel direction on the missing axis.
-    fn restore(&self, first: usize, mut choice: u64, mut rows: Vec<u32>) -> Option<Vec<Term>> {
+impl<'a> Edge<'a> {
+    fn new(parent: &'a TensorF2, axis: usize, x: u32, terms: &'a [Term], cap: usize) -> Self {
+        Self {
+            parent,
+            axis,
+            x,
+            terms,
+            cap,
+            // Contraction returns the two surviving axes in their original order.
+            row: usize::from(axis == 0),
+            col: if axis == 2 { 1 } else { 2 },
+            pivot: x & x.wrapping_neg(),
+        }
+    }
+
+    /// Undo the quotient's deleted pivot coordinate.
+    fn section(&self) -> Vec<Term> {
         let low = self.pivot - 1;
         let mut out = self.terms.to_vec();
         for v in &mut out {
             let y = v[self.axis];
             v[self.axis] = (y & low) | ((y & !low) << 1);
         }
+        out
+    }
+
+    /// Eliminate the residual into rank-one matrices with the kernel
+    /// direction on the missing axis.
+    fn restore(&self, first: usize, mut choice: u64, mut rows: Vec<u32>) -> Option<Vec<Term>> {
+        let mut out = self.section();
         while choice != 0 {
             out[first + choice.trailing_zeros() as usize][self.axis] ^= self.x;
             choice &= choice - 1;
@@ -181,10 +215,58 @@ impl Edge<'_> {
     }
 }
 
+/// Choose the zero section of the quotient and complete its kernel slice
+/// without a rank target. Transporting this parent and projecting back along
+/// the transformed direction removes exactly the added kernel terms.
+pub(super) fn orbit_parent(t: &TensorF2, axis: usize, x: u32, w: &[Term]) -> Option<Vec<Term>> {
+    let edge = Edge::new(t, axis, x, w, usize::MAX);
+    edge.restore(0, 0, t.contraction(axis, edge.pivot))
+}
+
+/// Try the exact one-slot decision on a fresh lift when its directional
+/// systems fit in one work unit. A saved cursor always resumes Gray order.
+pub fn lift_chunk(
+    t: &TensorF2,
+    axis: usize,
+    x: u32,
+    w: &[Term],
+    r: usize,
+    offset: u64,
+    b: &Budget,
+) -> Chunk {
+    if r.checked_sub(w.len()) == Some(1) && offset == 0 && axis < 3 {
+        let edge = Edge::new(t, axis, x, w, r);
+        let width = t.dims[edge.row].min(t.dims[edge.col]);
+        // A shorter Gray traversal also decides the entire fiber.
+        if width <= 32 && width <= w.len() && (1u64 << width) <= b.nodes as u64 {
+            // A local time slice can expire during elimination. Reserve one
+            // Gray choice so the next slice always has a genuine cursor.
+            let mut first = lift_gray(t, axis, x, w, r, 0, &b.limited(1));
+            if first.next == Some(1) {
+                let base = t.contraction(axis, edge.pivot);
+                let decision = match exact::solve(&edge, &base, &b.limited(b.nodes - 1)) {
+                    OneSlot::Model(model) => {
+                        first.residual = model.len() - w.len();
+                        first.model = Some(model);
+                        FiberDecision::Model
+                    }
+                    OneSlot::Minor => FiberDecision::Minor,
+                    OneSlot::Infeasible => FiberDecision::Infeasible,
+                    OneSlot::Incomplete => return first,
+                };
+                first.next = None;
+                first.one_slot = Some(decision);
+            }
+            return first;
+        }
+    }
+    lift_gray(t, axis, x, w, r, offset, b)
+}
+
 /// Search at most b.nodes binary fiber choices, starting at an arbitrary
 /// saved offset. The input terms must be in the raw quotient coordinates.
 /// Empty or invalid candidates cannot establish a negative result.
-pub fn lift_chunk(
+pub fn lift_gray(
     t: &TensorF2,
     axis: usize,
     x: u32,
@@ -197,6 +279,7 @@ pub fn lift_chunk(
         model: None,
         next: None,
         residual: usize::MAX,
+        one_slot: None,
     };
     if axis >= 3
         || t.validate().is_err()
@@ -207,21 +290,9 @@ pub fn lift_chunk(
     {
         return result;
     }
-    // Contraction returns the two surviving axes in their original order.
-    let row = usize::from(axis == 0);
-    let col = if axis == 2 { 1 } else { 2 };
-    let pivot = x & x.wrapping_neg();
-    let edge = Edge {
-        parent: t,
-        cap: r,
-        axis,
-        row,
-        col,
-        x,
-        pivot,
-        terms: w,
-    };
-    let base = t.contraction(axis, pivot);
+    let edge = Edge::new(t, axis, x, w, r);
+    let (row, col) = (edge.row, edge.col);
+    let base = t.contraction(axis, edge.pivot);
     let goal = r - w.len();
     let width = if w.len() > 64 { WINDOW } else { w.len() };
     let mut cursor = u128::from(offset);
@@ -289,6 +360,9 @@ pub fn lift_chunk(
                         let delta = gray(lane as u64);
                         update(&mut rows, products, delta);
                         result.model = edge.restore(first, choice ^ delta, rows);
+                        if goal == 1 && result.model.is_some() {
+                            result.one_slot = Some(FiberDecision::Model);
+                        }
                         return result;
                     }
                 }
@@ -298,11 +372,17 @@ pub fn lift_chunk(
             result.residual = result.residual.min(capped_rank(&rows, result.residual));
             if result.residual <= goal {
                 result.model = edge.restore(first, choice, rows);
+                if goal == 1 && result.model.is_some() {
+                    result.one_slot = Some(FiberDecision::Model);
+                }
                 return result;
             }
             cursor += 1;
         }
         if cursor == last && first + count == w.len() {
+            if goal == 1 && offset == 0 && w.len() <= 64 {
+                result.one_slot = Some(FiberDecision::Infeasible);
+            }
             return result;
         }
     }

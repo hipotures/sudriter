@@ -2,7 +2,7 @@ use super::*;
 use anyhow::Context;
 use rayon::prelude::*;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     sync::OnceLock,
 };
 use sudriter_cert::{MAX_DEPTH, MAX_OBJECTS};
@@ -221,6 +221,15 @@ pub(super) enum Phase {
     Refuted(Recipe),
     Witness(Vec<Term>, Origin),
 }
+/// Direction status is derived from the verified child, never stored as a
+/// separate exclusion bit. Sharing a child cannot change this distinction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Direction {
+    Open,
+    Feasible,
+    Excluded,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Node {
     pub tensor: TensorF2,
@@ -244,11 +253,19 @@ impl Node {
             queued_at: None,
         }
     }
+    pub(super) fn direction(&self) -> Direction {
+        match self.phase {
+            Phase::Witness(..) => Direction::Feasible,
+            Phase::Refuted(_) => Direction::Excluded,
+            _ => Direction::Open,
+        }
+    }
+
     pub fn closed(&self) -> bool {
-        matches!(self.phase, Phase::Refuted(_) | Phase::Witness(..))
+        self.direction() != Direction::Open
     }
     pub fn refuted(&self) -> bool {
-        matches!(self.phase, Phase::Refuted(_))
+        self.direction() == Direction::Excluded
     }
     pub fn edge(&self, a: usize, x: u32) -> Option<Edge> {
         self.edges
@@ -297,12 +314,16 @@ impl Node {
     // Each edge can always carry one primary and one alternate model. The
     // latter is an emergency slot. Ordinary alternatives pay their own cost.
     pub fn edge_bytes(child_cap: usize) -> usize {
-        EDGE_BYTES + 2 * LiftJob::charge(child_cap)
+        EDGE_BYTES + Self::lift_reserve(child_cap)
+    }
+
+    pub fn lift_reserve(child_cap: usize) -> usize {
+        2 * LiftJob::charge(child_cap)
     }
 }
-const EDGE_BYTES: usize = 256;
+pub(super) const EDGE_BYTES: usize = 256;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum LiftSlot {
     Primary,
     Alternate,
@@ -334,12 +355,23 @@ impl LiftJob {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub(super) version: u32,
+    // Older manifests charged two lift slots even for a refuted child.
+    #[serde(default)]
+    pub(super) release_refuted_slots: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) blocks: Option<blocks::Index>,
     #[serde(skip)]
     pub(super) base: blocks::Base,
     pub(super) nodes: Vec<Node>,
     pub(super) lifts: VecDeque<LiftJob>,
+    // Telemetry only. A digest is never evidence for a cut or a reason to
+    // skip a proof or a lift after restoring an untrusted checkpoint.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) completed_fibers: BTreeSet<[u8; 32]>,
+    // Each reserved root job can permanently exchange its term storage
+    // for a completed digest even when the frontier has no headroom.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) retired_slots: BTreeSet<(usize, u32, LiftSlot)>,
     // Version 1 deferred a reference to a canonical witness. Verify those
     // references before converting them to ordinary primary lifts.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
@@ -352,6 +384,39 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) const FIBER_BYTES: usize = 128;
+    pub(super) fn fiber_bytes(&self) -> usize {
+        self.completed_fibers
+            .len()
+            .saturating_sub(self.retired_slots.len())
+            .saturating_mul(Self::FIBER_BYTES)
+    }
+
+    pub(super) fn root_progress(&mut self, basis: &mut [[u32; 32]; 3], e: Edge) {
+        match self.nodes[e.to].direction() {
+            Direction::Feasible => {
+                self.metrics.root_feasible[e.axis] += 1;
+                self.metrics.feasible_rank[e.axis] +=
+                    u64::from(sudriter_cert::insert(&mut basis[e.axis], e.x));
+            }
+            Direction::Excluded => (),
+            Direction::Open => return,
+        }
+        self.metrics.root_settled += 1;
+    }
+
+    pub(super) fn rebuild_root_progress(&mut self) -> [[u32; 32]; 3] {
+        let mut basis = [[0; 32]; 3];
+        self.metrics.root_fibers = self.completed_fibers.len() as u64;
+        self.metrics.root_settled = 0;
+        self.metrics.root_feasible = [0; 3];
+        self.metrics.feasible_rank = [0; 3];
+        for i in 0..self.nodes[0].edges.len() {
+            let e = self.nodes[0].edges[i];
+            self.root_progress(&mut basis, e);
+        }
+        basis
+    }
     pub(super) fn new(t: TensorF2, cap: usize) -> Self {
         let root = Node::new(t, cap);
         let metrics = Metrics {
@@ -361,10 +426,13 @@ impl Snapshot {
         };
         Self {
             version: 2,
+            release_refuted_slots: false,
             blocks: None,
             base: Default::default(),
             nodes: vec![root],
             lifts: VecDeque::new(),
+            completed_fibers: BTreeSet::new(),
+            retired_slots: BTreeSet::new(),
             deferred: VecDeque::new(),
             metrics,
             sequence: 0,
@@ -394,7 +462,7 @@ impl Snapshot {
                 .iter()
                 .map(Node::bytes)
                 .chain(self.lifts.iter().map(LiftJob::bytes))
-                .fold(0usize, usize::saturating_add);
+                .fold(self.fiber_bytes(), usize::saturating_add);
             ensure!(
                 bytes <= limit,
                 "increase --frontier-mib to reserve witness and lift storage ({bytes} bytes)"
@@ -406,18 +474,16 @@ impl Snapshot {
     }
     pub(super) fn masks(&self, id: Id) -> ([Vec<u32>; 3], [Vec<u32>; 3]) {
         let mut excluded: [Vec<u32>; 3] = Default::default();
-        let mut blocked: [Vec<u32>; 3] = Default::default();
+        let mut feasible: [Vec<u32>; 3] = Default::default();
         for e in &self.nodes[id].edges {
-            match self.nodes[e.to].phase {
-                Phase::Refuted(_) => excluded[e.axis].push(e.x),
-                Phase::Witness(..) => blocked[e.axis].push(e.x),
-                _ => (),
+            match self.nodes[e.to].direction() {
+                Direction::Excluded => excluded[e.axis].push(e.x),
+                Direction::Feasible => feasible[e.axis].push(e.x),
+                Direction::Open => (),
             }
         }
-        for xs in excluded.iter_mut().chain(&mut blocked) {
-            xs.sort_unstable()
-        }
-        (excluded, blocked)
+        // Both projections preserve the edge order (axis, x).
+        (excluded, feasible)
     }
 
     /// Runtime insertion and restore validation both require unique keys.
@@ -542,6 +608,10 @@ impl Snapshot {
             "invalid frontier root"
         );
         ensure!(cap <= t.bits.len(), "unbounded frontier cap");
+        ensure!(
+            self.version != 1 || !self.release_refuted_slots,
+            "invalid lift accounting"
+        );
         if let Some((mut dims, _)) = self.root_pass {
             let mut expected = t.dims;
             dims.sort_unstable();
@@ -573,7 +643,7 @@ impl Snapshot {
         );
         let mut incoming = vec![false; self.nodes.len()];
         incoming[0] = true;
-        let (mut closed, mut bytes, mut depth, mut exclusions) = (0u64, 0usize, 0, 0);
+        let (mut closed, mut bytes, mut depth, mut exclusions) = (0u64, self.fiber_bytes(), 0, 0);
         let mut refuted = 0u64;
         for node in &self.nodes {
             node.tensor.validate()?;
@@ -605,6 +675,9 @@ impl Snapshot {
                 incoming[e.to] = true;
                 if child.refuted() {
                     exclusions += 1;
+                    if self.release_refuted_slots {
+                        bytes -= Node::lift_reserve(child.cap);
+                    }
                 }
             }
             match &node.phase {
@@ -652,6 +725,20 @@ impl Snapshot {
             }
         }
         let mut pending = HashSet::new();
+        ensure!(
+            self.retired_slots.len() <= self.completed_fibers.len(),
+            "unfunded fiber credit"
+        );
+        for &(axis, x, slot) in &self.retired_slots {
+            ensure!(
+                self.version == 2
+                    && self.nodes[0]
+                        .edge(axis, x)
+                        .is_some_and(|e| matches!(self.nodes[e.to].phase, Phase::Witness(..))),
+                "missing feasible direction for a retired lift slot"
+            );
+            pending.insert((0, axis, x, slot));
+        }
         for &(parent, edge) in &self.deferred {
             let n = self
                 .nodes
@@ -688,7 +775,12 @@ impl Snapshot {
         }
         ensure!(bytes <= limit, "saved frontier exceeds --frontier-mib");
         ensure!(
-            incoming.iter().all(|v| *v)
+            // Detached, individually replayable proofs remain in the cache
+            // after collection. No orphaned work or models are admitted.
+            incoming
+                .iter()
+                .zip(&self.nodes)
+                .all(|(&has_parent, n)| has_parent || (n.refuted() && n.cap < cap))
                 && self.metrics.closed == closed
                 && self.metrics.open == self.nodes.len() as u64 - closed
                 && self.metrics.max_depth == depth as u64

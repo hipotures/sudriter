@@ -1,0 +1,548 @@
+diff --git a/crates/visualis-server/src/web.rs b/crates/visualis-server/src/web.rs
+index 66cc8f1..4d7f29b 100644
+--- a/crates/visualis-server/src/web.rs
++++ b/crates/visualis-server/src/web.rs
+@@ -1,6 +1,7 @@
+ //! Shared static assets, private-network operator API, and HomeStack health.
+ mod session;
+ mod tags;
++mod window;
+ use crate::App;
+ use anyhow::Result;
+ use axum::{
+@@ -441,8 +442,9 @@ fn too_large() -> ApiError {
+         "Choose a smaller window or download the complete archive".into(),
+     )
+ }
++const WINDOW_BYTES: usize = 16 * 1024 * 1024;
+ fn append_json(body: &mut String, item: &str) -> Result<(), ApiError> {
+-    if body.len() + item.len() + 8 > 16 * 1024 * 1024 {
++    if body.len() + item.len() + 8 > WINDOW_BYTES {
+         return Err(too_large());
+     }
+     if !body.ends_with('[') {
+@@ -517,10 +519,6 @@ async fn archive(
+     body.push_str("],\"measurements\":[");
+     let compact = q.latest_snapshots.unwrap_or(false);
+     let mut baseline = std::collections::BTreeSet::new();
+-    let mut append_paths = Vec::new();
+-    if compact {
+-        append_paths.push("$.resources".to_owned());
+-    }
+     if compact || q.since_ms.is_some() {
+         let cutoff = if compact { before } else { since.saturating_sub(1) };
+         let previous_inventory = sqlx::query_scalar::<_, String>(
+@@ -535,9 +533,6 @@ async fn archive(
+         let d: Value = serde_json::from_str(&latest)?;
+         for ds in d["datasets"].as_array().into_iter().flatten() {
+             if ds["mode"] == "append" {
+-                if let Some(dataset) = ds["id"].as_str() {
+-                    append_paths.push(format!("$.datasets.{dataset}"));
+-                }
+                 continue;
+             }
+             let query = if compact {
+@@ -556,6 +551,7 @@ async fn archive(
+             }
+         }
+     }
++    let mut owners = 0;
+     for mid in &baseline {
+         let raw = sqlx::query_scalar::<_, String>(
+             "SELECT payload FROM measurements WHERE experiment_id=? AND id=? AND seq>?",
+@@ -567,33 +563,31 @@ async fn archive(
+         .await?;
+         if let Some(raw) = raw {
+             append_json(&mut body, &raw)?;
++            owners += 1;
+         }
+     }
+-    if !compact || !append_paths.is_empty() {
++    let mut sampled = false;
++    let mut send_cursor = true;
++    if compact {
++        let result = window::load(&mut tx, &id, &q, &latest, &baseline, owners, &mut body).await?;
++        sampled = result.sampled;
++        send_cursor = result.send_cursor;
++    } else {
+         let (index, order) = if q.after_seq.is_some() {
+             ("measurements_arrival", "seq")
+         } else {
+             ("measurements_time", "observed_ms,id")
+         };
+-        let filter = if compact {
+-            "AND EXISTS (SELECT 1 FROM json_each(?) paths WHERE json_type(payload,paths.value) IS NOT NULL)"
+-        } else {
+-            ""
+-        };
+         let sql = format!(
+             "SELECT id,payload FROM measurements INDEXED BY {index} WHERE experiment_id=?
+-             AND observed_ms BETWEEN ? AND ? AND seq>? {filter} ORDER BY {order} LIMIT ?"
++             AND observed_ms BETWEEN ? AND ? AND seq>? ORDER BY {order} LIMIT ?"
+         );
+-        // Only the SQL fragments above are interpolated. IDs, times, paths and
+-        // limits are bound independently.
+-        let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
++        // Only the constant index and order fragments above are interpolated.
++        let query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
+             .bind(&id)
+             .bind(since)
+             .bind(before)
+             .bind(after);
+-        if compact {
+-            query = query.bind(serde_json::to_string(&append_paths)?);
+-        }
+         let mut rows = query.bind(limit + 1).fetch(&mut *tx);
+         let mut n = 0;
+         while let Some((mid, raw)) = rows.try_next().await? {
+@@ -608,17 +602,18 @@ async fn archive(
+     }
+     tx.commit().await?;
+     body.push_str("]}");
+-    Ok((
+-        [
+-            (header::CONTENT_TYPE, "application/json".to_owned()),
+-            (
+-                header::HeaderName::from_static("x-visualis-cursor"),
+-                cursor.to_string(),
+-            ),
+-        ],
++    let mut response = (
++        [(header::CONTENT_TYPE, "application/json")],
+         axum::body::Bytes::from_owner(WindowBody(body, slot)),
+     )
+-        .into_response())
++        .into_response();
++    if send_cursor {
++        response.headers_mut().insert("x-visualis-cursor", cursor.into());
++    }
++    if sampled {
++        response.headers_mut().insert("x-visualis-sampled", header::HeaderValue::from_static("true"));
++    }
++    Ok(response)
+ }
+
+ // A single, consistent SQLite read snapshot, with backpressure. Abort the
+diff --git a/crates/visualis-server/src/web/window.rs b/crates/visualis-server/src/web/window.rs
+new file mode 100644
+index 0000000..cdd43e9
+--- /dev/null
++++ b/crates/visualis-server/src/web/window.rs
+@@ -0,0 +1,417 @@
++//! Dashboard windows only. Keep complete original documents, including mixed
++//! append/snapshot measurements. Exports never pass through the sampler.
++use super::{ApiError, ArchiveQuery, WINDOW_BYTES, append_json};
++use serde::Deserialize;
++use serde_json::{Value, value::RawValue};
++use sqlx::SqliteConnection;
++use std::collections::{BTreeMap, BTreeSet};
++use tokio_stream::StreamExt;
++
++pub(super) struct Outcome {
++    pub sampled: bool,
++    pub send_cursor: bool,
++}
++
++#[derive(Deserialize)]
++struct Measurement<'a> {
++    status: Option<String>,
++    #[serde(borrow)]
++    datasets: BTreeMap<String, &'a RawValue>,
++    #[serde(borrow)]
++    resources: Option<&'a RawValue>,
++}
++
++struct Signal<'a> {
++    field: &'a str,
++    marker: bool,
++    last: Option<Value>,
++    streak: usize,
++}
++
++// Pick change points from the chart declarations, without producer-specific
++// dataset names. A break in a long plateau beats a continuously varying trace.
++fn signals(definition: &Value) -> BTreeMap<&str, Vec<Signal<'_>>> {
++    let mut result = BTreeMap::new();
++    for dataset in definition["datasets"].as_array().into_iter().flatten() {
++        if dataset["mode"] == "append" {
++            if let Some(id) = dataset["id"].as_str() {
++                result.insert(id, Vec::new());
++            }
++        }
++    }
++    for widget in definition["widgets"].as_array().into_iter().flatten() {
++        for series in widget["option"]["series"].as_array().into_iter().flatten() {
++            let marker = series["type"] == "scatter";
++            if !marker && !series["step"].is_string() && series["step"] != true {
++                continue;
++            }
++            let index = series["datasetIndex"].as_u64().unwrap_or(0) as usize;
++            let name = widget["datasets"][index].as_str().unwrap_or_default();
++            if let (Some(list), Some(field)) =
++                (result.get_mut(name), series["encode"]["y"].as_str())
++            {
++                list.push(Signal {
++                    field,
++                    marker,
++                    last: None,
++                    streak: 0,
++                });
++            }
++        }
++    }
++    result
++}
++
++fn priority(
++    measurement: Measurement<'_>,
++    status: &mut Option<String>,
++    signals: &mut BTreeMap<&str, Vec<Signal<'_>>>,
++) -> Result<Option<u32>, ApiError> {
++    let mut eligible = measurement.resources.is_some();
++    let mut score = 0;
++    for (name, data) in measurement.datasets {
++        let Some(list) = signals.get_mut(name.as_str()) else {
++            continue;
++        };
++        eligible = true;
++        if list.is_empty() {
++            continue;
++        }
++        let rows: Vec<Value> = serde_json::from_str(data.get())?;
++        for row in rows {
++            for s in &mut *list {
++                let value = &row[s.field];
++                if s.marker {
++                    if !value.is_null() {
++                        score = score.max(2);
++                    }
++                } else if s.last.as_ref() == Some(value) {
++                    s.streak += 1;
++                } else {
++                    score = score.max(1 + s.streak.checked_ilog2().unwrap_or(0));
++                    s.last = Some(value.clone());
++                    s.streak = 1;
++                }
++            }
++        }
++    }
++    if eligible && measurement.status != *status {
++        *status = measurement.status;
++        score = 100;
++    }
++    Ok(eligible.then_some(score))
++}
++
++pub(super) async fn load(
++    db: &mut SqliteConnection,
++    id: &str,
++    q: &ArchiveQuery,
++    definition: &str,
++    baseline: &BTreeSet<String>,
++    owners: usize,
++    body: &mut String,
++) -> Result<Outcome, ApiError> {
++    // The viewer also enforces its two limits *after* joining continuations.
++    // Allocate each connected run an equal share. UNION handles forks and
++    // repeated definition versions, and never follows an edge twice.
++    let parts: i64 = sqlx::query_scalar(
++        "WITH RECURSIVE family(id) AS (
++           SELECT ?
++           UNION SELECT json_extract(d.payload,'$.continuation.from')
++             FROM family f JOIN definitions d ON d.experiment_id=f.id
++             WHERE json_extract(d.payload,'$.continuation.from') IS NOT NULL
++           UNION SELECT d.experiment_id FROM family f JOIN definitions d
++             ON json_extract(d.payload,'$.continuation.from')=f.id
++         ) SELECT count(*) FROM family",
++    )
++    .bind(id)
++    .fetch_one(&mut *db)
++    .await?;
++    let limit = (q.limit.unwrap_or(10000) as usize).min(10000 / parts as usize);
++    let bytes = WINDOW_BYTES / parts as usize;
++    let after = q.after_seq.unwrap_or(0);
++    // A client with a cursor merges this response before reading its new
++    // headers. Reserve half the budget for a sudden backlog of late arrivals.
++    let divisor = if after > 0 { 2 } else { 1 };
++    let row_budget = (limit / divisor).saturating_sub(owners);
++    let byte_budget = (bytes / divisor).saturating_sub(body.len() + 8);
++    let definition: Value = serde_json::from_str(definition)?;
++    let mut signals = signals(&definition);
++    let mut status = None;
++    let mut retained = BTreeMap::new();
++    let mut used = 0;
++    let mut n = 0usize;
++    {
++        let mut rows = sqlx::query_as::<_, (String, String)>(
++            "SELECT id,payload FROM measurements INDEXED BY measurements_time
++             WHERE experiment_id=? AND observed_ms BETWEEN ? AND ? AND seq>?
++             ORDER BY observed_ms,id",
++        )
++        .bind(id)
++        .bind(q.since_ms.unwrap_or(i64::MIN))
++        .bind(q.before_ms.unwrap_or(i64::MAX))
++        .bind(after)
++        .fetch(&mut *db);
++        let mut pending = None;
++        while let Some((mid, raw)) = rows.try_next().await? {
++            let Some(score) = priority(serde_json::from_str(&raw)?, &mut status, &mut signals)?
++            else {
++                continue;
++            };
++            if baseline.contains(&mid) {
++                continue;
++            }
++            // Keep the tail pending so it cannot be evicted before we know
++            // that it is the final append document in this time window.
++            if let Some((i, score, raw)) = pending.replace((n, score, raw)) {
++                let priority = if i == 0 { u32::MAX } else { score };
++                used += raw.len() + 1;
++                // Thin equal-priority samples on successively coarser grids.
++                retained.insert((priority, i.trailing_zeros(), i), raw);
++                while retained.len() > row_budget || used > byte_budget {
++                    let (_, raw) = retained.pop_first().unwrap();
++                    used -= raw.len() + 1;
++                }
++            }
++            n += 1;
++        }
++        if let Some((i, _, raw)) = pending {
++            used += raw.len() + 1;
++            retained.insert((u32::MAX, u32::MAX, i), raw);
++            while retained.len() > row_budget || used > byte_budget {
++                let (_, raw) = retained.pop_first().unwrap();
++                used -= raw.len() + 1;
++            }
++        }
++    }
++    let sampled = retained.len() != n;
++    let mut chronological: Vec<_> = retained.into_iter().collect();
++    chronological.sort_unstable_by_key(|((_, _, i), _)| *i);
++    for (_, raw) in chronological {
++        append_json(body, &raw)?;
++    }
++
++    // A small delta alone cannot establish that the merged window is small.
++    // Bound this conservative lifetime check by the cursor issue threshold.
++    let mut send_cursor = !sampled && owners + n <= limit / 2 && body.len() <= bytes / 2;
++    if send_cursor && after > 0 {
++        let (count, size): (i64, i64) = sqlx::query_as(
++            "SELECT count(*),coalesce(sum(length(CAST(payload AS BLOB))+1),0)
++             FROM (SELECT payload FROM measurements INDEXED BY measurements_arrival
++                   WHERE experiment_id=? AND seq<=? LIMIT ?)",
++        )
++        .bind(id)
++        .bind(after)
++        .bind((limit / 2 + 1) as i64)
++        .fetch_one(&mut *db)
++        .await?;
++        send_cursor =
++            count as usize + owners + n <= limit / 2 && size as usize + body.len() <= bytes / 2;
++    }
++    Ok(Outcome {
++        sampled,
++        send_cursor,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{App, open_db, web::router};
++    use serde_json::json;
++    use std::{
++        sync::{Arc, Mutex, atomic::AtomicU64},
++        time::Instant,
++    };
++
++    async fn seed(
++        db: &sqlx::SqlitePool,
++        id: &str,
++        from: i64,
++        to: i64,
++        width: i64,
++        step_seconds: i64,
++    ) -> anyhow::Result<()> {
++        sqlx::query(
++            "WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i+1 FROM n WHERE i<?)
++             INSERT INTO measurements(experiment_id,id,version,observed_ms,payload,source_id)
++             SELECT ?3,printf('m%05d',i),1,i*1000*?5,
++               json_object('protocol_version',1,'definition_version',1,'experiment_id',?3,
++                 'measurement_id',printf('m%05d',i),
++                 'observed_at',strftime('%Y-%m-%dT%H:%M:%SZ',i*?5,'unixepoch'),
++                 'status',CASE WHEN i=10017 THEN 'completed' ELSE 'running' END,
++                 'datasets',json_patch(json_object('progress',json_array(json_object(
++                   'wall',i*?5,'rank',CASE WHEN i<113 THEN 36 WHEN i<8573 THEN 33 ELSE 32 END,
++                   'hit',CASE WHEN i=4520 THEN 1 END,'note',printf('%0*d',?4,i)))),
++                   CASE WHEN i IN (3,5634) THEN json_object('summary',json_array(json_object('tick',i)))
++                   ELSE '{}' END)),'fixture' FROM n",
++        ).bind(from).bind(to).bind(id).bind(width).bind(step_seconds).execute(db).await?;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn dashboard_history_is_bounded_and_export_is_lossless() -> anyhow::Result<()> {
++        let dir = std::env::temp_dir().join(format!("visualis-window-{}", uuid::Uuid::new_v4()));
++        let db = open_db(&dir).await?;
++        let client = reqwest::Client::builder().no_proxy().build()?;
++        let app = router(App {
++            db: db.clone(),
++            client: client.clone(),
++            heartbeat: Arc::new(Mutex::new(Instant::now())),
++            heartbeat_count: Arc::new(AtomicU64::new(0)),
++            heartbeat_seconds: 60,
++            poll_seconds: Arc::new(AtomicU64::new(10)),
++            poll_notify: Arc::default(),
++        })
++        .await?;
++        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
++        let api = format!("http://{}/api/v1", socket.local_addr()?);
++        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
++
++        let mut def = json!({"protocol_version":1,"version":1,"experiment_id":"long",
++            "datasets":[{"id":"progress","mode":"append","dimensions":[
++                {"id":"wall","type":"number"},{"id":"rank","type":"integer"},
++                {"id":"hit","type":"integer","nullable":true},{"id":"note","type":"string"}]},
++                {"id":"summary","mode":"snapshot","dimensions":[{"id":"tick","type":"integer"}]}],
++            "widgets":[{"kind":"chart","datasets":["progress"],"option":{"series":[
++                {"type":"line","step":"end","encode":{"x":"wall","y":"rank"}},
++                {"type":"scatter","encode":{"x":"wall","y":"hit"}}]}}]});
++        sqlx::query("INSERT INTO definitions VALUES('long',1,?,'fixture')")
++            .bind(def.to_string())
++            .execute(&db)
++            .await?;
++        // Six hours of 5 s samples exceed only the byte limit. Check the
++        // real HTTP route independently of the 10,000-document guard.
++        let mut six = def.clone();
++        six["experiment_id"] = json!("six-hours");
++        sqlx::query("INSERT INTO definitions VALUES('six-hours',1,?,'fixture')")
++            .bind(six.to_string())
++            .execute(&db)
++            .await?;
++        seed(&db, "six-hours", 0, 4320, 6000, 5).await?;
++        let url = format!("{api}/archives/six-hours?since_ms=0&before_ms=21600000");
++        assert_eq!(client.get(&url).send().await?.status(), 413);
++        let response = client
++            .get(format!("{url}&latest_snapshots=true"))
++            .send()
++            .await?;
++        assert_eq!(response.status(), 200);
++        assert_eq!(response.headers()["x-visualis-sampled"], "true");
++        let body = response.bytes().await?;
++        assert!(body.len() <= WINDOW_BYTES);
++        let archive: Value = serde_json::from_slice(&body)?;
++        let samples = archive["measurements"].as_array().unwrap();
++        assert!((3..4321).contains(&samples.len()));
++        for tick in [0, 3, 113, 4320] {
++            assert!(
++                samples
++                    .iter()
++                    .any(|m| m["datasets"]["progress"][0]["wall"] == tick * 5)
++            );
++        }
++        let bytes: i64 = sqlx::query_scalar(
++            "SELECT sum(length(CAST(payload AS BLOB))) FROM measurements WHERE experiment_id='six-hours'"
++        ).fetch_one(&db).await?;
++        assert!(bytes as usize > WINDOW_BYTES);
++        println!(
++            "6h HTTP 200, 4321 rows and {bytes} payload bytes -> {} rows and {} response bytes",
++            samples.len(),
++            body.len()
++        );
++        let raw = format!("{api}/archives/long");
++        let dashboard = format!("{raw}?latest_snapshots=true");
++        seed(&db, "long", 1, 20, 2000, 1).await?;
++        let first = client.get(&dashboard).send().await?.error_for_status()?;
++        let cursor = first.headers()["x-visualis-cursor"].to_str()?.to_owned();
++        let size = first.bytes().await?.len();
++        seed(&db, "long", 21, 10017, 2000, 1).await?;
++        assert_eq!(client.get(&raw).send().await?.status(), 413);
++        for suffix in [format!("&after_seq={cursor}"), String::new()] {
++            let response = client
++                .get(format!("{dashboard}{suffix}"))
++                .send()
++                .await?
++                .error_for_status()?;
++            assert_eq!(response.headers()["x-visualis-sampled"], "true");
++            assert!(!response.headers().contains_key("x-visualis-cursor"));
++            let bytes = response.bytes().await?;
++            let delta = !suffix.is_empty();
++            assert!(bytes.len() + if delta { size } else { 0 } <= WINDOW_BYTES);
++            let archive: Value = serde_json::from_slice(&bytes)?;
++            let docs = archive["measurements"].as_array().unwrap();
++            assert!(docs.len() + if delta { 20 } else { 0 } <= 10000);
++            let ids: BTreeSet<_> = docs
++                .iter()
++                .map(|m| m["measurement_id"].as_str().unwrap())
++                .collect();
++            assert_eq!(ids.len(), docs.len());
++            assert_eq!(
++                ids.first().copied(),
++                Some(if delta { "m00021" } else { "m00001" })
++            );
++            assert_eq!(ids.last().copied(), Some("m10017"));
++            for id in ["m00113", "m08573", "m04520", "m05634"] {
++                assert!(ids.contains(id), "missing {id}");
++            }
++            assert!(!delta || !ids.contains("m00003"));
++        }
++        let narrowed: Value = client
++            .get(format!("{dashboard}&since_ms=6000000&before_ms=6001000"))
++            .send()
++            .await?
++            .error_for_status()?
++            .json()
++            .await?;
++        assert_eq!(narrowed["measurements"].as_array().unwrap().len(), 3);
++        assert_eq!(
++            narrowed["measurements"][0]["datasets"]["summary"][0]["tick"],
++            5634
++        );
++        let download = client
++            .get(format!("{api}/exports/long"))
++            .send()
++            .await?
++            .error_for_status()?
++            .bytes()
++            .await?;
++        assert!(download.len() > WINDOW_BYTES);
++        #[derive(Deserialize)]
++        struct Export<'a> {
++            #[serde(borrow)]
++            measurements: Vec<&'a RawValue>,
++        }
++        let export: Export = serde_json::from_slice(&download)?;
++        assert_eq!(export.measurements.len(), 10017);
++        assert!(export.measurements[9999].get().contains("m10000"));
++
++        // A linked shorter-payload history hits the document cap independently.
++        def["experiment_id"] = json!("next");
++        def["continuation"] = json!({"from":"long"});
++        sqlx::query("INSERT INTO definitions VALUES('next',1,?,'fixture')")
++            .bind(def.to_string())
++            .execute(&db)
++            .await?;
++        seed(&db, "next", 10018, 20035, 1, 1).await?;
++        let mut total = (0, 0);
++        for id in ["long", "next"] {
++            let bytes = client
++                .get(format!("{api}/archives/{id}?latest_snapshots=true"))
++                .send()
++                .await?
++                .error_for_status()?
++                .bytes()
++                .await?;
++            let page: Export = serde_json::from_slice(&bytes)?;
++            if id == "next" {
++                assert_eq!(page.measurements.len(), 5000);
++            }
++            total.0 += page.measurements.len();
++            total.1 += bytes.len();
++        }
++        assert!(total.0 <= 10000 && total.1 <= WINDOW_BYTES);
++        server.abort();
++        db.close().await;
++        std::fs::remove_dir_all(dir)?;
++        Ok(())
++    }
++}

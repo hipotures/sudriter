@@ -1,5 +1,7 @@
 use super::{graph::*, *};
 use anyhow::Context;
+mod reclaim;
+mod seeding;
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashMap},
@@ -26,6 +28,7 @@ enum Tier {
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 struct Priority {
     tier: Tier,
+    remaining_cap: usize,
     gap: usize,
     density: Reverse<usize>,
     shape: usize,
@@ -179,9 +182,8 @@ struct Links {
     cuts: usize,
     cursor: Option<(usize, u32, u64)>,
     queued: Option<Priority>,
-    // One node can leave multiple stale (cost, id) retry entries.
-    // Count it once until it wakes, closes or loses its last live parent.
-    memory_wait: bool,
+    // At most one deferred allocation per node. Zero means runnable.
+    memory_wait: usize,
     running: bool,
     retry: bool,
     restored_closed: bool,
@@ -195,6 +197,16 @@ pub(super) struct Scheduler<'a> {
     ready: BTreeSet<Priority>,
     fifo: BTreeSet<(u64, Id)>,
     limit: usize,
+    depth_first: bool,
+    obsolete_edges: usize,
+    next_collection: usize,
+    drained_collection: bool,
+    root_basis: [[u32; 32]; 3],
+    seed_len: usize,
+    // Input span last closed under symmetric-product transports.
+    transported: Option<[u64; 2]>,
+    // Device tasks may outlive the CPU index that submitted them.
+    device_base: usize,
     // Nodes unable to grow keep their cursor in the graph. Retry only when
     // enough space has been released, or after a resume with a larger limit.
     deferred: BTreeSet<(usize, Id)>,
@@ -215,7 +227,7 @@ enum Work {
         revision: u64,
         fresh: bool,
         excluded: [Vec<u32>; 3],
-        blocked: [Vec<u32>; 3],
+        feasible: [Vec<u32>; 3],
         bans: Vec<(Edge, Summary)>,
     },
     Pressure {
@@ -261,7 +273,7 @@ impl Work {
                 revision,
                 fresh,
                 excluded,
-                blocked,
+                feasible,
                 bans,
             } => {
                 let result = if fresh {
@@ -278,7 +290,7 @@ impl Work {
                     }
                 };
                 let cover = if matches!(result, RuleOutcome::Open) && s.cap() > 0 {
-                    geometry::choose_cover(s.tensor(), s.cap(), &excluded, &blocked)
+                    geometry::choose_cover(s.tensor(), s.cap(), &excluded, &feasible)
                 } else {
                     None
                 };
@@ -341,7 +353,7 @@ impl Work {
 }
 
 impl<'a> Scheduler<'a> {
-    pub(super) fn new(graph: Snapshot, limit: usize, seed: Option<&'a [Term]>) -> Self {
+    pub(super) fn new(mut graph: Snapshot, limit: usize, seed: Option<&'a [Term]>) -> Self {
         let root = &graph.nodes[0];
         let root_sample = if root.cap > root.tensor.dims.into_iter().max().unwrap() + 5 {
             // A normalized child packs its two shortest axes. Use at most
@@ -356,6 +368,10 @@ impl<'a> Scheduler<'a> {
         };
         let mut s = Self {
             root_sample,
+            drained_collection: false,
+            transported: orbit::symmetric_order(&root.tensor).map(|_| [0; 2]),
+            root_basis: graph.rebuild_root_progress(),
+            seed_len: usize::MAX,
             overflow: graph
                 .lifts
                 .iter()
@@ -363,6 +379,10 @@ impl<'a> Scheduler<'a> {
                 .count(),
             graph,
             limit,
+            depth_first: false,
+            obsolete_edges: 0,
+            next_collection: limit - limit / 8,
+            device_base: 0,
             seed,
             deferred: Default::default(),
             sweep: None,
@@ -393,12 +413,37 @@ impl<'a> Scheduler<'a> {
             });
         }
         for (parent, node) in s.graph.nodes.iter().enumerate() {
+            s.obsolete_edges += Self::obsolete(node);
             for &edge in &node.edges {
                 s.links[edge.to].parents.push((parent, edge));
-                s.links[parent].cuts += usize::from(s.graph.nodes[edge.to].refuted());
+                if s.graph.nodes[edge.to].refuted() {
+                    s.links[parent].cuts += 1;
+                    if !s.graph.release_refuted_slots {
+                        let credit = Node::lift_reserve(node.cap - 1) as u64;
+                        s.graph.metrics.bytes -= credit;
+                        s.graph.metrics.reclaimed_bytes =
+                            s.graph.metrics.reclaimed_bytes.saturating_add(credit);
+                    }
+                }
             }
         }
+        s.graph.release_refuted_slots = true;
+        s.update_order();
         s.attach(0);
+        // Never continue a saved cursor through an already feasible child.
+        for id in 0..s.graph.nodes.len() {
+            if let Phase::Generate { axis, h, next } = s.graph.nodes[id].phase {
+                s.links[id].cursor = Some((axis, h, next));
+                if let Some(e) = s.graph.nodes[id].edges.iter().copied().find(|e| {
+                    e.axis == axis
+                        && parity(e.x, h) == 1
+                        && matches!(s.graph.nodes[e.to].phase, Phase::Witness(..))
+                }) {
+                    s.invalidate_cover(id, e);
+                    s.schedule(id);
+                }
+            }
+        }
         while let Some((parent, edge)) = s.graph.deferred.pop_front() {
             if let Phase::Witness(w, origin) = &s.graph.nodes[edge.to].phase {
                 s.enqueue_lift(parent, edge, w.clone(), *origin, LiftSlot::Primary);
@@ -432,7 +477,9 @@ impl<'a> Scheduler<'a> {
         }
     }
     fn remove(&mut self, id: Id) {
-        if std::mem::take(&mut self.links[id].memory_wait) {
+        let cost = std::mem::take(&mut self.links[id].memory_wait);
+        if cost != 0 {
+            self.deferred.remove(&(cost, id));
             self.graph.metrics.memory_pending -= 1;
         }
         if let Some(p) = self.links[id].queued.take() {
@@ -485,6 +532,7 @@ impl<'a> Scheduler<'a> {
         let volume = d.iter().product::<usize>();
         let p = Priority {
             tier,
+            remaining_cap: if self.depth_first { node.cap } else { 0 },
             gap: Self::queue_gap(&self.graph.nodes[0], node),
             density: Reverse(1024 * cuts / node.edges.len().max(1)),
             // If quotienting lowered the flattening too, the gap did not
@@ -513,17 +561,17 @@ impl<'a> Scheduler<'a> {
 
     fn postpone(&mut self, id: Id, bytes: usize) {
         self.remove(id);
-        self.links[id].memory_wait = true;
+        self.links[id].memory_wait = bytes;
         self.graph.metrics.memory_pending += 1;
         self.deferred.insert((bytes, id));
     }
     fn release(&mut self, bytes: usize) {
         self.graph.metrics.bytes -= bytes as u64;
-        while let Some(&(cost, id)) = self.deferred.first() {
-            if cost > self.limit.saturating_sub(self.graph.metrics.bytes as usize) {
-                break;
-            }
-            self.deferred.pop_first();
+        // A single released edge must not wake thousands of generators
+        // competing for the same space. Drain further fits on demand.
+        if let Some(&(cost, id)) = self.deferred.first()
+            && cost <= self.limit.saturating_sub(self.graph.metrics.bytes as usize)
+        {
             self.schedule(id);
         }
     }
@@ -552,8 +600,14 @@ impl<'a> Scheduler<'a> {
             .copied();
         let reserve = self.proof_reserve();
         let to = if let Some(id) = found {
-            if !self.room(edge_bytes + reserve) {
-                self.postpone(parent, edge_bytes + reserve);
+            let credit = if self.graph.nodes[id].refuted() {
+                Node::lift_reserve(cap)
+            } else {
+                0
+            };
+            let needed = edge_bytes - credit + reserve;
+            if !self.room(needed) {
+                self.postpone(parent, needed);
                 return None;
             }
             self.graph.metrics.cache_hits += 1;
@@ -606,6 +660,21 @@ impl<'a> Scheduler<'a> {
         let slot = match kind {
             LiftSlot::Primary => Some(LiftSlot::Primary),
             LiftSlot::Alternate if self.room(LiftJob::charge(terms.len()) + reserve) => None,
+            LiftSlot::Alternate
+                if parent == 0
+                    && self.graph.retired_slots.contains(&(
+                        edge.axis,
+                        edge.x,
+                        LiftSlot::Alternate,
+                    )) =>
+            {
+                // Already used the emergency slot for this direction.
+                // A new alternative must fit without evicting evidence.
+                if !self.room(LiftJob::charge(terms.len())) {
+                    return;
+                }
+                None
+            }
             LiftSlot::Alternate => {
                 self.overflow += 1;
                 Some(LiftSlot::Alternate)
@@ -629,15 +698,27 @@ impl<'a> Scheduler<'a> {
         self.release(job.bytes());
     }
     fn propagate(&mut self, parent: Id, e: Edge) {
+        if parent == 0 {
+            self.graph.root_progress(&mut self.root_basis, e);
+        }
         if self.graph.nodes[e.to].refuted() {
+            self.graph.metrics.cumulative_exclusions += 1;
             self.links[parent].cuts += 1;
-            self.graph.metrics.exclusions += 1
+            self.graph.metrics.exclusions += 1;
+            let credit = Node::lift_reserve(self.graph.nodes[e.to].cap);
+            self.graph.metrics.reclaimed_bytes = self
+                .graph
+                .metrics
+                .reclaimed_bytes
+                .saturating_add(credit as u64);
+            self.release(credit);
         }
         if self.graph.nodes[parent].closed() {
             return;
         }
         if let Phase::Witness(w, origin) = &self.graph.nodes[e.to].phase {
             self.enqueue_lift(parent, e, w.clone(), *origin, LiftSlot::Primary);
+            self.invalidate_cover(parent, e);
         }
         let p = &mut self.graph.nodes[parent];
         p.revision = p.revision.wrapping_add(1);
@@ -664,6 +745,7 @@ impl<'a> Scheduler<'a> {
             // The common stop token cancels the entire graph in constant time.
             return;
         }
+        self.obsolete_edges += Self::obsolete(&self.graph.nodes[id]);
         self.cancel(id);
         for i in 0..self.links[id].parents.len() {
             let (parent, e) = self.links[id].parents[i];
@@ -702,7 +784,8 @@ impl<'a> Scheduler<'a> {
         {
             seed = projected;
         }
-        if exchange.send(id, &node.tensor, node.cap, seed) {
+        let token = if id == 0 { 0 } else { self.device_base + id };
+        if exchange.send(token, &node.tensor, node.cap, seed) {
             self.graph.metrics.dispatched += 1;
         }
     }
@@ -755,9 +838,9 @@ impl<'a> Scheduler<'a> {
             }
             break;
         }
-        self.links[id].cursor = Some((axis, h, next));
         // A cache hit on a solved child already queued a revisit.
         if matches!(self.graph.nodes[id].phase, Phase::Generate { .. }) {
+            self.links[id].cursor = Some((axis, h, next));
             self.graph.nodes[id].phase = Phase::Generate { axis, h, next };
             self.schedule(id);
         }
@@ -777,7 +860,7 @@ impl<'a> Scheduler<'a> {
         let ids = self.trials.get_or_insert(0..self.graph.nodes.len());
         for id in ids.by_ref().take(128) {
             let link = &self.links[id];
-            if !link.memory_wait || link.live == 0 || link.running || link.queued.is_some() {
+            if link.memory_wait == 0 || link.live == 0 || link.running || link.queued.is_some() {
                 continue;
             }
             let node = &self.graph.nodes[id];
@@ -833,6 +916,9 @@ impl<'a> Scheduler<'a> {
     }
 
     fn work(&mut self, turn: u64, exchange: &dyn Exchange) -> Result<Option<(Id, Work)>> {
+        if self.ready.is_empty() {
+            self.release(0);
+        }
         // A saturated graph may retain millions of Gray chunks. Share
         // admissions with FIFO lifts only once ordinary work is drained.
         if self.ready.is_empty()
@@ -876,7 +962,7 @@ impl<'a> Scheduler<'a> {
         }
         debug_assert!(!node.closed());
         let fresh = matches!(node.phase, Phase::Fresh);
-        let (excluded, blocked) = self.graph.masks(id);
+        let (excluded, feasible) = self.graph.masks(id);
         if id == 0 && exchange.enabled() {
             exchange.exclude(excluded.clone())
         }
@@ -909,7 +995,7 @@ impl<'a> Scheduler<'a> {
                 revision: node.revision,
                 fresh,
                 excluded,
-                blocked,
+                feasible,
                 bans,
             },
         )))
@@ -992,7 +1078,10 @@ impl<'a> Scheduler<'a> {
             }
             Update::Lift(mut job, chunk) => {
                 let origin = job.origin;
-                if chunk.residual != usize::MAX {
+                if !skip {
+                    self.record_fiber(&job, &chunk);
+                }
+                if chunk.residual != usize::MAX || chunk.one_slot.is_some() {
                     self.graph.metrics.lifted += 1;
                     exchange.lift(chunk.residual);
                     if job.offset == 0 && origin == Origin::Device {
@@ -1137,6 +1226,10 @@ impl<'a> Scheduler<'a> {
                 }
             }
         }
+        if let Some(seed) = self.seed {
+            self.seed_len = seed.len();
+            self.seed_orbit(seed, b, exchange)?;
+        }
         if exchange.enabled() {
             exchange.exclude(self.graph.masks(0).0);
             self.send(0, exchange);
@@ -1150,6 +1243,22 @@ impl<'a> Scheduler<'a> {
             loop {
                 let expired = b.expired();
                 if !expired && !self.graph.nodes[0].closed() {
+                    if let Some(seed) = exchange.improved_seed(self.seed_len) {
+                        self.seed_len = seed.len();
+                        if seed.len() <= self.graph.nodes[0].cap {
+                            self.candidate(0, seed, Origin::Device)?;
+                        } else {
+                            self.seed_orbit(&seed, b, exchange)?;
+                        }
+                    }
+                    self.update_order();
+                    // Drain CPU completions before moving IDs. The device
+                    // continues independently and uses generation tokens.
+                    let draining = self.collection_due();
+                    if draining && active == 0 {
+                        self.collect();
+                        continue;
+                    }
                     if exchange.enabled() {
                         for _ in 0..8 {
                             if self.overflow != 0 {
@@ -1160,13 +1269,22 @@ impl<'a> Scheduler<'a> {
                             };
                             self.graph.metrics.candidates += 1;
                             self.graph.metrics.dispatched += posted;
-                            self.candidate(id, terms, Origin::Device)?;
+                            if let Some(id) = self.device_node(id) {
+                                self.candidate(id, terms, Origin::Device)?;
+                            }
                         }
+                    }
+                    if self.transported.is_some() && !self.graph.nodes[0].closed() {
+                        self.extend_inputs(b, exchange)?;
                     }
                     // Bound outstanding tasks and return to promotion after
                     // each small set of admissions. No GPU event gates a job.
                     for _ in 0..workers * 2 {
-                        if active >= workers || self.graph.nodes[0].closed() || b.expired() {
+                        if draining
+                            || active >= workers
+                            || self.graph.nodes[0].closed()
+                            || b.expired()
+                        {
                             break;
                         }
                         self.graph.turn += 1;
@@ -1239,6 +1357,9 @@ impl<'a> Scheduler<'a> {
                         break;
                     }
                     if self.idle() {
+                        if self.collection_due() {
+                            continue;
+                        }
                         if exchange.enabled()
                             && self.graph.metrics.memory_pending > 0
                             && self.trials.is_none()
@@ -1258,7 +1379,11 @@ impl<'a> Scheduler<'a> {
                 }
                 // Generating edges consumes admission turns without
                 // launching work. Keep feeding free lanes in that case.
-                let first = if active < workers && !expired && !self.ready.is_empty() {
+                let first = if active < workers
+                    && !expired
+                    && !self.ready.is_empty()
+                    && !self.collection_due()
+                {
                     let Ok(done) = rx.try_recv() else { continue };
                     done
                 } else {
@@ -1532,6 +1657,99 @@ mod tests {
         assert!(!restriction_can_fit([7, 9, 6], 15, &excluded));
         excluded[2].push(32);
         assert!(restriction_can_fit([7, 9, 6], 15, &excluded));
+    }
+
+    #[test]
+    fn ss_seed_marks_both_input_spans_and_counts_distinct_completed_fibers() {
+        let t = generate::ss(4).unwrap();
+        let seed: Vec<Term> =
+            serde_json::from_str(include_str!("../../../../tests/ss4-model.json")).unwrap();
+        let b = Budget::new(1 << 16, Duration::from_secs(10));
+        let mut s = Scheduler::new(Snapshot::new(t.clone(), 31), 1 << 22, Some(&seed));
+        s.graph.nodes[0].phase = Phase::Revisit;
+        s.seed_orbit(&seed, &b, &Offline).unwrap();
+        let (cuts, feasible) = s.graph.masks(0);
+        assert!(cuts.iter().all(Vec::is_empty));
+        assert!(feasible[0].contains(&108));
+        assert_eq!(s.graph.metrics.root_settled, 210);
+        assert_eq!(s.graph.metrics.root_feasible, [105, 105, 0]);
+        assert_eq!(s.graph.metrics.feasible_rank, [10, 10, 0]);
+        assert_eq!(s.graph.metrics.exclusions, 0);
+        assert_eq!(s.graph.lifts.len(), 210);
+        assert!(geometry::choose_cover(&t, 31, &cuts, &feasible).is_none_or(|(a, _)| a == 2));
+        s.seed_orbit(&seed, &b, &Offline).unwrap();
+        assert_eq!(s.graph.lifts.len(), 210);
+        while let Some(job) = s.graph.lifts.pop_front() {
+            let chunk = lift_chunk(&t, job.edge.axis, job.edge.x, &job.terms, 31, 0, &b);
+            assert_eq!(chunk.one_slot, Some(FiberDecision::Minor));
+            s.record_fiber(&job, &chunk);
+            let result =
+                Work::Lift(job).perform(0, NodeState::new(t.clone(), 31), b.clone(), &Offline);
+            s.finish(result, &Offline, false).unwrap();
+        }
+        assert_eq!(s.graph.metrics.root_fibers, 210);
+        assert_eq!(s.graph.metrics.lifted, 210);
+        assert_eq!(s.graph.metrics.exclusions, 0);
+        let state = FrontierState::default();
+        state.restore(s.into_checkpoint(), &t, 31).unwrap();
+        assert_eq!(state.metrics().root_settled, 210);
+        assert_eq!(state.metrics().root_fibers, 210);
+        assert_eq!(state.metrics().feasible_rank, [10, 10, 0]);
+    }
+
+    #[test]
+    fn quotient_only_arrival_blocks_both_input_axes_without_a_parent_seed() {
+        let t = generate::ss(4).unwrap();
+        let seed: Vec<Term> =
+            serde_json::from_str(include_str!("../../../../tests/ss4-model.json")).unwrap();
+        let mut s = Scheduler::new(Snapshot::new(t.clone(), 31), 1 << 20, None);
+        s.graph.nodes[0].phase = Phase::Revisit;
+        let edge = s.connect(0, 0, 108).unwrap();
+        let rows = sudriter_cert::quotient_map(10, 108);
+        let q = seed
+            .into_iter()
+            .filter_map(|mut v| {
+                v[0] = sudriter_cert::image(&rows, v[0]);
+                (v[0] != 0).then_some(v)
+            })
+            .collect();
+        let w = geometry::child(&t, 0, 108).1.project(q);
+        s.candidate(edge.to, w, Origin::Device).unwrap();
+        assert_eq!(s.graph.metrics.root_settled, 1);
+        s.extend_inputs(&Budget::new(1 << 15, Duration::from_secs(10)), &Offline)
+            .unwrap();
+        assert_eq!(s.graph.metrics.root_feasible, [105, 105, 0]);
+        assert_eq!(s.graph.metrics.feasible_rank, [10, 10, 0]);
+        assert_eq!(s.graph.metrics.exclusions, 0);
+        assert!(s.graph.masks(0).1[0].contains(&8));
+        assert_eq!(s.graph.metrics.expanded, 0);
+        s.graph.validate(&t, 31, s.limit).unwrap();
+    }
+
+    #[test]
+    fn feasible_child_cancels_only_open_siblings_in_its_cover() {
+        let t = diagonal();
+        let mut s = engine(&t, 4);
+        s.graph.nodes[0].phase = Phase::Generate {
+            axis: 0,
+            h: 3,
+            next: 1,
+        };
+        let sibling = s.connect(0, 0, 5).unwrap();
+        let other = s.connect(0, 0, 3).unwrap();
+        let model = s.connect(0, 0, 1).unwrap();
+        let w = s.graph.nodes[model.to].tensor.terms();
+        s.candidate(model.to, w, Origin::Local).unwrap();
+        assert!(matches!(s.graph.nodes[0].phase, Phase::Revisit));
+        assert!(s.graph.nodes[0].edge(0, 5).is_none());
+        assert_eq!(s.links[sibling.to].live, 0);
+        assert_eq!(s.links[other.to].live, 1);
+        assert_eq!(s.graph.masks(0).1[0], [1]);
+        assert_eq!(s.graph.metrics.exclusions, 0);
+        let saved = s.into_checkpoint();
+        saved.validate(&t, 4, 1 << 20).unwrap();
+        assert_eq!(saved.metrics.root_settled, 1);
+        assert_eq!(saved.nodes.len(), 3);
     }
 
     #[test]
@@ -1890,6 +2108,9 @@ mod tests {
             assert_eq!(s.graph.nodes[0].closed(), expected);
         }
         assert_eq!(s.overflow, 0);
+        assert_eq!(s.graph.metrics.root_fibers, 2);
+        assert_eq!(s.graph.retired_slots.len(), 2);
+        assert!(s.graph.metrics.bytes <= s.limit as u64);
         let Phase::Witness(w, Origin::Device) = &s.graph.nodes[0].phase else {
             panic!("alternate model did not reach root")
         };

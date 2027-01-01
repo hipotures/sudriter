@@ -114,7 +114,11 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         panels[1]["widgets"],
         serde_json::json!(["bounds", "frontier_trend"])
     );
-    assert_eq!(panels[2]["widgets"], serde_json::json!(["tree"]));
+    assert_eq!(panels[2]["columns"], 2);
+    assert_eq!(
+        panels[2]["widgets"],
+        serde_json::json!(["frontier_speed", "root_coverage", "tree"])
+    );
     assert_eq!(panels[3]["columns"], 3);
     assert_eq!(
         panels[3]["widgets"],
@@ -152,10 +156,24 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         .unwrap();
     assert_eq!(dataset["mode"], "append");
     let series = trend["option"]["series"].as_array().unwrap();
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0]["step"], "end");
+    assert_eq!(
+        series[0]["encode"],
+        serde_json::json!({"x":"wall","y":"open"})
+    );
+    let rates = widgets
+        .iter()
+        .find(|w| w["id"] == "frontier_speed")
+        .unwrap();
+    let series = rates["option"]["series"].as_array().unwrap();
     assert_eq!(series.len(), 3);
-    for (line, field) in series.iter().zip(["open", "refuted", "exclusions"]) {
+    for (line, field) in series
+        .iter()
+        .zip(["expanded_s", "refuted_s", "exclusions_s"])
+    {
         assert_eq!(line["type"], "line");
-        assert_eq!(line["step"], "end");
+        assert_eq!(line["step"], "start");
         assert_eq!(line["encode"], serde_json::json!({"x":"wall","y":field}));
     }
     assert_eq!(widgets.iter().filter(|w| w["kind"] == "kpi").count(), 10);
@@ -173,6 +191,31 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         let point = &data["frontier_history"][0];
         assert_eq!(point["wall"], progress["wall"]);
         let detail = &data["proof_frontier_v2"][0];
+        let coverage = &data["root_coverage"][0];
+        for field in [
+            "root_settled",
+            "models_a",
+            "models_b",
+            "models_c",
+            "feasible_a",
+            "feasible_b",
+            "feasible_c",
+            "root_fibers",
+        ] {
+            assert!(
+                coverage[field].is_number(),
+                "{field} missing from {coverage}"
+            );
+        }
+        let rates = &data["frontier_rates"][0];
+        assert_eq!(rates["wall"], progress["wall"]);
+        for field in ["expanded_s", "refuted_s", "exclusions_s"] {
+            assert!(
+                rates
+                    .get(field)
+                    .is_some_and(|v| v.is_null() || v.as_f64().is_some_and(|n| n >= 0.0))
+            );
+        }
         for field in ["open", "refuted", "exclusions"] {
             assert_eq!(point[field], detail[field]);
         }

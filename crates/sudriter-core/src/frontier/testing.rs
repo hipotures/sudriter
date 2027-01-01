@@ -1,6 +1,6 @@
 //! Integration fixture for replaying a proof outside the solver process.
 //! Force two complete levels before allowing a flattening to close a leaf.
-pub use super::lifting::{Chunk, lift_chunk};
+pub use super::lifting::{Chunk, lift_gray as lift_chunk};
 use super::{graph::*, scheduler::Scheduler, *};
 
 /// Allow only the root to fit. The pressure pass may still find a model

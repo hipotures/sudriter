@@ -73,6 +73,67 @@ fn flips_with_rate(count: u64, wall: f64) -> String {
     format!("{flips} {average}/s")
 }
 
+#[derive(Default)]
+struct FrontierRates {
+    target: Option<usize>,
+    totals: [u64; 3],
+}
+
+impl FrontierRates {
+    /// Rates measure work between two observations of the same target. A
+    /// new segment takes its first reading after restoring the graph.
+    fn sample(
+        &mut self,
+        target: Option<usize>,
+        tree: frontier::Metrics,
+        seconds: f64,
+    ) -> [Option<f64>; 3] {
+        let totals = [
+            tree.expanded,
+            tree.cumulative_refuted,
+            tree.cumulative_exclusions,
+        ];
+        let prev = std::mem::replace(self, Self { target, totals });
+        if target.is_none()
+            || target != prev.target
+            || seconds <= 0.
+            || totals.iter().zip(prev.totals).any(|(&n, old)| n < old)
+        {
+            return [None; 3];
+        }
+        std::array::from_fn(|i| Some((totals[i] - prev.totals[i]) as f64 / seconds))
+    }
+}
+
+// Visualis retains an omitted snapshot until the next complete replacement.
+// Keep append datasets and the terminal measurement self-contained.
+const REPEATED_TABLES: [&str; 6] = [
+    "root_pass",
+    "rule_cost",
+    "descendant_rules",
+    "histogram",
+    "proof",
+    "targets",
+];
+
+#[derive(Default)]
+struct SnapshotCache([Value; REPEATED_TABLES.len()]);
+
+impl SnapshotCache {
+    fn omit_unchanged(&mut self, datasets: &mut Value) {
+        let rows = datasets.as_object_mut().unwrap();
+        for (name, previous) in REPEATED_TABLES.into_iter().zip(&mut self.0) {
+            if let Some(current) = rows.get(name) {
+                if current == previous {
+                    rows.remove(name);
+                } else {
+                    previous.clone_from(current);
+                }
+            }
+        }
+    }
+}
+
 pub struct Live {
     pub problem: String,
     pub id: String,
@@ -102,6 +163,8 @@ pub struct Live {
     pub checked_cells: usize,
     pub(super) inherited: Flips,
     previous: Flips,
+    frontier_rates: FrontierRates,
+    snapshots: SnapshotCache,
     engine: &'static str,
     reported: usize,
     prev: Instant,
@@ -176,6 +239,8 @@ impl Live {
             checked_cells: 0,
             inherited: Flips::default(),
             previous: Flips::default(),
+            frontier_rates: FrontierRates::default(),
+            snapshots: SnapshotCache::default(),
             engine: if history.is_none() {
                 "—"
             } else if cuda {
@@ -302,8 +367,17 @@ impl Live {
             "VERIFY" => "Checking proof".to_string(),
             _ => "Finished".to_string(),
         };
+        let reclaimed = if tree.reclaimed_bytes > 0 {
+            format!(
+                " · Reclaimed {:.1} MiB ({} nodes removed)",
+                tree.reclaimed_bytes as f64 / 1_048_576.0,
+                tree.collected_nodes
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "{} · {range} · {detail}{}",
+            "{} · {range} · {detail}{}{reclaimed}",
             self.problem,
             memory_indicator(tree)
         )
@@ -323,7 +397,13 @@ impl Live {
             .map(RuleTimeline::drain)
             .unwrap_or_default();
         let now = Instant::now();
-        let seconds = (now - self.prev).as_secs_f64().max(1e-8);
+        let elapsed = (now - self.prev).as_secs_f64();
+        let [expanded_s, refuted_s, exclusions_s] = self.frontier_rates.sample(
+            self.target.filter(|_| self.phase != "WARMUP"),
+            tree,
+            elapsed,
+        );
+        let seconds = elapsed.max(1e-8);
         let cpu_delta = run.cpu.saturating_sub(self.previous.cpu);
         let gpu_delta = run.gpu.saturating_sub(self.previous.gpu);
         let rate = (cpu_delta as f64 + gpu_delta as f64) / seconds;
@@ -457,25 +537,85 @@ impl Live {
             "gpu_lifts":tree.gpu_lifts,"lift_hits":tree.lift_hits});
         let exchange_totals = sudriter_telemetry::EXCHANGE
             .map(|(field, label)| json!({"activity":label,"count":exchange[field]}));
-        v.sample(
-            status,
-            json!({"history":history,"progress":[row],"rule_totals":totals,"targets":targets,
+        let [feasible_a, feasible_b, feasible_c] = tree.feasible_rank;
+        let [models_a, models_b, models_c] = tree.root_feasible;
+        let mut datasets = json!({"history":history,"progress":[row],"rule_totals":totals,"targets":targets,
             "outcome":[{"result":self.result_line(best,lower,tree)}],"rule_calls":calls,"rule_cuts":cuts,"rule_cost":costs,"milestones":milestones,
             "root_pass":metrics::root_pass(c),
             "descendant_rules":descendants,
             "proof_frontier":[front],"proof_frontier_v2":[detailed],
             "frontier_summary":[summary],
             "frontier_history":[{"wall":wall,"open":tree.open,"refuted":tree.refuted,"exclusions":tree.exclusions}],
+            "frontier_rates":[{"wall":wall,"expanded_s":expanded_s,"refuted_s":refuted_s,"exclusions_s":exclusions_s}],
+            "root_coverage":[{"root_settled":tree.root_settled,
+                "models_a":models_a,"models_b":models_b,"models_c":models_c,"feasible_a":feasible_a,"feasible_b":feasible_b,
+                "feasible_c":feasible_c,"root_fibers":tree.root_fibers}],
             "exchange":[exchange],"exchange_totals":exchange_totals,
             "flip_summary":[flips],"flip_counts":run.rows(cumulative),
-            "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]}),
-        )
+            "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]});
+        if status == "running" {
+            self.snapshots.omit_unchanged(&mut datasets);
+        }
+        v.sample(status, datasets)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frontier_rates_exclude_restores_and_survive_collection() {
+        let mut rates = FrontierRates::default();
+        let mut tree = frontier::Metrics {
+            expanded: 1_000_000,
+            cumulative_refuted: 900_000,
+            cumulative_exclusions: 950_000,
+            refuted: 40,
+            exclusions: 80,
+            ..Default::default()
+        };
+        assert_eq!(rates.sample(Some(31), tree, 0.001), [None; 3]);
+        tree.expanded += 21;
+        tree.cumulative_refuted += 10;
+        tree.cumulative_exclusions += 15;
+        tree.refuted -= 30;
+        tree.exclusions -= 60;
+        assert_eq!(
+            rates.sample(Some(31), tree, 2.),
+            [Some(10.5), Some(5.), Some(7.5)]
+        );
+        assert_eq!(rates.sample(Some(31), tree, 5.), [Some(0.); 3]);
+        assert_eq!(rates.sample(Some(30), tree, 0.001), [None; 3]);
+        tree.cumulative_refuted = 0;
+        assert_eq!(rates.sample(Some(30), tree, 1.), [None; 3]);
+        tree.cumulative_refuted = 1;
+        assert_eq!(
+            rates.sample(Some(30), tree, 2.),
+            [Some(0.), Some(0.5), Some(0.)]
+        );
+        assert_eq!(rates.sample(Some(30), tree, 0.), [None; 3]);
+        assert_eq!(rates.sample(None, tree, 1.), [None; 3]);
+        assert_eq!(rates.sample(Some(30), tree, 1.), [None; 3]);
+    }
+
+    #[test]
+    fn unchanged_snapshots_are_omitted_but_a_clear_is_published() {
+        let mut cache = SnapshotCache::default();
+        let sample = json!({"root_pass":[{"rule":"Capacity"}],"history":[{"wall":0.0}]});
+        let mut first = sample.clone();
+        cache.omit_unchanged(&mut first);
+        assert_eq!(first, sample);
+        let mut second = sample.clone();
+        cache.omit_unchanged(&mut second);
+        assert!(second.get("root_pass").is_none());
+        assert_eq!(second["history"], sample["history"]);
+        let mut clear = json!({"root_pass":[]});
+        cache.omit_unchanged(&mut clear);
+        assert_eq!(clear["root_pass"], json!([]));
+        cache.omit_unchanged(&mut clear);
+        assert!(clear.get("root_pass").is_none());
+    }
 
     #[test]
     fn memory_indicator_only_appears_for_denials_or_waits() {

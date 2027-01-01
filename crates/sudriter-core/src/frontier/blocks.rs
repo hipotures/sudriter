@@ -33,11 +33,19 @@ struct Block {
 pub(super) struct Index(Vec<Block>);
 
 // Only populated after reading and checking the blocks. Closed nodes are
-// immutable and node IDs are append-only for the lifetime of a frontier.
+// immutable and node IDs are append-only until a collection invalidates Base.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Base {
     sealed: Vec<bool>,
     index: Index,
+}
+
+impl Base {
+    pub(super) fn invalidate_from(&mut self, earliest: usize) {
+        if earliest < self.sealed.len() {
+            *self = Self::default();
+        }
+    }
 }
 
 struct Writer<'a, F> {

@@ -27,7 +27,7 @@ A generator refuses to replace an input. Use a fresh directory for a new example
 * `solve` starts the boundary race immediately by default. Both `solve` and `rank` accept `--seed PATH` for JSON triples or an ATS F2 text scheme with a `# field=F2` header and zero-based indexed hexadecimal triples. All terms must reproduce the input in its current basis. Use `--warmup-secs 0` to target one term below a known upper bound immediately with `rank`. Proofs are independent of the starting decomposition.
 * `rank` defaults to 60 seconds of constructive warmup, with optional `--plateau-secs N`. It then races at the current upper bound minus one. Its JSON `cap` is the last decision threshold and `rank` is the verified optimum on EXACT.
 * `--time-limit` bounds the search in seconds, including warmup. Cancellation is cooperative. Encoding, checking and atomic publication can add time after a proof wins. `--nodes` bounds individual finite searches. `--threads` controls the compute budget. The leaf SAT adapter is disabled.
-* `--frontier-mib N` limits the retained quotient graph, proof recipes and pending lifts for `rank` and `solve` (default 1024 MiB, minimum 1). Children are generated lazily in memory. Hitting this limit can leave work unresolved. Worker scratch space and other process allocations are separate.
+* `--frontier-mib N` limits the retained quotient graph, proof recipes and pending lifts for `rank` and `solve` (default 1024 MiB, minimum 1). Under memory pressure the scheduler favors deeper work and reclaims unused branches in RAM. If the remaining live graph fills the budget, work can still be unresolved. Worker scratch space and other process allocations are separate.
 * `--pin physical` prefers one thread per physical core. `--pin cache` prefers the largest last-level cache group. Both respect the Linux cpuset. `cargo native --locked` builds the entire workspace with host-specific instructions under `target/native/release`.
 * `bench INPUT --cap N --rounds 2` requires a refutable target. It reports separate search, emission and verification timings for alternating pipeline variants.
 
@@ -55,6 +55,9 @@ cannot publish a final checkpoint. Run from the same directory or set
 `SUDRITER_STATE_DIR` to a shared local directory. Keep the same Visualis
 spool available.
 
+Before checkpointing, the solver removes unreachable branches and cancelled
+lifts in RAM. It retains shared premises, open search cursors and the edges
+needed to reconstruct a proof. Collection does not trigger a disk write.
 Each checkpoint has a JSON manifest. New or changed frontier blocks go
 into one compressed `.sdb` file per segment. Unchanged blocks can refer to
 older packs. **Keep the packs together with the manifests** when moving or
@@ -67,7 +70,9 @@ eligible local proofs. It regenerates the long partition traces only when
 building evidence and checks that they match the original fingerprint.
 The live frontier still needs RAM. The first save after loading an old
 standalone JSON checkpoint or version 3 pack writes a new binary base.
-Later saves reuse those blocks.
+Later saves can reuse those blocks. Renumbering previously saved nodes
+during collection can require a fresh base. Use the updated binary to
+resume checkpoints with the new lift reservation accounting.
 
 * `--resume` selects the latest matching local checkpoint. An explicit
   `--resume ID` selects the checkpoint printed by a previous run. For example,
@@ -114,13 +119,27 @@ The dashboard shows the shortest checked decomposition (**Found ≤**), the prov
 
 **Rule totals** lists root passes across targets and resumed runs, ordered by call count. **Hits** counts proven exclusions. **Share** uses the sum of inclusive rule times as its denominator. The mixed projection chart counts cells in the current grid. An empty chart is expected when no grid was scheduled.
 
-**Proof frontier over time** plots open nodes, refuted nodes and excluded parent directions against elapsed seconds. A falling **open** line means the frontier is shrinking. One refuted child can exclude several directions. Counts include restored work and reset when the target changes.
+**Open frontier nodes** shows the current number of open nodes. **Frontier throughput** reports expansions, refutations and exclusions per second between consecutive readings. A new run or target starts with an empty rate sample. Collection can shrink the live graph without erasing work from these rates.
 
-**Result** shows frontier memory in MiB only when an allocation was denied or a node is waiting. Denials accumulate across resumes of the same target. The waiting count is current.
+**Root directions** counts settled quotient directions. A, B and C count verified feasible directions. The three ranks give their span dimensions over F2. A full input span blocks every hyperplane cover on that axis. **Fibers** counts distinct completed lift problems at the root. Rejecting a lift leaves its quotient feasible.
+
+The [Visualis server patch](integrations/visualis/README.md) bounds dashboard responses for long histories while preserving the full export.
+
+**Result** shows frontier memory in MiB when an allocation was denied or a node is waiting. Denials accumulate across resumes of the same target. The waiting count is current. **Reclaimed** sums the budget returned by removed branches and released lift reservations across the target. It can exceed the memory limit as space is reused. The graph counts describe retained nodes and can decrease after collection.
 
 **CPU ↔ GPU and lifts** lists one count per activity for the current target. A lift attempt counts work even if it yields no solution. The JSON fields are `frontier`, `descendant_metrics` and, for CUDA concurrency diagnostics, `race_windows`.
 
 An inconclusive search can still improve the lower bound. The checker independently verifies a contraction capacity dual or a binary packing bound against the original tensor. To export a partial proof separately, run `solve` at one below the new lower bound and verify its certificate at the same cap.
+
+## Constructive SS4 probe
+
+The standalone example starts with the verified 32-term fixture and generates additional 30-term quotient witnesses by local flips. It reads no search state. Set `VISUALIS_SPOOL` as above and run from the project root.
+
+```sh
+cargo run --release --locked -p sudriter-cli --example fiber-probe -- --cases 500 --seed 1
+```
+
+Add `--parent PATH` for another verified 32-term JSON decomposition. To reproduce the two-seed SS4 check, use `--cases 50000 --seed 41 --parent tests/ss4-model-2.json`. The output separates symmetry controls from new fibers and counts projected minors, full linear-system rejections, incomplete tests and verified models. Only a verified parent of length at most 31 gives `SAT`. A negative sample gives `UNKNOWN`.
 
 ## Inputs
 

@@ -294,14 +294,35 @@ fn gate_4_timeout_and_resume() {
     assert_eq!(b["restored_closed"], a["closed"]);
     assert_eq!(b["restored_exclusions"], a["exclusions"]);
     assert_eq!(b["reopened"], 0);
+    // The saved counts describe the retained DAG. Every drop must be
+    // accounted for by a collection in this segment.
+    let removed = count(b, "collected_nodes") - count(a, "collected_nodes");
+    for field in ["closed", "witnesses", "max_depth"] {
+        assert!(count(b, field) + removed >= count(a, field), "{field}");
+    }
+    let exclusions = |v: &Value| count(v, "exclusions") + count(v, "collected_exclusions");
+    assert!(exclusions(b) >= exclusions(a));
+    assert_eq!(
+        count(b, "closed"),
+        count(b, "witnesses") + count(b, "refuted")
+    );
+    for axis in 0..3 {
+        for field in ["feasible_rank", "root_feasible"] {
+            assert!(b[field][axis].as_u64().unwrap() >= a[field][axis].as_u64().unwrap());
+        }
+    }
     for counter in [
         "expanded",
-        "max_depth",
-        "cache_hits",
-        "closed",
-        "witnesses",
         "refuted",
-        "exclusions",
+        "cumulative_refuted",
+        "cumulative_exclusions",
+        "root_settled",
+        "root_fibers",
+        "cache_hits",
+        "collections",
+        "collected_nodes",
+        "collected_exclusions",
+        "reclaimed_bytes",
         "dispatched",
         "candidates",
         "lifted",

@@ -54,7 +54,7 @@ mod tests {
                 stream.memcpy_dtoh(&split.state, &mut split.records)?;
                 completed += steps;
                 let history = stream.clone_dtoh(&split.history)?;
-                for (j, h) in history.chunks_exact(HISTORY_WORDS).enumerate() {
+                for (j, h) in history.as_chunks::<HISTORY_WORDS>().0.iter().enumerate() {
                     assert!(h[..33].iter().all(|&x| x != 0));
                     assert_eq!(h[34] & 1023, completed & 1023);
                     assert!((2..=32).contains(&((h[34] >> 10) & 63)));
@@ -84,7 +84,7 @@ mod tests {
             // Replacing an interior cohort clears only the migrated walks.
             split.replace(&stream, 2..6, &mut [seed], &mut Rng::new(89))?;
             let migrated = stream.clone_dtoh(&split.history)?;
-            for (j, h) in migrated.chunks_exact(HISTORY_WORDS).enumerate() {
+            for (j, h) in migrated.as_chunks::<HISTORY_WORDS>().0.iter().enumerate() {
                 if (2..6).contains(&j) {
                     assert!(h.iter().all(|&x| x == 0));
                 } else {
