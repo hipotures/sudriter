@@ -455,3 +455,97 @@ mod tests {
         assert!(sudriter_cert::verify(&t, 5, &step).is_err());
     }
 }
+
+#[test]
+fn coding_soundness_on_small_exact_ranks() {
+    use std::collections::VecDeque;
+    // BFS adds one decomposable tensor at a time in the eight-bit space.
+    let mut atoms = Vec::new();
+    for a in 1..4 {
+        for b in 1..4 {
+            for c in 1..4 {
+                let mut t = TensorF2::zero([2; 3]);
+                t.add([a, b, c]);
+                atoms.push(t.bits.iter().rev().fold(0usize, |x, &v| 4 * x + v as usize));
+            }
+        }
+    }
+    let mut distance = [usize::MAX; 256];
+    distance[0] = 0;
+    let mut queue = VecDeque::from([0usize]);
+    while let Some(x) = queue.pop_front() {
+        for &a in &atoms {
+            if distance[x ^ a] == usize::MAX {
+                distance[x ^ a] = distance[x] + 1;
+                queue.push_back(x ^ a);
+            }
+        }
+    }
+    let b = Budget::new(8192, Duration::from_secs(5));
+    let mut checks = 0;
+    let mut cuts = [0; 2];
+    let mut check = |t: TensorF2, exact: usize, axes: std::ops::Range<usize>, max: usize| {
+        for a in axes {
+            let spec = spectrum(&t, a, &b, true);
+            for r in 0..=max {
+                for (i, p) in [
+                    Step::PuncturedCode(a as u8),
+                    Step::MixedDistancePacking(a as u8),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    checks += 1;
+                    let excluded = spec
+                        .as_ref()
+                        .is_some_and(|s| s.counts.excludes(&t, a, r, i == 0));
+                    assert_eq!(excluded, sudriter_cert::verify(&t, r, &p).is_ok());
+                    if excluded {
+                        assert!(r < exact);
+                        let (bytes, _) = sudriter_cert::encode(&t, r, &p).unwrap();
+                        sudriter_cert::verify_bytes(&t, r, &bytes).unwrap();
+                        cuts[i] += 1;
+                    }
+                }
+            }
+        }
+    };
+    for (x, d) in distance.into_iter().enumerate() {
+        assert!(d <= 3);
+        check(
+            TensorF2 {
+                dims: [2; 3],
+                bits: (0..4).map(|i| (x as u32 >> (2 * i)) & 3).collect(),
+            },
+            d,
+            0..3,
+            3,
+        );
+    }
+    // Two shortest paths in the rank-one subspace BFS. Independent
+    // middle slices certify optimality without enumerating other spaces.
+    for terms in [
+        vec![(1, 1), (2, 1), (4, 1), (1, 2), (2, 2), (8, 2), (12, 3)],
+        vec![
+            (1, 1),
+            (2, 1),
+            (4, 1),
+            (8, 1),
+            (1, 2),
+            (2, 2),
+            (4, 2),
+            (8, 2),
+        ],
+    ] {
+        let d = terms.len();
+        let mut t = TensorF2::zero([4, d, 2]);
+        for (i, (a, c)) in terms.into_iter().enumerate() {
+            t.add([a, 1 << i, c])
+        }
+        assert_eq!(t.support(1).len(), d);
+        assert!((1..4).all(|h| rank(t.contraction(2, h)) == 4));
+        check(t, d, 2..3, 9);
+    }
+    assert!(!b.expired() && cuts.iter().all(|&x| x > 0));
+    println!("{checks} tensor/axis/cap/rule checks, {cuts:?} verified cuts, zero false cuts");
+}
