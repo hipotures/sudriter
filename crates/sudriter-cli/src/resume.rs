@@ -223,7 +223,8 @@ fn publish_file(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let tmp = dir.join(format!(".{}.tmp", sudriter_telemetry::uid()?));
-    let mut writer = BufWriter::with_capacity(BUFFER, fs::File::create_new(&tmp)?);
+    // Coalesce small compressed blocks into sequential writes at checkpoint time.
+    let mut writer = BufWriter::with_capacity(4 << 20, fs::File::create_new(&tmp)?);
     let result = (|| -> Result<u64> {
         write(&mut writer)?;
         writer.flush()?;
