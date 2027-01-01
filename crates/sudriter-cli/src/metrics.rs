@@ -44,6 +44,7 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
     let [a, b, c] = dims;
     let delta = cap as i128 - c as i128;
     let shape_reason = match rule {
+        RuleId::TightCover => rules::tight_cover_filter::shape_filter(dims, cap),
         RuleId::SpanCut => SpanCut::shape_filter(dims, cap),
         RuleId::MixedGrid => MixedGrid::shape_filter(dims, cap),
         RuleId::Quotient => Quotient::shape_filter(dims, cap),

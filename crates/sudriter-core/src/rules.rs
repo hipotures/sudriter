@@ -44,6 +44,8 @@ pub mod span_cut;
 pub mod tight;
 #[path = "rules/tight_cover.rs"]
 pub mod tight_cover;
+#[path = "tight_cover_filter.rs"]
+pub mod tight_cover_filter;
 #[path = "rules/weights_1c.rs"]
 pub mod weights_1c;
 #[path = "rules/punctured_code.rs"]
@@ -154,6 +156,10 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
     }
     let pass = b.stats.root_pass.get_or_init(|| RootPass::new(d, s.cap));
     for rule in ROOTS {
+        if rule.id() == RuleId::TightCover && tight_cover_filter::shape_filter(d, s.cap).is_some() {
+            pass.record(rule.id(), RootAction::Filtered);
+            continue;
+        }
         if packing_done && rule.id() == RuleId::Packing {
             continue;
         }
