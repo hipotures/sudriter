@@ -32,7 +32,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
                 | "budget_used" | "page_ram" | "read_mib" | "cpu" | "cuda" | "memory"
                 | "expanded_s" | "refuted_s" | "exclusions_s"
-                | "total_s" | "last_s" | "drain_s" => "number",
+                | "total_s" | "last_s" | "drain_s" | "worker_s" => "number",
                 _ => "integer",
             };
             let mut d = json!({"id":name,"type":ty});
@@ -76,6 +76,20 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                     "live_after" => "Live after",
                     "models" => "New models",
                     "covers" => "Invalidated covers",
+                    _ => name,
+                });
+            } else if id == "orbit_propagate" {
+                d["label"] = json!(match name {
+                    "depth_limit" => "Depth limit",
+                    "queued" => "Queued",
+                    "completed" => "Completed",
+                    "skipped" => "Skipped",
+                    "worker_s" => "Worker CPU (s)",
+                    "blockers" => "Blockers",
+                    "closed_open" => "Closed open",
+                    "parent_models" => "Parent models",
+                    "covers" => "Invalidated covers",
+                    "cancelled_open" => "Cancelled open",
                     _ => name,
                 });
             } else if matches!(
@@ -140,6 +154,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                     | "raw"
                     | "verify_ms"
                     | "solve_ms"
+                    | "depth_limit"
             ) {
                 d["nullable"] = json!(true)
             }
@@ -320,6 +335,24 @@ pub fn add_revalidation_panel(def: &mut Value) {
     }));
 }
 
+pub fn add_orbit_propagate_panel(def: &mut Value) {
+    def["datasets"].as_array_mut().unwrap().push(dataset(
+        "orbit_propagate",
+        "snapshot",
+        "depth_limit queued completed skipped worker_s blockers closed_open parent_models covers cancelled_open",
+    ));
+    def["widgets"].as_array_mut().unwrap().push(json!({
+        "id":"orbit_propagate","kind":"table","title":"Incremental orbit propagation",
+        "datasets":["orbit_propagate"],
+        "description":"Runs asynchronously on worker threads when a live node receives a new basis-independent witness. Depth limit empty means all depths. Blockers record verified feasible directions without allocating new nodes."
+    }));
+    let panels = def["layout"][1]["panels"].as_array_mut().unwrap();
+    let index = panels.iter().position(|p| p["title"] == "Proof frontier").unwrap();
+    panels.insert(index + 1, json!({
+        "title":"Orbit propagation","columns":1,"widgets":["orbit_propagate"]
+    }));
+}
+
 pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
     let mut widgets: Vec<_> = KPI.iter().map(|&(field,title)| {
         let data = match field {
@@ -452,6 +485,36 @@ mod tests {
             }
             assert!(def["layout"][1]["panels"].as_array().unwrap().iter()
                 .any(|panel| panel["widgets"] == json!(["revalidation"])));
+        }
+    }
+
+    #[test]
+    fn orbit_propagate_is_an_optional_snapshot_for_both_layouts() {
+        for grid in [false, true] {
+            let mut def = definition_for(5, 120, grid);
+            assert!(!def.to_string().contains("orbit_propagate"));
+            add_orbit_propagate_panel(&mut def);
+            let dataset = def["datasets"].as_array().unwrap().last().unwrap();
+            assert_eq!(dataset["id"], "orbit_propagate");
+            assert_eq!(dataset["mode"], "snapshot");
+            let dims = dataset["dimensions"].as_array().unwrap();
+            for (name, ty) in [
+                ("depth_limit", "integer"),
+                ("queued", "integer"),
+                ("completed", "integer"),
+                ("worker_s", "number"),
+                ("blockers", "integer"),
+                ("closed_open", "integer"),
+                ("covers", "integer"),
+                ("cancelled_open", "integer"),
+            ] {
+                assert!(dims.iter().any(|d| d["id"] == name && d["type"] == ty));
+            }
+            assert!(dims
+                .iter()
+                .any(|d| d["id"] == "depth_limit" && d["nullable"] == json!(true)));
+            assert!(def["layout"][1]["panels"].as_array().unwrap().iter()
+                .any(|panel| panel["widgets"] == json!(["orbit_propagate"])));
         }
     }
 

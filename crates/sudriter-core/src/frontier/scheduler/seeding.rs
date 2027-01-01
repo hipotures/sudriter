@@ -4,6 +4,191 @@ use super::*;
 use rayon::prelude::*;
 
 impl Scheduler<'_> {
+    fn record_blocker(&mut self, parent: Id, axis: usize, x: u32) -> bool {
+        // Keep actual verified directions, never linear combinations
+        // as models. Only their span matters to cover selection.
+        let node = &mut self.graph.nodes[parent];
+        let rows = &mut node.blockers.get_or_insert_with(Default::default)[axis];
+        let mut basis = [0; 32];
+        for &v in rows.iter() {
+            sudriter_cert::insert(&mut basis, v);
+        }
+        if sudriter_cert::insert(&mut basis, x) {
+            *rows.iter_mut().find(|v| **v == 0).unwrap() = x;
+            node.revision = node.revision.wrapping_add(1);
+            if parent == 0 {
+                self.graph.refresh_blocked(axis, self.root_basis[axis]);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn configure_orbit_propagate(&mut self, config: Option<OrbitPropagateConfig>) {
+        self.orbit_propagate = config;
+        self.orbit_jobs.clear();
+        self.orbit_seq = 0;
+        self.orbit_stats = OrbitPropagateStats {
+            depth_limit: config.and_then(|c| c.max_depth.map(|d| d as u64)),
+            ..Default::default()
+        };
+    }
+
+    fn record_orbit_direction(&mut self, parent: Id, axis: usize, x: u32, ignore: Option<Edge>) -> bool {
+        let initialized = self.links[parent]
+            .task
+            .as_ref()
+            .and_then(|t| t.orbit_basis.as_ref())
+            .is_some();
+        if !initialized {
+            let mut basis = Box::new([[0u32; 32]; 3]);
+            for &edge in &self.graph.nodes[parent].edges {
+                if Some(edge) != ignore
+                    && matches!(self.graph.nodes[edge.to].phase, Phase::Witness(..))
+                {
+                    sudriter_cert::insert(&mut basis[edge.axis], edge.x);
+                }
+            }
+            if let Some(extra) = &self.graph.nodes[parent].blockers {
+                for (a, rows) in extra.iter().enumerate() {
+                    for &v in rows {
+                        if v != 0 {
+                            sudriter_cert::insert(&mut basis[a], v);
+                        }
+                    }
+                }
+            }
+            self.links[parent].task_mut().orbit_basis = Some(basis);
+        }
+        let basis = self.links[parent]
+            .task_mut()
+            .orbit_basis
+            .as_mut()
+            .unwrap();
+        sudriter_cert::insert(&mut basis[axis], x)
+    }
+
+    pub(super) fn enqueue_orbit(&mut self, parent: Id, e: Edge, witness: Vec<Term>) {
+        let Some(cfg) = self.orbit_propagate else {
+            return;
+        };
+        if parent == 0
+            || self.links[parent].live == 0
+            || self.graph.nodes[parent].closed()
+            || self.graph.nodes[parent].cap == 0
+        {
+            return;
+        }
+        let depth = self.graph.nodes[0]
+            .cap
+            .saturating_sub(self.graph.nodes[parent].cap);
+        if !cfg.allows_depth(depth) {
+            return;
+        }
+        if !self.record_orbit_direction(parent, e.axis, e.x, Some(e)) {
+            return;
+        }
+        let seq = self.orbit_seq;
+        self.orbit_seq = self.orbit_seq.wrapping_add(1);
+        if self.orbit_jobs.len() >= MAX_ORBIT_QUEUE {
+            if let Some((&(deepest, _), _)) = self.orbit_jobs.last_key_value() {
+                if depth < deepest {
+                    self.orbit_jobs.pop_last();
+                    self.orbit_stats.skipped += 1;
+                } else {
+                    self.orbit_stats.skipped += 1;
+                    return;
+                }
+            }
+        }
+        self.orbit_jobs.insert(
+            (depth, seq),
+            OrbitJob {
+                parent,
+                axis: e.axis,
+                x: e.x,
+                witness,
+            },
+        );
+        self.orbit_stats.queued += 1;
+    }
+
+    pub(super) fn apply_orbit(&mut self, parent: Id, orbit: OrbitResult) -> Result<()> {
+        self.orbit_stats.completed += 1;
+        let live_before = self.graph.metrics.live_open;
+        let covers_before = self.graph.metrics.invalidated_covers;
+        let witnesses_before = self.graph.metrics.witnesses;
+        if let Some(model) = orbit.parent_model {
+            self.candidate(parent, model, Origin::Local)?;
+            if self.graph.nodes[parent].closed() {
+                self.orbit_stats.parent_models += 1;
+                self.orbit_stats.cancelled_open +=
+                    live_before.saturating_sub(self.graph.metrics.live_open);
+                return Ok(());
+            }
+        }
+        let child_cap = match self.graph.nodes[parent].cap.checked_sub(1) {
+            Some(c) => c,
+            None => return Ok(()),
+        };
+        for dir in orbit.directions {
+            if self.links[parent].live == 0 || self.graph.nodes[parent].closed() {
+                break;
+            }
+            // Mark before candidate() so propagate() does not re-queue parent
+            // for directions discovered by its own orbit pass.
+            self.record_orbit_direction(parent, dir.axis, dir.x, None);
+            if let Some(edge) = self.graph.nodes[parent].edge(dir.axis, dir.x) {
+                if !self.graph.nodes[edge.to].closed() {
+                    self.candidate(edge.to, dir.model, Origin::Local)?;
+                }
+                continue;
+            }
+            // Close an existing canonical open node elsewhere in the DAG
+            // without allocating any new node, edge, or lift job on parent.
+            let existing = self.index[dir.hash as usize % SHARDS]
+                .get(&dir.hash)
+                .and_then(|bucket| {
+                    bucket.ids().iter().find(|&&id| {
+                        self.graph.nodes[id].cap == child_cap
+                            && self.graph.nodes[id].tensor == dir.tensor
+                    })
+                })
+                .copied();
+            if let Some(existing_id) = existing
+                && !self.graph.nodes[existing_id].closed()
+                && self.links[existing_id].live > 0
+            {
+                self.candidate(existing_id, dir.model, Origin::Local)?;
+                if self.links[parent].live == 0 || self.graph.nodes[parent].closed() {
+                    break;
+                }
+            }
+            let added = self.record_blocker(parent, dir.axis, dir.x);
+            if added {
+                self.orbit_stats.blockers += 1;
+            }
+            let covers_now = self.graph.metrics.invalidated_covers;
+            self.invalidate_direction(parent, dir.axis, dir.x);
+            if added || self.graph.metrics.invalidated_covers > covers_now {
+                self.schedule(parent);
+            }
+        }
+        self.orbit_stats.closed_open += self
+            .graph
+            .metrics
+            .witnesses
+            .saturating_sub(witnesses_before);
+        self.orbit_stats.covers += self
+            .graph
+            .metrics
+            .invalidated_covers
+            .saturating_sub(covers_before);
+        self.orbit_stats.cancelled_open += live_before.saturating_sub(self.graph.metrics.live_open);
+        Ok(())
+    }
+
     pub(super) fn seed_orbit(
         &mut self,
         seed: &[Term],
@@ -34,21 +219,7 @@ impl Scheduler<'_> {
             }
             let previous = self.graph.nodes[parent].edge(axis, x);
             let Some(edge) = previous.or_else(|| self.connect(parent, axis, x)) else {
-                // Keep actual verified directions, never linear combinations
-                // as models. Only their span matters to cover selection.
-                let node = &mut self.graph.nodes[parent];
-                let rows = &mut node.blockers.get_or_insert_with(Default::default)[axis];
-                let mut basis = [0; 32];
-                for &v in rows.iter() {
-                    sudriter_cert::insert(&mut basis, v);
-                }
-                if sudriter_cert::insert(&mut basis, x) {
-                    *rows.iter_mut().find(|v| **v == 0).unwrap() = x;
-                    node.revision = node.revision.wrapping_add(1);
-                    if parent == 0 {
-                        self.graph.refresh_blocked(axis, self.root_basis[axis]);
-                    }
-                }
+                self.record_blocker(parent, axis, x);
                 self.invalidate_direction(parent, axis, x);
                 self.schedule(parent);
                 // Later directions in this orbit may already have a

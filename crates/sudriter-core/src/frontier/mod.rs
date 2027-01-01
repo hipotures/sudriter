@@ -10,6 +10,10 @@ pub use fibers::fiber_id;
 pub use orbit::feasible_orbit;
 mod lifting;
 mod scheduler;
+mod propagation;
+pub use propagation::{
+    DEFAULT_ORBIT_PROPAGATE_DEPTH, OrbitPropagateConfig, OrbitPropagateStats,
+};
 mod revalidation;
 pub use revalidation::RevalidationStats;
 mod rule_slots;
@@ -181,6 +185,7 @@ pub struct FrontierState {
     saved: Mutex<Option<Snapshot>>,
     progress: Mutex<(Metrics, Totals)>,
     revalidation: Option<Mutex<RevalidationStats>>,
+    orbit_propagate: Option<(OrbitPropagateConfig, Mutex<OrbitPropagateStats>)>,
 }
 impl Default for FrontierState {
     fn default() -> Self {
@@ -189,6 +194,7 @@ impl Default for FrontierState {
             saved: Mutex::default(),
             progress: Mutex::default(),
             revalidation: None,
+            orbit_propagate: None,
         }
     }
 }

@@ -175,6 +175,7 @@ pub struct Display<'a> {
     pub problem: String,
     pub cap: Option<usize>,
     pub revalidate_secs: u64,
+    pub orbit_propagate: bool,
 }
 
 fn milestone(wall: f64, field: &str, value: usize) -> Value {
@@ -202,6 +203,9 @@ impl Live {
             );
             if display.revalidate_secs > 0 {
                 sudriter_telemetry::add_revalidation_panel(&mut def);
+            }
+            if display.orbit_propagate {
+                sudriter_telemetry::add_orbit_propagate_panel(&mut def);
             }
             if let Some(h) = history {
                 h.annotate(&mut def);
@@ -600,6 +604,9 @@ impl Live {
             "histogram":hist,"proof":[proof],"decision":[self.decision(best,lower)],"walks":[walks]});
         if let Some(stats) = a.frontier.revalidation() {
             datasets["revalidation"] = json!([stats]);
+        }
+        if let Some(stats) = a.frontier.orbit_propagate() {
+            datasets["orbit_propagate"] = json!([stats]);
         }
         if status == "running" {
             self.snapshots.omit_unchanged(&mut datasets);

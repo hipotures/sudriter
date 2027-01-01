@@ -170,6 +170,18 @@ impl Scheduler<'_> {
             .into_iter()
             .filter_map(|(cost, old)| (map[old] != DEAD).then_some((cost, map[old])))
             .collect();
+        if !self.orbit_jobs.is_empty() {
+            let jobs = std::mem::take(&mut self.orbit_jobs);
+            for (key, mut job) in jobs {
+                let next = map[job.parent];
+                if next != DEAD && !self.graph.nodes[next].closed() {
+                    job.parent = next;
+                    self.orbit_jobs.insert(key, job);
+                } else {
+                    self.orbit_stats.skipped += 1;
+                }
+            }
+        }
         // Both emergency passes are finite and cover only their original
         // prefix. Preserve the visited boundary even across deleted IDs.
         for range in [&mut self.sweep, &mut self.trials].into_iter().flatten() {

@@ -40,6 +40,8 @@ Search options (rank and solve)
   --warmup-secs SEC Defaults to 60 for rank, 0 for solve and resumed searches.
   --frontier-mib N  Limit the retained proof frontier (1024 MiB by default).
   --revalidate-secs SEC  Recheck live projections periodically (0 disables).
+  --orbit-propagate[=DEPTH]  Propagate witness orbits incrementally on workers
+                             (default depth 8, 0 = unlimited; off by default).
   --debug[=FILE]    Save sampled CPU rule inputs at exit, including Ctrl+C.
 
 Resume an unfinished search (rank or solve only)
@@ -151,6 +153,11 @@ struct Experiment {
     /// Zero disables periodic revalidation, including on resume.
     #[arg(long, value_name = "SECONDS", default_value_t = 0)]
     revalidate_secs: u64,
+    /// Incremental worker-side orbit propagation on nodes receiving new witnesses.
+    /// Omit to disable; pass `--orbit-propagate` for default depth 8, or `=N`
+    /// (`=0` for unlimited depth). Local to this run, including on resume.
+    #[arg(long, value_name = "DEPTH", num_args = 0..=1, require_equals = true)]
+    orbit_propagate: Option<Option<usize>>,
     /// Experiment name in Visualis. Inherited on resume.
     #[arg(long = "experiment", visible_alias = "name", value_name = "NAME")]
     name: Option<String>,
@@ -778,6 +785,17 @@ fn main() -> Result<()> {
     frontier.configure(o.frontier_mib);
     let revalidate_secs = experiment.as_ref().map_or(0, |e| e.revalidate_secs);
     frontier.set_revalidate_secs(revalidate_secs);
+    let orbit_propagate = experiment
+        .as_ref()
+        .and_then(|e| e.orbit_propagate)
+        .map(|depth| frontier::OrbitPropagateConfig {
+            max_depth: match depth {
+                None => Some(frontier::DEFAULT_ORBIT_PROPAGATE_DEPTH),
+                Some(0) => None,
+                Some(d) => Some(d),
+            },
+        });
+    frontier.set_orbit_propagate(orbit_propagate);
     let warm = if let Some(h) = &mut history
         && verifier.install(|| h.restore_frontier(&frontier, &t, cap))?
     {
@@ -816,6 +834,7 @@ fn main() -> Result<()> {
             problem,
             cap,
             revalidate_secs,
+            orbit_propagate: orbit_propagate.is_some(),
         },
         o.time_limit,
         history.as_ref(),
@@ -921,6 +940,11 @@ fn main() -> Result<()> {
         && let Some(stats) = p.lock().activity.frontier.revalidation()
     {
         out["revalidation"] = json!(stats);
+    }
+    if let Ok(out) = &mut result
+        && let Some(stats) = p.lock().activity.frontier.orbit_propagate()
+    {
+        out["orbit_propagate"] = json!(stats);
     }
     checkpoint?;
     let stopped = p.control.finish(&p.lock().summary())?;

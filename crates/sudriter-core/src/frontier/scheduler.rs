@@ -5,7 +5,7 @@ mod reclaim;
 mod seeding;
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
@@ -198,6 +198,9 @@ struct Scheduling {
     cursor: Option<(usize, u32, u64)>,
     queued: Option<Priority>,
     cancel: Option<Arc<AtomicBool>>,
+    /// Per-axis basis of witness directions already propagated by incremental
+    /// orbit propagation on this node. Allocated lazily only when enabled.
+    orbit_basis: Option<Box<[[u32; 32]; 3]>>,
 }
 
 impl Links {
@@ -245,6 +248,35 @@ pub(super) struct Scheduler<'a> {
     // is an ordering hint only and never limits the final cover width.
     root_sample: usize,
     seed: Option<&'a [Term]>,
+    // Opt-in incremental worker-offloaded orbit propagation (local to this run).
+    orbit_propagate: Option<OrbitPropagateConfig>,
+    orbit_jobs: BTreeMap<(usize, u64), OrbitJob>,
+    orbit_seq: u64,
+    orbit_stats: OrbitPropagateStats,
+}
+
+const MAX_ORBIT_QUEUE: usize = 4096;
+
+struct OrbitJob {
+    parent: Id,
+    axis: usize,
+    x: u32,
+    witness: Vec<Term>,
+}
+
+struct OrbitDirection {
+    axis: usize,
+    x: u32,
+    tensor: TensorF2,
+    hash: u64,
+    model: Vec<Term>,
+}
+
+#[derive(Default)]
+struct OrbitResult {
+    worker_s: f64,
+    parent_model: Option<Vec<Term>>,
+    directions: Vec<OrbitDirection>,
 }
 
 // The coordinator owns all shards. Only prepared immutable keys cross the
@@ -295,6 +327,11 @@ enum Work {
         axis: usize,
         xs: Vec<u32>,
     },
+    Orbit {
+        axis: usize,
+        x: u32,
+        witness: Vec<Term>,
+    },
     Lift(LiftJob),
 }
 enum Refutation {
@@ -321,6 +358,7 @@ enum Update {
         Vec<Proposal>,
     ),
     Pressure(RuleOutcome<Refutation>),
+    Orbit(OrbitResult),
     Lift(LiftJob, lifting::Chunk),
 }
 struct Completion {
@@ -427,6 +465,43 @@ impl Work {
                 }
                 Update::Pressure(w.map_or(RuleOutcome::Open, RuleOutcome::Model))
             }
+            Self::Orbit { axis, x, witness } => {
+                let started = Instant::now();
+                let t = s.tensor();
+                let cap = s.cap();
+                let mut result = OrbitResult::default();
+                if cap != 0 && !b.expired() {
+                    let mut raw = witness;
+                    geometry::child(t, axis, x).1.restore(&mut raw);
+                    if let Some(model) = lifting::orbit_parent(t, axis, x, &raw) {
+                        if model.len() <= cap && t.verified(&model) {
+                            result.parent_model = Some(model);
+                        } else {
+                            let actions = orbit::Actions::prepare(t, &b);
+                            actions.visit(t, cap, &model, &b, |a, dir, raw_q| {
+                                if a == axis && dir == x {
+                                    return true;
+                                }
+                                let (child_tensor, transport) = geometry::child(t, a, dir);
+                                let projected = transport.project(raw_q);
+                                if projected.len() < cap && child_tensor.verified(&projected) {
+                                    let hash = key(&child_tensor, cap - 1);
+                                    result.directions.push(OrbitDirection {
+                                        axis: a,
+                                        x: dir,
+                                        tensor: child_tensor,
+                                        hash,
+                                        model: projected,
+                                    });
+                                }
+                                result.directions.len() < 256
+                            });
+                        }
+                    }
+                }
+                result.worker_s = started.elapsed().as_secs_f64();
+                Update::Orbit(result)
+            }
             Self::Lift(job) => {
                 let ticket = debug_samples::lift(&s, &b, "lift");
                 let chunk = measured(
@@ -484,6 +559,10 @@ impl<'a> Scheduler<'a> {
             next_collection: limit - limit / 8,
             device_base: 0,
             seed,
+            orbit_propagate: None,
+            orbit_jobs: BTreeMap::new(),
+            orbit_seq: 0,
+            orbit_stats: OrbitPropagateStats::default(),
             deferred: Default::default(),
             sweep: None,
             trials: None,
@@ -834,8 +913,11 @@ impl<'a> Scheduler<'a> {
             return;
         }
         if let Phase::Witness(w, origin) = &self.graph.nodes[e.to].phase {
-            self.enqueue_lift(parent, e, w.clone(), *origin, LiftSlot::Primary);
+            let witness = w.clone();
+            let origin = *origin;
+            self.enqueue_lift(parent, e, witness.clone(), origin, LiftSlot::Primary);
             self.invalidate_cover(parent, e);
+            self.enqueue_orbit(parent, e, witness);
         }
         let p = &mut self.graph.nodes[parent];
         p.revision = p.revision.wrapping_add(1);
@@ -980,6 +1062,7 @@ impl<'a> Scheduler<'a> {
 
     fn idle(&self) -> bool {
         self.ready.is_empty()
+            && self.orbit_jobs.is_empty()
             && self.graph.lifts.is_empty()
             && self.trials.as_ref().is_none_or(|ids| ids.is_empty())
             && (self.deferred.is_empty() || self.sweep.as_ref().is_some_and(|ids| ids.is_empty()))
@@ -1059,6 +1142,23 @@ impl<'a> Scheduler<'a> {
             && let Some(work) = self.pressure()
         {
             return Ok(Some(work));
+        }
+        // Dispatch incremental orbit propagation shallowest-first on a bounded
+        // share of turns so workers never starve normal exploration or lifts.
+        if !self.orbit_jobs.is_empty() && (turn.is_multiple_of(4) || self.ready.is_empty()) {
+            while let Some((_, job)) = self.orbit_jobs.pop_first() {
+                if self.links[job.parent].live > 0 && !self.graph.nodes[job.parent].closed() {
+                    return Ok(Some((
+                        job.parent,
+                        Work::Orbit {
+                            axis: job.axis,
+                            x: job.x,
+                            witness: job.witness,
+                        },
+                    )));
+                }
+                self.orbit_stats.skipped += 1;
+            }
         }
         // Continue every fiber in FIFO order. While competing with active
         // high-slack reductions, reserve fewer turns for long Gray walks.
@@ -1199,6 +1299,14 @@ impl<'a> Scheduler<'a> {
         self.graph.totals.include(&c.stats);
         let skip = self.links[id].live == 0 || self.graph.nodes[id].closed();
         match c.update {
+            Update::Orbit(result) => {
+                self.orbit_stats.worker_s += result.worker_s;
+                if skip {
+                    self.orbit_stats.skipped += 1;
+                    return Ok(());
+                }
+                self.apply_orbit(id, result)?;
+            }
             Update::Pressure(outcome) => {
                 if skip {
                     return Ok(());
@@ -1492,12 +1600,14 @@ impl<'a> Scheduler<'a> {
             self.seed_len = seed.len();
             self.seed_orbit(seed, b, exchange)?;
         }
+        self.configure_orbit_propagate(state.orbit_propagate_config());
         self.scan_root(b, pool, exchange)?;
         if exchange.enabled() {
             exchange.exclude(self.graph.masks(0).0);
             self.send(0, exchange);
         }
         state.publish(&self.graph);
+        state.publish_orbit_propagate(self.orbit_stats);
         let workers = pool.current_num_threads();
         let mut active = 0;
         let mut last_update = Instant::now();
@@ -1583,7 +1693,10 @@ impl<'a> Scheduler<'a> {
                         }
                         self.graph.turn += 1;
                         let Some((id, work)) = self.work(self.graph.turn, exchange)? else {
-                            if self.ready.is_empty() && self.graph.lifts.is_empty() {
+                            if self.ready.is_empty()
+                                && self.graph.lifts.is_empty()
+                                && self.orbit_jobs.is_empty()
+                            {
                                 break;
                             }
                             continue;
@@ -1608,6 +1721,7 @@ impl<'a> Scheduler<'a> {
                         let scale = if gap <= 5 { 4 } else { 1 };
                         local.nodes = match work {
                             Work::Lift(_) => local.nodes.clamp(1, 16384),
+                            Work::Orbit { .. } => local.nodes.clamp(1, 4096),
                             Work::Pressure { .. } | Work::Trial { .. } => {
                                 // Full per-cell allowances only for grids
                                 // with at most 64 cells. Otherwise preserve
@@ -1651,6 +1765,7 @@ impl<'a> Scheduler<'a> {
                 self.graph.metrics.idle = active == 0 && self.idle();
                 if last_update.elapsed() >= Duration::from_millis(100) {
                     state.publish(&self.graph);
+                    state.publish_orbit_propagate(self.orbit_stats);
                     last_update = Instant::now();
                 }
                 if active == 0 {
@@ -1690,7 +1805,7 @@ impl<'a> Scheduler<'a> {
                     if active >= capacity
                         || expired
                         || revalidating
-                        || self.ready.is_empty()
+                        || (self.ready.is_empty() && self.orbit_jobs.is_empty())
                         || self.collection_due()
                     {
                         // Each completed batch deposits a wake token, even
@@ -1710,13 +1825,14 @@ impl<'a> Scheduler<'a> {
                         exchange.observe(
                             start,
                             end,
-                            u64::from(!matches!(done.update, Update::Lift(..))),
+                            u64::from(!matches!(done.update, Update::Lift(..) | Update::Orbit(..))),
                             calls,
                         );
                         self.finish(done, exchange, b.expired())?;
                     }
                 }
             }
+            state.publish_orbit_propagate(self.orbit_stats);
             Ok(())
         })
     }
@@ -2714,5 +2830,58 @@ mod tests {
         assert!(matches!(s.graph.nodes[id].phase, Phase::Fresh));
         assert!(s.links[id].queued().is_some());
         assert!(s.links[0].queued().is_some());
+    }
+
+    #[test]
+    fn incremental_orbit_propagation_blocks_covers_without_requeue_loop() {
+        let root_t = generate::mm(2, 2, 2).unwrap();
+        let mut s = engine(&root_t, 7);
+        s.configure_orbit_propagate(Some(OrbitPropagateConfig { max_depth: Some(4) }));
+        // Create a depth-1 node (cap = 6) with an active cover on axis 1, h = 1.
+        let p = s.connect(0, 0, 1).unwrap().to;
+        s.graph.nodes[p].phase = Phase::Generate {
+            axis: 1,
+            h: 1,
+            next: 1,
+        };
+        s.links[p].task_mut().cursor = Some((1, 1, 1));
+        let sibling = s.connect(p, 1, 1).unwrap().to;
+        assert!(!s.graph.nodes[sibling].closed());
+        // Add a witness on axis 0 of p so its orbit can block/close other directions.
+        let w_edge = s.connect(p, 0, 1).unwrap();
+        let child_t = s.graph.nodes[w_edge.to].tensor.clone();
+        let model = child_t.terms();
+        assert!(model.len() <= s.graph.nodes[w_edge.to].cap);
+        s.candidate(w_edge.to, model, Origin::Local).unwrap();
+        assert_eq!(s.orbit_stats.queued, 1);
+        assert_eq!(s.orbit_jobs.len(), 1);
+        // Dispatch and run the worker orbit job.
+        let mut ran = false;
+        for turn in 0..8 {
+            if let Some((id, work @ Work::Orbit { .. })) = s.work(turn, &Offline).unwrap() {
+                assert_eq!(id, p);
+                let node = &s.graph.nodes[id];
+                let done = work.perform(
+                    id,
+                    NodeState::new(node.tensor.clone(), node.cap),
+                    Budget::new(4096, Duration::from_secs(5)),
+                );
+                let nodes_before = s.graph.nodes.len();
+                s.finish(done, &Offline, false).unwrap();
+                // Orbit propagation must not allocate brand-new nodes for unseen directions.
+                assert_eq!(s.graph.nodes.len(), nodes_before);
+                ran = true;
+                break;
+            }
+        }
+        assert!(ran);
+        assert_eq!(s.orbit_stats.completed, 1);
+        // Must not re-queue p for directions discovered by its own orbit pass.
+        assert!(s.orbit_jobs.is_empty());
+        assert!(
+            s.orbit_stats.blockers > 0
+                || s.orbit_stats.closed_open > 0
+                || s.orbit_stats.parent_models > 0
+        );
     }
 }

@@ -125,6 +125,26 @@ new models and invalidated covers describe the latest pass. A decrease in
 live nodes can result from removing unreachable work. Check root coverage,
 refutations and exclusions per wall second when comparing intervals.
 
+## Incremental orbit propagation
+
+Use `--orbit-propagate` (or `--orbit-propagate=DEPTH`, with `=0` for unlimited
+depth; default depth `8`) with `rank` or `solve` to propagate newly discovered
+witness orbits asynchronously on worker threads without stop-the-world pauses
+or full-graph rescans. Off by default, and local to each invocation (including
+on `--resume`, without changing checkpoint format):
+
+```sh
+sudriter rank input.json --resume ID --orbit-propagate --time-limit 300
+```
+
+Only live open nodes within the depth bound that receive a new
+basis-independent witness edge are queued (shallowest first). Verified orbit
+directions close matching existing open nodes and record blockers in memory
+without allocating new nodes or lift jobs, invalidating doomed covers
+immediately. The Visualis **Incremental orbit propagation** table and the final
+JSON `orbit_propagate` field report queue activity, worker CPU seconds,
+blockers, closed open nodes, invalidated covers and cancelled open descendants.
+
 ## Sampling rule inputs
 
 Add `--debug` to `rank`, `solve` or `bench` to collect a bounded sample of
