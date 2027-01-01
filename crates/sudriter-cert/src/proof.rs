@@ -46,6 +46,7 @@ pub enum Step {
     FactorRankCoverage(u8, Box<crate::factor_rank_coverage::Witness>),
     KoszulPacking(u8, Box<crate::koszul_packing::Witness>),
     DisjointSupport(u8, Box<crate::disjoint_support::Witness>),
+    WeightDistribution(u8, Box<crate::weight_distribution::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -84,6 +85,7 @@ impl Step {
             Self::FactorRankCoverage(..) => "FactorRankCoverage",
             Self::KoszulPacking(..) => "KoszulPacking",
             Self::DisjointSupport(..) => "DisjointSupport",
+            Self::WeightDistribution(..) => "WeightDistribution",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -182,6 +184,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         Step::FactorRankCoverage(a, w) => crate::factor_rank_coverage::verify(t, axis(a)?, r, w)?,
         Step::KoszulPacking(a, w) => crate::koszul_packing::verify(t, axis(a)?, r, w)?,
         Step::DisjointSupport(a, w) => crate::disjoint_support::verify(t, axis(a)?, r, w)?,
+        Step::WeightDistribution(a, w) => crate::weight_distribution::verify(t, axis(a)?, r, w)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];
