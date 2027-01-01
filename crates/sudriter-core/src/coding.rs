@@ -1,6 +1,8 @@
 //! Candidate search for the two axis-only SDT leaves. This scan is private
 //! to the new rules. Replay always reconstructs the spectrum from the tensor.
 use super::*;
+#[path = "priced.rs"]
+pub(super) mod priced;
 use sudriter_cert::{
     MAX_PAIR_PACKING_MASKS,
     coding::{Census, possible},

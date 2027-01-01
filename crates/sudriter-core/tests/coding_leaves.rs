@@ -60,7 +60,7 @@ fn replay(t: &TensorF2, r: usize, rule: &dyn Rule, expected: Step) {
 #[test]
 fn new_rule_ids_and_axis_permutations() {
     assert_eq!(RuleId::Packing as usize, 17);
-    assert_eq!(&NAMES[18..], &["PuncturedCode", "MixedDistancePacking"]);
+    assert_eq!(&NAMES[18..20], &["PuncturedCode", "MixedDistancePacking"]);
     for order in [[0, 1, 2], [0, 2, 1], [2, 1, 0]] {
         let a = order.iter().position(|&i| i == 2).unwrap() as u8;
         let t = pencil().permute(order);

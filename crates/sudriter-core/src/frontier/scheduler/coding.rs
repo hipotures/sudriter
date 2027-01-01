@@ -5,6 +5,7 @@ pub(super) fn scan(state: &mut NodeState, b: &Budget) -> RuleOutcome {
     for rule in [
         &rules::punctured_code::PuncturedCode as &dyn Rule,
         &rules::mixed_distance_packing::MixedDistancePacking,
+        &rules::basis_pricing::BasisPricing,
     ] {
         let result = dispatch(rule, state, EventMask::ROOT, b);
         if !matches!(result, RuleOutcome::Open) {

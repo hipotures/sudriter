@@ -4,6 +4,8 @@ use crate::{MAX_PAIR_PACKING_MASKS, TensorF2, insert, ones, rank};
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, HashMap};
 
+pub mod pricing;
+
 #[derive(Default)]
 pub struct Census {
     pub two: Vec<u32>,

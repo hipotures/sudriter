@@ -9,6 +9,7 @@ const LEGACY: usize = 18;
 #[serde(untagged)]
 enum Slots<T> {
     Current([T; N]),
+    Twenty([T; 20]),
     Legacy([T; LEGACY]),
 }
 
@@ -16,6 +17,11 @@ impl<T: Copy + Default> Slots<T> {
     fn expand(self) -> [T; N] {
         match self {
             Self::Current(a) => a,
+            Self::Twenty(old) => {
+                let mut a = [T::default(); N];
+                a[..20].copy_from_slice(&old);
+                a
+            }
             Self::Legacy(old) => {
                 let mut a = [T::default(); N];
                 a[..LEGACY].copy_from_slice(&old);
@@ -111,14 +117,14 @@ mod tests {
         ));
         let pass = restored.root_pass.unwrap().1;
         assert_eq!(&pass[..LEGACY], &[Some(RootAction::Entered); LEGACY]);
-        assert_eq!(&pass[LEGACY..], &[None, None]);
+        assert_eq!(&pass[LEGACY..], &[None; N - LEGACY]);
         for (now, old) in [
             (restored.totals.calls, g.totals.calls),
             (restored.totals.cuts, g.totals.cuts),
             (restored.totals.ns, g.totals.ns),
         ] {
             assert_eq!(now[..LEGACY], old[..LEGACY]);
-            assert_eq!(now[LEGACY..], [0, 0]);
+            assert_eq!(now[LEGACY..], [0; N - LEGACY]);
         }
         let mut invalid = data.clone();
         invalid["totals"]["calls"]
@@ -131,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn twenty_slot_manifest_round_trips() {
+    fn current_slot_manifest_round_trips() {
         let (t, g) = fixture();
         let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
         saved.validate(&t, 2, 1 << 20).unwrap();
@@ -139,6 +145,32 @@ mod tests {
         assert_eq!(saved.totals.cuts, g.totals.cuts);
         assert_eq!(saved.totals.ns, g.totals.ns);
         assert_eq!(saved.root_pass, g.root_pass);
+    }
+
+    #[test]
+    fn earlier_coding_slots_keep_their_positions() {
+        let (t, g) = fixture();
+        for old in 20..N {
+            let mut raw = serde_json::to_value(&g).unwrap();
+            for name in ["calls", "cuts", "ns"] {
+                raw["totals"][name].as_array_mut().unwrap().truncate(old);
+            }
+            raw["root_pass"][1].as_array_mut().unwrap().truncate(old);
+            let loaded: Snapshot = serde_json::from_value(raw).unwrap();
+            let state = FrontierState::default();
+            state.restore(loaded, &t, 2).unwrap();
+            let saved = state.take_snapshot().unwrap();
+            assert_eq!(saved.nodes[0].edges, g.nodes[0].edges);
+            assert_eq!(saved.nodes[1].tensor, g.nodes[1].tensor);
+            for (a, b) in [(saved.totals.calls, g.totals.calls),
+                (saved.totals.cuts, g.totals.cuts), (saved.totals.ns, g.totals.ns)] {
+                assert_eq!(a[..old], b[..old]);
+                assert!(a[old..].iter().all(|&x| x == 0));
+            }
+            let actions = saved.root_pass.unwrap().1;
+            assert_eq!(actions[..old], g.root_pass.unwrap().1[..old]);
+            assert!(actions[old..].iter().all(Option::is_none));
+        }
     }
 }
 

@@ -43,8 +43,9 @@ pub enum RuleId {
     Packing,
     PuncturedCode,
     MixedDistancePacking,
+    BasisPricing,
 }
-pub const N: usize = 20;
+pub const N: usize = 21;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -66,6 +67,7 @@ pub const NAMES: [&str; N] = [
     "Packing",
     "PuncturedCode",
     "MixedDistancePacking",
+    "BasisPricing",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);

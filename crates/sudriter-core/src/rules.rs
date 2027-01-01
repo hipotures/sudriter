@@ -52,8 +52,10 @@ pub mod weights_1c;
 pub mod punctured_code;
 #[path = "rules/mixed_distance_packing.rs"]
 pub mod mixed_distance_packing;
+#[path = "rules/basis_pricing.rs"]
+pub mod basis_pricing;
 
-const ROOTS: [&dyn Rule; 15] = [
+const ROOTS: [&dyn Rule; 16] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -69,6 +71,7 @@ const ROOTS: [&dyn Rule; 15] = [
     &packing::Packing,
     &punctured_code::PuncturedCode,
     &mixed_distance_packing::MixedDistancePacking,
+    &basis_pricing::BasisPricing,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -161,6 +164,9 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             continue;
         }
         if packing_done && rule.id() == RuleId::Packing {
+            continue;
+        }
+        if packing_done && rule.id() == RuleId::BasisPricing {
             continue;
         }
         // The root scan tries both coding leaves after Packing on every open child.
