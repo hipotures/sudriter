@@ -151,7 +151,7 @@ impl Race<'_> {
             activity: self.activity,
         };
         req.publish(seed)?;
-        if seed.len() <= target || self.budget.expired() {
+        if !self.backend.enabled() || seed.len() <= target || self.budget.expired() {
             return Ok(seed.to_vec());
         }
         let result = self.backend.search_wide(req)?;
@@ -197,6 +197,7 @@ impl Race<'_> {
             });
         }
         let gpu = self.backend.device().is_some();
+        let flips = self.backend.enabled();
         let _generation = self.activity.enter(gpu)?;
         let reduce = || {
             let start = Instant::now();
@@ -235,7 +236,9 @@ impl Race<'_> {
             })
         };
         let (proof, model) = std::thread::scope(|s| -> Result<_> {
-            if gpu || self.workers > 0 {
+            if !flips {
+                Ok((reduce(), seed.to_vec()))
+            } else if gpu || self.workers > 0 {
                 let worker = s.spawn(walk);
                 let proof = reduce();
                 Ok((proof, worker.join().ok().context("walk thread failed")??))
@@ -338,6 +341,32 @@ mod tests {
             let windows = race.activity.race_windows();
             assert_eq!(windows.iter().map(|w| w.nodes).sum::<u64>(), u64::from(gpu));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_wide_backend_skips_walks() -> Result<()> {
+        let t = wide::Tensor {
+            dims: [1, 2, 33],
+            bits: vec![1 << 32; 2],
+        };
+        let seed = t.terms();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let activity = Activity::default();
+        let race = Race {
+            pool: &pool,
+            backend: &Disabled,
+            workers: 0,
+            budget: Budget::new(1024, Duration::from_secs(1)),
+            activity: &activity,
+        };
+        assert_eq!(race.warmup_input(&t, &seed, Duration::from_secs(1))?, seed);
+        let Decision::Excluded(_) = race.decide(&t, 0, &seed)? else {
+            panic!("expected wide proof exclusion without walks");
+        };
+        assert_eq!(activity.cpu_flips.load(Relaxed), 0);
+        assert_eq!(activity.gpu_flips.load(Relaxed), 0);
+        assert!(!activity.bridge.active());
         Ok(())
     }
 }

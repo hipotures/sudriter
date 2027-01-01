@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use sudriter_core::*;
-use sudriter_search::{Activity, ConstructiveBackend, Cpu, Decision, Race};
+use sudriter_search::{Activity, ConstructiveBackend, Cpu, Decision, Disabled, Race};
 use sudriter_telemetry::{Control, atomic};
 use wide::check_entries;
 mod live;
@@ -61,6 +61,9 @@ enum Device {
     On,
 }
 fn select_backend(o: &Options) -> Result<Box<dyn ConstructiveBackend>> {
+    if o.no_flips {
+        return Ok(Box::new(Disabled));
+    }
     if matches!(o.gpu, Device::Off) {
         return Ok(Box::new(Cpu));
     }
@@ -102,6 +105,9 @@ struct Options {
     /// Flip engine. Auto uses CUDA if available, on requires CUDA, off uses CPU.
     #[arg(long,default_value_t=Device::Auto,value_enum)]
     gpu: Device,
+    /// Disable flip walks (CPU and GPU) and assign all threads to proofs.
+    #[arg(long, conflicts_with_all = ["gpu", "device"])]
+    no_flips: bool,
     /// CUDA ordinal after CUDA_VISIBLE_DEVICES filtering.
     #[arg(long, default_value_t = 0)]
     device: usize,
@@ -155,11 +161,12 @@ enum Action {
         o: Options,
         #[command(flatten)]
         experiment: Experiment,
-        /// Constructive warmup within the time limit. Defaults to zero on resume.
+        /// Constructive warmup within the time limit. Defaults to zero on resume or --no-flips.
         #[arg(
             long,
             default_value_t = 60,
-            default_value_if("resume", clap::builder::ArgPredicate::IsPresent, "0")
+            default_value_if("resume", clap::builder::ArgPredicate::IsPresent, "0"),
+            default_value_if("no_flips", clap::builder::ArgPredicate::IsPresent, "0")
         )]
         warmup_secs: u64,
     },
@@ -218,10 +225,14 @@ fn cpus(pin: Pin) -> Vec<usize> {
         Pin::Cache => PinMode::Ccd0,
     })
 }
-fn boundary_workers(n: usize, gpu: bool, ids: &mut Vec<usize>) -> (usize, usize) {
-    // CUDA takes the slot immediately after the proof pool. CPU walkers
-    // take slots from the end of the same n-CPU list, in reverse order.
-    if gpu {
+fn boundary_workers(n: usize, gpu: bool, flips: bool, ids: &mut Vec<usize>) -> (usize, usize) {
+    // Proof-only runs assign every thread to the proof pool. CUDA takes the
+    // slot immediately after the proof pool. CPU walkers take slots from the
+    // end of the same n-CPU list, in reverse order.
+    if !flips {
+        ids.truncate(n);
+        (n, 0)
+    } else if gpu {
         ids.truncate(n + 1);
         (n, 1)
     } else {
@@ -233,15 +244,20 @@ fn boundary_workers(n: usize, gpu: bool, ids: &mut Vec<usize>) -> (usize, usize)
 #[test]
 fn boundary_cpu_placement() {
     let mut ids = (0..32).collect();
-    assert_eq!(boundary_workers(16, true, &mut ids), (16, 1));
+    assert_eq!(boundary_workers(16, true, true, &mut ids), (16, 1));
     assert_eq!(ids, (0..=16).collect::<Vec<_>>());
-    assert_eq!(boundary_workers(16, false, &mut ids), (12, 4));
+    assert_eq!(boundary_workers(16, false, true, &mut ids), (12, 4));
     assert_eq!(ids, (0..16).collect::<Vec<_>>());
     // No spare logical CPU. Leave the driver unpinned.
-    assert_eq!(boundary_workers(16, true, &mut ids), (16, 1));
+    assert_eq!(boundary_workers(16, true, true, &mut ids), (16, 1));
     assert_eq!(ids.get(16), None);
-    assert_eq!(boundary_workers(1, false, &mut ids), (1, 0));
-    assert_eq!(boundary_workers(1, true, &mut Vec::new()), (1, 1));
+    assert_eq!(boundary_workers(1, false, true, &mut ids), (1, 0));
+    assert_eq!(boundary_workers(1, true, true, &mut Vec::new()), (1, 1));
+    let mut ids = (0..32).collect();
+    assert_eq!(boundary_workers(16, false, false, &mut ids), (16, 0));
+    assert_eq!(ids, (0..16).collect::<Vec<_>>());
+    assert_eq!(boundary_workers(1, false, false, &mut ids), (1, 0));
+    assert_eq!(ids, vec![0]);
 }
 fn pool(n: usize, ids: &[usize]) -> Result<rayon::ThreadPool> {
     let ids = ids[..n.min(ids.len())].to_vec();
@@ -666,6 +682,10 @@ fn main() -> Result<()> {
         }
     }
     ensure!(
+        !o.no_flips || warm == 0,
+        "--warmup-secs requires flip walks and cannot be combined with --no-flips"
+    );
+    ensure!(
         o.min_emit_mbps.is_finite()
             && o.max_emit_mbps.is_finite()
             && o.min_emit_mbps >= 0.
@@ -742,11 +762,16 @@ fn main() -> Result<()> {
             !matches!(o.gpu, Device::On),
             "bench measures only the CPU proof engine"
         );
-        Box::new(Cpu)
+        if o.no_flips {
+            Box::new(Disabled)
+        } else {
+            Box::new(Cpu)
+        }
     } else {
         select_backend(&o)?
     };
-    let (proof_workers, walk_workers) = boundary_workers(n, backend.device().is_some(), &mut cpus);
+    let (proof_workers, walk_workers) =
+        boundary_workers(n, backend.device().is_some(), backend.enabled(), &mut cpus);
     let pool = pool(proof_workers, &cpus)?;
     let until = Instant::now() + Duration::from_secs(o.time_limit);
     let mut live = Live::new(
@@ -761,6 +786,7 @@ fn main() -> Result<()> {
         o.time_limit,
         history.as_ref(),
         backend.device().is_some(),
+        backend.enabled(),
     )?;
     Arc::get_mut(&mut live.activity)
         .context("search activity is already shared")?

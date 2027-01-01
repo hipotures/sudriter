@@ -189,6 +189,7 @@ impl Live {
         secs: u64,
         history: Option<&resume::History>,
         cuda: bool,
+        flips: bool,
     ) -> Result<Self> {
         let view = if std::env::var_os("VISUALIS_SPOOL").is_some() {
             let mut dims = t.dims;
@@ -243,6 +244,8 @@ impl Live {
             snapshots: SnapshotCache::default(),
             engine: if history.is_none() {
                 "—"
+            } else if !flips {
+                "OFF"
             } else if cuda {
                 "GPU"
             } else {
@@ -351,6 +354,22 @@ impl Live {
             "FAILED" => "Run failed".to_string(),
             "WARMUP" => format!("{} searching for a shorter decomposition", self.engine),
             "BOUNDARY_RACE" if self.engine == "—" => "Measuring CPU reductions".to_string(),
+            "BOUNDARY_RACE" if self.engine == "OFF" && tree.idle && tree.memory_pending > 0 => {
+                format!("CPU stalled · proofs only for {target}")
+            }
+            "BOUNDARY_RACE"
+                if self.engine == "OFF"
+                    && (tree.idle || tree.expanded == 0)
+                    && self.stats.reduction_open.get().is_some() =>
+            {
+                format!("CPU queue empty · proofs only for {target}")
+            }
+            "BOUNDARY_RACE" if self.engine == "OFF" && depth > 0 => {
+                format!("CPU tree reached depth {depth} · proofs only for {target}")
+            }
+            "BOUNDARY_RACE" if self.engine == "OFF" => {
+                format!("CPU proofs only for {target}")
+            }
             "BOUNDARY_RACE" if tree.idle && tree.memory_pending > 0 => {
                 format!("CPU stalled · {} searching for {target}", self.engine)
             }

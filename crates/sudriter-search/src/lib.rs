@@ -130,12 +130,28 @@ impl Request<'_> {
     }
 }
 pub trait ConstructiveBackend: Sync {
+    fn enabled(&self) -> bool {
+        true
+    }
     fn device(&self) -> Option<&str> {
         None
     }
     fn search(&self, request: Request<'_>) -> Result<Option<Vec<Term>>>;
     fn search_wide(&self, _request: WideRequest<'_>) -> Result<Vec<wide::Term>> {
         anyhow::bail!("this backend does not implement wide coordinate words")
+    }
+}
+/// Disables constructive flip walks completely.
+pub struct Disabled;
+impl ConstructiveBackend for Disabled {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn search(&self, _request: Request<'_>) -> Result<Option<Vec<Term>>> {
+        Ok(None)
+    }
+    fn search_wide(&self, request: WideRequest<'_>) -> Result<Vec<wide::Term>> {
+        Ok(request.seed.to_vec())
     }
 }
 pub struct Cpu;
@@ -432,6 +448,7 @@ impl Race<'_> {
         let stop = &self.budget.stop;
         let result = Mutex::new(RuleOutcome::Open);
         let gpu = self.backend.device().is_some();
+        let flips = self.backend.enabled();
         let _generation = self.activity.enter(gpu)?;
         let accept = |p: RuleOutcome| -> Result<()> {
             match &p {
@@ -491,13 +508,16 @@ impl Race<'_> {
             result
         };
         std::thread::scope(|scope| -> Result<()> {
-            let handle = if gpu || self.workers > 0 {
+            let handle = if flips && (gpu || self.workers > 0) {
                 Some(scope.spawn(|| walk(self.budget.clone())))
-            } else {
+            } else if flips {
                 // CPU-only, one compute lane. CUDA never takes this branch.
                 let mut first = self.budget.clone();
                 first.until = first.until.min(Instant::now() + Duration::from_millis(5));
                 walk(first)?;
+                None
+            } else {
+                exchange.online.store(false, Release);
                 None
             };
             let proof = if !self.budget.expired() {
@@ -515,7 +535,7 @@ impl Race<'_> {
                 worker
                     .join()
                     .map_err(|_| anyhow::anyhow!("constructive worker panicked"))??;
-            } else if !self.budget.expired() {
+            } else if flips && !self.budget.expired() {
                 walk(self.budget.clone())?;
             }
             proof
@@ -554,7 +574,8 @@ impl Race<'_> {
             activity: self.activity,
         };
         let first = req.start();
-        if first.len() > req.target
+        if self.backend.enabled()
+            && first.len() > req.target
             && !req.budget.expired()
             && let Some(w) = self.backend.search(req)?
             && w.len() < first.len()
@@ -705,6 +726,32 @@ mod tests {
         assert!(race.activity.bridge.active());
         drop(generation);
         assert!(!race.activity.bridge.active());
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_backend_skips_walks_and_warmup() -> Result<()> {
+        let mut t = TensorF2::zero([2, 2, 2]);
+        for i in 0..2 {
+            t.add([1 << i, 1 << i, 1 << i]);
+        }
+        let seed = t.terms();
+        let activity = Activity::default();
+        let race = Race {
+            pool: &rayon::ThreadPoolBuilder::new().num_threads(2).build()?,
+            backend: &Disabled,
+            workers: 0,
+            budget: Budget::new(1024, Duration::from_secs(3)),
+            activity: &activity,
+        };
+        assert_eq!(race.warmup(&t, Some(&seed), Duration::from_secs(1))?, seed);
+        assert!(matches!(
+            race.run(&t, 1, Some(&seed))?,
+            RuleOutcome::Excluded(_)
+        ));
+        assert_eq!(activity.cpu_flips.load(Relaxed), 0);
+        assert_eq!(activity.gpu_flips.load(Relaxed), 0);
+        assert!(!activity.bridge.active());
         Ok(())
     }
 }

@@ -1090,3 +1090,100 @@ fn wide_cuda_returns_only_verified_parent_candidates() {
     assert!(sudriter_core::wide::check_entries(&tensor, &w));
     assert_eq!(w.len(), run["upper"].as_u64().unwrap() as usize);
 }
+
+#[test]
+fn no_flips_uses_all_threads_for_proofs_and_conflicts_with_gpu_options() {
+    let dir = sandbox();
+    let exe = env!("CARGO_BIN_EXE_sudriter");
+    let canonical = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/canonical.json")
+        .canonicalize()
+        .unwrap();
+    let base = || {
+        let mut c = Command::new(exe);
+        c.current_dir(&dir)
+            .env_remove("A2_SESSION")
+            .env_remove("A2_RUN_ID")
+            .env("VISUALIS_SPOOL", dir.join("spool"))
+            .env("CUDA_VISIBLE_DEVICES", "");
+        c
+    };
+
+    // Proof-only solve without --gpu uses every thread for proofs and does zero flips.
+    let run = base()
+        .args(["solve"])
+        .arg(&canonical)
+        .args(["--cap", "14", "--no-flips", "--threads", "4", "--time-limit", "6"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let out: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(out["verdict"], "UNSAT");
+    assert_eq!(out["proof_workers"], 4);
+    assert_eq!(out["gpu"], false);
+    assert_eq!(out["flips"], 0);
+    assert_eq!(out["cpu_flips"], 0);
+    assert_eq!(out["gpu_flips"], 0);
+    let batch = dir.join("spool").join(out["experiment_id"].as_str().unwrap());
+    let end = fs::read_dir(batch.join("pending"))
+        .unwrap()
+        .map(|f| read(&f.unwrap().path()))
+        .find(|m| m["status"] == "completed")
+        .unwrap();
+    let data = &end["datasets"];
+    assert_eq!(data["flip_summary"][0]["engine"], "OFF");
+    assert_eq!(data["flip_summary"][0]["flips"], "0");
+    for row in data["flip_counts"].as_array().unwrap() {
+        assert_eq!(row["this_run"], "0");
+        assert_eq!(row["all_runs"], "0");
+    }
+
+    // Rank with --no-flips suppresses the default warmup instead of conflicting.
+    let rank_run = base()
+        .args(["rank"])
+        .arg(&canonical)
+        .args(["--no-flips", "--threads", "4", "--time-limit", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        rank_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rank_run.stderr)
+    );
+    let rank_out: Value = serde_json::from_slice(&rank_run.stdout).unwrap();
+    assert_eq!(rank_out["proof_workers"], 4);
+    assert_eq!(rank_out["flips"], 0);
+    assert_eq!(rank_out["cpu_flips"], 0);
+    assert_eq!(rank_out["gpu_flips"], 0);
+
+    // Explicit --gpu / --device / positive --warmup-secs conflict with --no-flips.
+    for extra in [
+        &["--gpu", "on"][..],
+        &["--gpu", "auto"][..],
+        &["--gpu", "off"][..],
+        &["--device", "0"][..],
+        &["--warmup-secs", "1"][..],
+    ] {
+        let bad = base()
+            .args(["solve"])
+            .arg(&canonical)
+            .args(["--cap", "14", "--no-flips"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            !bad.status.success(),
+            "expected conflict for solve --no-flips {extra:?}"
+        );
+    }
+    let bad_rank = base()
+        .args(["rank"])
+        .arg(&canonical)
+        .args(["--no-flips", "--warmup-secs", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_rank.status.success(),
+        "expected conflict for rank --no-flips --warmup-secs 1"
+    );
+}
