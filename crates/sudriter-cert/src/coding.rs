@@ -610,4 +610,70 @@ mod tests {
             assert!(check(&t, 6, &step).is_err());
         }
     }
+    #[test]
+    fn coding_opcodes_have_no_room_for_forged_caps_or_spans() {
+        for (opcode, step) in [
+            (19, Step::PuncturedCode(2)),
+            (20, Step::MixedDistancePacking(2)),
+        ] {
+            assert_eq!(crate::checkpoint_steps(&step).unwrap(), [opcode, 2]);
+            assert!(crate::read_checkpoint_steps(&[opcode]).is_err());
+            assert!(crate::read_checkpoint_steps(&[opcode, 2, 0]).is_err());
+            let wrong = crate::read_checkpoint_steps(&[opcode, 255]).unwrap();
+            assert!(check(&pencil(), 5, &wrong).is_err());
+            let (mut frame, _) = encode(&pencil(), 5, &step).unwrap();
+            frame[10] ^= 1;
+            assert!(verify_bytes(&pencil(), 5, &frame).is_err());
+        }
+    }
+
+    #[test]
+    fn truncating_a_rank_four_census_is_never_evidence() {
+        // Four successive polynomial shifts of each nonzero mask are
+        // independent. All 2047 masks have rank four.
+        let mut t = TensorF2::zero([4, 14, 11]);
+        for i in 0..4 {
+            for j in 0..11 {
+                t.add([1 << i, 1 << (i + j), 1 << j]);
+            }
+        }
+        for step in [Step::PuncturedCode(2), Step::MixedDistancePacking(2)] {
+            assert_eq!(
+                check(&t, 15, &step).unwrap_err().to_string(),
+                "coding mask limit"
+            );
+        }
+    }
+
+    #[test]
+    fn additional_kernel_direction_invalidates_a_regular_group() {
+        let t = pencil();
+        let spaces = (1..4)
+            .map(|h| (h, supports(&t.contraction(2, h))))
+            .collect();
+        let mut extra = t.clone();
+        extra.dims[2] += 1;
+        extra.add([1, 1, 4]);
+        assert!(!regular(&extra, 0, 6, &[1, 2, 3], &spaces));
+        assert!(check(&extra, 6, &Step::PuncturedCode(2)).is_err());
+        let mut p = project(&t, 1, &basis([1, 2, 4, 8]));
+        assert_eq!(p.support(2).len(), 1);
+        p.add([1, 1, 1]);
+        assert_eq!(p.support(2).len(), 2);
+        assert_eq!(outside_min(&p), 2);
+    }
+
+    #[test]
+    fn full_weight_two_clique_cannot_be_charged_as_a_proper_span() {
+        let mut t = TensorF2::zero([2, 2, 2]);
+        let model = [[1, 1, 1], [2, 2, 2], [3, 3, 3]];
+        for term in model {
+            t.add(term)
+        }
+        assert!(t.verified(&model));
+        assert_eq!(weight_two(&t, &[1, 2, 3]), 3);
+        assert!(check(&t, 3, &Step::MixedDistancePacking(2)).is_err());
+        // Missing a nonzero sum forbids the closed-space argument.
+        assert_eq!(weight_two(&t, &[1, 3]), 2);
+    }
 }
