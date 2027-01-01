@@ -21,4 +21,23 @@ theorem mixedGrid (s : Finset ℕ) (p : ℕ → Product A B C) {r : ℕ}
   obtain ⟨w,q,b,e⟩ := quotient_drop s {i,j} p u v kill
   rw [card_sdiff_of_subset sub,card_pair ne] at b
   exact cut ⟨w,q,by omega,e⟩
+
+/-- Convert a per-cell quotient witness to the endpoint condition used
+    by sparse profile replay, including two occurrences in the same row. -/
+theorem gridEndpoints (s : Finset ℕ) (p : ℕ → Product A B C) {r : ℕ}
+    (cap : s.card ≤ r) (u : D → Vec A) (v : E → Vec B)
+    (a : Vec A) (b : Vec B) (left : ∀ i, dot (u i) a = 0)
+    (right : ∀ j, dot (v j) b = 0)
+    (cut : Exclusion (Quotient (expand s p) u v) (r-2)) :
+    ∀ i ∈ s, ∀ j ∈ s, ((p i).x = a ∨ (p i).y = b) →
+      ((p j).x = a ∨ (p j).y = b) → i = j := by
+  intro i hi j hj first second
+  apply mixedGrid s p cap u v cut hi hj
+  intro n hn
+  have hit : (p n).x = a ∨ (p n).y = b := by
+    simp only [mem_insert,mem_singleton] at hn
+    rcases hn with rfl | rfl <;> assumption
+  rcases hit with x | y
+  · exact Or.inl (by rw [x]; exact left)
+  · exact Or.inr (by rw [y]; exact right)
 end Sudriter

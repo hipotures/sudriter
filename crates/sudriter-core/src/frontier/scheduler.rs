@@ -32,6 +32,7 @@ struct Links {
     live: usize,
     queued: Option<Priority>,
     running: bool,
+    retry: bool,
     restored_closed: bool,
     cancel: Arc<AtomicBool>,
 }
@@ -46,6 +47,9 @@ pub(super) struct Scheduler<'a> {
     // Nodes unable to grow keep their cursor in the graph. Retry only when
     // enough space has been released, or after a resume with a larger limit.
     deferred: BTreeSet<(usize, Id)>,
+    // At most one overflow alternative per edge. Stop accepting additional
+    // device models while these slots are in use, including by in-flight jobs.
+    overflow: usize,
     seed: Option<&'a [Term]>,
 }
 
@@ -60,7 +64,7 @@ enum Work {
     Lift(LiftJob),
 }
 enum Update {
-    Local(u64, RuleOutcome, Option<(usize, u32)>),
+    Local(u64, RuleOutcome, Option<(usize, u32)>, bool),
     Lift(LiftJob, lifting::Chunk),
 }
 struct Completion {
@@ -90,7 +94,7 @@ impl Work {
                 } else {
                     None
                 };
-                Update::Local(revision, result, cover)
+                Update::Local(revision, result, cover, b.expired())
             }
             Self::Lift(job) => {
                 let chunk = measured(
@@ -130,6 +134,11 @@ impl Work {
 impl<'a> Scheduler<'a> {
     pub(super) fn new(graph: Snapshot, limit: usize, seed: Option<&'a [Term]>) -> Self {
         let mut s = Self {
+            overflow: graph
+                .lifts
+                .iter()
+                .filter(|j| j.slot == Some(LiftSlot::Alternate))
+                .count(),
             graph,
             limit,
             seed,
@@ -139,7 +148,16 @@ impl<'a> Scheduler<'a> {
             ready: BTreeSet::new(),
             fifo: BTreeSet::new(),
         };
-        for (id, node) in s.graph.nodes.iter().enumerate() {
+        for (id, node) in s.graph.nodes.iter_mut().enumerate() {
+            // Waiting is local to one invocation. A resumed leaf may have
+            // missed its entire pass, and a parent must re-evaluate its cuts.
+            if matches!(node.phase, Phase::Waiting) {
+                node.phase = if node.edges.is_empty() {
+                    Phase::Fresh
+                } else {
+                    Phase::Revisit
+                };
+            }
             s.index
                 .entry(key(&node.tensor, node.cap))
                 .or_default()
@@ -155,6 +173,11 @@ impl<'a> Scheduler<'a> {
             }
         }
         s.attach(0);
+        while let Some((parent, edge)) = s.graph.deferred.pop_front() {
+            if let Phase::Witness(w, origin) = &s.graph.nodes[edge.to].phase {
+                s.enqueue_lift(parent, edge, w.clone(), *origin, LiftSlot::Primary);
+            }
+        }
         s
     }
     fn attach(&mut self, id: Id) {
@@ -251,6 +274,7 @@ impl<'a> Scheduler<'a> {
         let node = &self.graph.nodes[parent];
         let cap = node.cap - 1;
         let (tensor, _) = geometry::child(&node.tensor, axis, x);
+        let edge_bytes = Node::edge_bytes(cap);
         let hash = key(&tensor, cap);
         let found = self
             .index
@@ -262,16 +286,16 @@ impl<'a> Scheduler<'a> {
             })
             .copied();
         let to = if let Some(id) = found {
-            if !self.room(EDGE_BYTES) {
-                self.postpone(parent, EDGE_BYTES);
+            if !self.room(edge_bytes) {
+                self.postpone(parent, edge_bytes);
                 return None;
             }
             self.graph.metrics.cache_hits += 1;
             id
         } else {
             let child = Node::new(tensor, cap);
-            let charge = child.bytes() + EDGE_BYTES;
-            // Keep space for settlement and the first queued fiber lift.
+            let charge = child.bytes() + edge_bytes;
+            // Keep some additional space for local proof recipes.
             let reserve = (self.limit / 32).min(1 << 20);
             if !self.room(charge + reserve) {
                 self.postpone(parent, charge + reserve);
@@ -291,7 +315,7 @@ impl<'a> Scheduler<'a> {
             id
         };
         let e = Edge { axis, x, to };
-        self.graph.metrics.bytes += EDGE_BYTES as u64;
+        self.graph.metrics.bytes += edge_bytes as u64;
         self.graph.nodes[parent].edges.push(e);
         self.links[to].parents.push((parent, e));
         self.attach(to);
@@ -301,49 +325,43 @@ impl<'a> Scheduler<'a> {
         Some(e)
     }
 
-    fn enqueue_lift(&mut self, parent: Id, edge: Edge, mut terms: Vec<Term>, origin: Origin) {
+    fn enqueue_lift(
+        &mut self,
+        parent: Id,
+        edge: Edge,
+        mut terms: Vec<Term>,
+        origin: Origin,
+        kind: LiftSlot,
+    ) {
         if self.graph.nodes[parent].closed() || self.links[parent].live == 0 {
             return;
         }
         let (_, transform) = geometry::child(&self.graph.nodes[parent].tensor, edge.axis, edge.x);
         transform.restore(&mut terms);
+        let slot = match kind {
+            LiftSlot::Primary => Some(LiftSlot::Primary),
+            LiftSlot::Alternate if self.room(LiftJob::charge(terms.len())) => None,
+            LiftSlot::Alternate => {
+                self.overflow += 1;
+                Some(LiftSlot::Alternate)
+            }
+        };
         let job = LiftJob {
             parent,
             edge,
             terms,
             offset: 0,
             origin,
+            slot,
         };
-        if self.room(job.bytes()) {
-            self.graph.metrics.bytes += job.bytes() as u64;
-            self.graph.lifts.push_back(job);
-        } else if matches!(self.graph.nodes[edge.to].phase, Phase::Witness(..))
-            && !self.graph.deferred.contains(&(parent, edge))
-        {
-            // The canonical witness remains in the child. Keep only the
-            // reference in the slot already charged to this edge.
-            self.graph.deferred.push_back((parent, edge));
-        }
+        self.graph.metrics.bytes += job.bytes() as u64;
+        self.graph.lifts.push_back(job);
     }
-    fn promote_lift(&mut self) {
-        while let Some(&(parent, edge)) = self.graph.deferred.front() {
-            if self.links[parent].live == 0 || self.graph.nodes[parent].closed() {
-                self.graph.deferred.pop_front();
-                continue;
-            }
-            let Phase::Witness(w, origin) = &self.graph.nodes[edge.to].phase else {
-                unreachable!()
-            };
-            if LiftJob::charge(w.len())
-                > self.limit.saturating_sub(self.graph.metrics.bytes as usize)
-            {
-                break;
-            }
-            let terms = w.clone();
-            self.graph.deferred.pop_front();
-            self.enqueue_lift(parent, edge, terms, *origin);
-            break;
+    fn release_lift(&mut self, job: &LiftJob) {
+        if job.slot == Some(LiftSlot::Alternate) {
+            self.overflow -= 1;
         }
+        self.release(job.bytes());
     }
     fn propagate(&mut self, parent: Id, e: Edge) {
         if self.graph.nodes[e.to].refuted() {
@@ -353,7 +371,7 @@ impl<'a> Scheduler<'a> {
             return;
         }
         if let Phase::Witness(w, origin) = &self.graph.nodes[e.to].phase {
-            self.enqueue_lift(parent, e, w.clone(), *origin);
+            self.enqueue_lift(parent, e, w.clone(), *origin, LiftSlot::Primary);
         }
         let p = &mut self.graph.nodes[parent];
         p.revision = p.revision.wrapping_add(1);
@@ -470,13 +488,11 @@ impl<'a> Scheduler<'a> {
 
     fn work(&mut self, turn: u64, exchange: &dyn Exchange) -> Result<Option<(Id, Work)>> {
         if turn.is_multiple_of(4) || self.ready.is_empty() {
-            self.promote_lift();
             while let Some(job) = self.graph.lifts.pop_front() {
                 if self.links[job.parent].live > 0 && !self.graph.nodes[job.parent].closed() {
                     return Ok(Some((job.parent, Work::Lift(job))));
                 }
-                self.release(job.bytes());
-                self.promote_lift();
+                self.release_lift(&job);
             }
         }
         let Some(p) = self.ready.first().copied() else {
@@ -537,11 +553,12 @@ impl<'a> Scheduler<'a> {
         }
         ensure!(!node.refuted(), "conflicting model for a refuted quotient");
         w.sort_unstable();
+        w.shrink_to_fit();
         if let Phase::Witness(old, _) = &node.phase {
             if *old != w {
                 for i in 0..self.links[id].parents.len() {
                     let (p, edge) = self.links[id].parents[i];
-                    self.enqueue_lift(p, edge, w.clone(), origin);
+                    self.enqueue_lift(p, edge, w.clone(), origin, LiftSlot::Alternate);
                 }
             }
         } else {
@@ -572,8 +589,7 @@ impl<'a> Scheduler<'a> {
                     job.offset = offset;
                     self.graph.lifts.push_back(job);
                 } else {
-                    self.release(job.bytes());
-                    self.promote_lift()
+                    self.release_lift(&job);
                 }
                 if let Some(model) = chunk.model
                     && !skip
@@ -581,7 +597,7 @@ impl<'a> Scheduler<'a> {
                     self.candidate(id, model, origin)?
                 }
             }
-            Update::Local(revision, outcome, cover) => {
+            Update::Local(revision, outcome, cover, timed_out) => {
                 self.links[id].running = false;
                 if skip {
                     return Ok(());
@@ -591,6 +607,19 @@ impl<'a> Scheduler<'a> {
                 match outcome {
                     RuleOutcome::Open => {
                         if !expired && node.revision == revision {
+                            if timed_out && !self.links[id].retry {
+                                // Give a slow pass one longer slice. Never
+                                // loop on an exhausted local allocation.
+                                self.links[id].retry = true;
+                                self.schedule(id);
+                                return Ok(());
+                            }
+                            self.links[id].retry = false;
+                            if timed_out && cover.is_none() {
+                                // Keep Fresh/Revisit for the next invocation.
+                                // A new child result can also wake this node.
+                                return Ok(());
+                            }
                             self.graph.nodes[id].phase =
                                 cover.map_or(Phase::Waiting, |(axis, h)| Phase::Generate {
                                     axis,
@@ -687,6 +716,9 @@ impl<'a> Scheduler<'a> {
                 if !expired && !self.graph.nodes[0].closed() {
                     if exchange.enabled() {
                         for _ in 0..8 {
+                            if self.overflow != 0 {
+                                break;
+                            }
                             let Some(Incoming { id, terms, posted }) = exchange.receive() else {
                                 break;
                             };
@@ -724,14 +756,15 @@ impl<'a> Scheduler<'a> {
                         } else {
                             local.nodes.min(8192 * scale)
                         };
-                        local.until = local
-                            .until
-                            .min(Instant::now() + Duration::from_millis(32 * scale as u64));
+                        let millis = if self.links[id].retry { 128 } else { 32 };
+                        let slice = Duration::from_millis(millis * scale as u64);
                         let sender = tx.clone();
                         active += 1;
                         scope.spawn(move |_| {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    // Queueing time belongs only to the global budget.
+                                    local.until = local.until.min(Instant::now() + slice);
                                     work.perform(id, s, local, exchange)
                                 }));
                             let _ = sender.send(result);
@@ -913,22 +946,109 @@ mod tests {
     }
 
     #[test]
-    fn deferred_fiber_survives_memory_pressure_and_a_root_answer_bypasses_the_cache() {
+    fn a_full_graph_reserves_witness_and_lift_even_for_a_waiting_child() {
         let t = diagonal();
         let mut s = engine(&t, 4);
         let e = s.connect(0, 0, 1).unwrap();
+        s.remove(e.to);
+        s.graph.nodes[e.to].phase = Phase::Waiting;
         let terms = s.graph.nodes[e.to].tensor.terms();
-        s.limit = s.graph.metrics.bytes as usize + terms.len() * size_of::<Term>();
+        s.limit = s.graph.metrics.bytes as usize;
         s.candidate(e.to, terms, Origin::Device).unwrap();
-        assert_eq!(s.graph.deferred.front(), Some(&(0, e)));
+        assert!(s.graph.nodes[e.to].closed());
+        assert_eq!(s.graph.lifts[0].slot, Some(LiftSlot::Primary));
         s.graph.validate(&t, 4, s.limit).unwrap();
-        let mut s = Scheduler::new(s.graph, 1 << 20, None);
-        s.promote_lift();
-        assert!(s.graph.deferred.is_empty());
+        let mut s = Scheduler::new(s.graph, s.limit, None);
         assert_eq!(s.graph.lifts.len(), 1);
         s.graph.validate(&t, 4, s.limit).unwrap();
         s.limit = s.graph.metrics.bytes as usize;
         s.candidate(0, t.terms(), Origin::Local).unwrap();
         assert!(matches!(s.graph.nodes[0].phase, Phase::Witness(..)));
+    }
+
+    #[test]
+    fn alternate_identity_factorization_survives_full_graph_and_resume() {
+        // A-slices are [I2 I2; 0 0] and I4. The diagonal decomposition
+        // can only change diagonal entries of the first slice. Its upper
+        // right I2 alone costs two terms when just one is available.
+        let mut t = TensorF2::zero([2, 4, 4]);
+        t.bits = vec![5, 10, 0, 0, 1, 2, 4, 8];
+        let mut s = engine(&t, 5);
+        s.graph.nodes[0].phase = Phase::Generate {
+            axis: 0,
+            h: 1,
+            next: 1,
+        };
+        let e = s.connect(0, 0, 1).unwrap();
+        let primary = vec![[1, 1, 1], [1, 2, 2], [1, 4, 4], [1, 8, 8]];
+        let other = vec![[1, 1, 5], [1, 2, 10], [1, 5, 4], [1, 10, 8]];
+        s.limit = s.graph.metrics.bytes as usize;
+        s.candidate(e.to, primary.clone(), Origin::Local).unwrap();
+        s.candidate(e.to, other.clone(), Origin::Device).unwrap();
+        assert_eq!(s.graph.lifts[0].terms, primary);
+        assert_eq!(s.graph.lifts[1].terms, other);
+        assert_eq!(s.graph.lifts[1].slot, Some(LiftSlot::Alternate));
+        assert_eq!(s.overflow, 1);
+        let mut bad = s.graph.clone();
+        bad.lifts.push_back(bad.lifts[1].clone());
+        assert!(bad.validate(&t, 5, s.limit).is_err());
+        bad.lifts.pop_back();
+        bad.lifts[1].terms[0][2] ^= 1;
+        assert!(bad.validate(&t, 5, s.limit).is_err());
+        let state = FrontierState::default();
+        state.restore(s.graph, &t, 5).unwrap();
+        let mut s = Scheduler::new(state.take_snapshot().unwrap(), s.limit, None);
+        assert_eq!(s.overflow, 1);
+        for expected in [false, true] {
+            let (id, work) = s.work(4, &Offline).unwrap().unwrap();
+            assert_eq!(id, 0);
+            assert!(matches!(work, Work::Lift(_)));
+            let done = work.perform(
+                id,
+                NodeState::new(t.clone(), 5),
+                Budget::new(16, Duration::from_secs(30)),
+                &Offline,
+            );
+            s.finish(done, &Offline, false).unwrap();
+            assert_eq!(s.graph.nodes[0].closed(), expected);
+        }
+        assert_eq!(s.overflow, 0);
+        let Phase::Witness(w, Origin::Device) = &s.graph.nodes[0].phase else {
+            panic!("alternate model did not reach root")
+        };
+        assert!(w.len() <= 5 && t.verified(w));
+    }
+
+    #[test]
+    fn interrupted_leaf_gets_one_retry_and_is_rearmed_on_resume() {
+        let t = diagonal();
+        let mut s = engine(&t, 1);
+        let id = s.connect(0, 0, 1).unwrap().to;
+        s.remove(0);
+        s.graph.nodes[0].phase = Phase::Waiting;
+        for _ in 0..2 {
+            let (leaf, _) = s.work(1, &Offline).unwrap().unwrap();
+            assert_eq!(leaf, id);
+            s.finish(
+                Completion {
+                    id,
+                    update: Update::Local(0, RuleOutcome::Open, None, true),
+                    stats: Arc::default(),
+                },
+                &Offline,
+                false,
+            )
+            .unwrap();
+        }
+        assert!(s.work(1, &Offline).unwrap().is_none());
+        assert!(matches!(s.graph.nodes[id].phase, Phase::Fresh));
+        // A legacy checkpoint could mark even an unvisited leaf Waiting.
+        s.graph.nodes[id].phase = Phase::Waiting;
+        s.graph.validate(&t, 1, s.limit).unwrap();
+        let s = Scheduler::new(s.graph, s.limit, None);
+        assert!(matches!(s.graph.nodes[0].phase, Phase::Revisit));
+        assert!(matches!(s.graph.nodes[id].phase, Phase::Fresh));
+        assert!(s.links[id].queued.is_some());
+        assert!(s.links[0].queued.is_some());
     }
 }

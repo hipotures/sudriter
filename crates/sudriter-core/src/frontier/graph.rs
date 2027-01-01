@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::Context;
 use std::collections::{HashMap, HashSet, VecDeque};
+use sudriter_cert::{MAX_DEPTH, MAX_OBJECTS};
 
 pub(super) type Id = usize;
 
@@ -21,8 +22,6 @@ pub(super) enum Recipe {
 
 // SDT v2 budgets count expanded occurrences, even for shared DAG nodes.
 const HEADER: usize = 4 + 1 + 32;
-const MAX_DEPTH: usize = 48;
-const MAX_OBJECTS: usize = 262_144;
 pub(super) fn varint(x: usize) -> usize {
     (usize::BITS - x.leading_zeros()).max(1).div_ceil(7) as usize
 }
@@ -172,9 +171,7 @@ impl Node {
     pub fn edge(&self, a: usize, x: u32) -> Option<Edge> {
         self.edges.iter().find(|e| e.axis == a && e.x == x).copied()
     }
-    pub fn bytes(&self) -> usize {
-        // Charge room for heap growth, the reverse index, priority entries,
-        // hash buckets and the cancellation handle in addition to the payload.
+    fn legacy_bytes(&self) -> usize {
         1024 + self.tensor.bits.len() * 4
             + self.edges.len() * EDGE_BYTES
             + match &self.phase {
@@ -183,8 +180,32 @@ impl Node {
                 _ => 0,
             }
     }
+    // Reserve the first witness before admitting a node. Already admitted
+    // workers can return a model even when the rest of the graph is full.
+    pub fn bytes(&self) -> usize {
+        let payload = match &self.phase {
+            Phase::Refuted(Recipe::Local(bytes)) => bytes.len(),
+            _ => 0,
+        };
+        1024 + self.tensor.bits.len() * 4
+            + self.edges.len() * Self::edge_bytes(self.cap.saturating_sub(1))
+            + self.cap * size_of::<Term>()
+            + payload
+    }
+
+    // Each edge can always carry one primary and one alternate model. The
+    // latter is an emergency slot. Ordinary alternatives pay their own cost.
+    pub fn edge_bytes(child_cap: usize) -> usize {
+        EDGE_BYTES + 2 * LiftJob::charge(child_cap)
+    }
 }
-pub(super) const EDGE_BYTES: usize = 256;
+const EDGE_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash, Eq, PartialEq)]
+pub(super) enum LiftSlot {
+    Primary,
+    Alternate,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct LiftJob {
@@ -193,13 +214,19 @@ pub(super) struct LiftJob {
     pub terms: Vec<Term>,
     pub offset: u64,
     pub origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<LiftSlot>,
 }
 impl LiftJob {
     pub fn charge(len: usize) -> usize {
         192 + len * size_of::<Term>()
     }
     pub fn bytes(&self) -> usize {
-        Self::charge(self.terms.len())
+        if self.slot.is_some() {
+            0
+        } else {
+            Self::charge(self.terms.len())
+        }
     }
 }
 
@@ -208,6 +235,9 @@ pub struct Snapshot {
     version: u32,
     pub(super) nodes: Vec<Node>,
     pub(super) lifts: VecDeque<LiftJob>,
+    // Version 1 deferred a reference to a canonical witness. Verify those
+    // references before converting them to ordinary primary lifts.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub(super) deferred: VecDeque<(Id, Edge)>,
     pub(super) metrics: Metrics,
     pub(super) sequence: u64,
@@ -225,7 +255,7 @@ impl Snapshot {
             ..Default::default()
         };
         Self {
-            version: 1,
+            version: 2,
             nodes: vec![root],
             lifts: VecDeque::new(),
             deferred: VecDeque::new(),
@@ -237,11 +267,29 @@ impl Snapshot {
         }
     }
     pub(super) fn matches(&self, t: &TensorF2, cap: usize) -> bool {
-        self.version == 1
+        matches!(self.version, 1 | 2)
             && self
                 .nodes
                 .first()
                 .is_some_and(|n| n.tensor == *t && n.cap == cap)
+    }
+
+    pub(super) fn upgrade(&mut self, limit: usize) -> Result<()> {
+        if self.version == 1 {
+            let bytes = self
+                .nodes
+                .iter()
+                .map(Node::bytes)
+                .chain(self.lifts.iter().map(LiftJob::bytes))
+                .fold(0usize, usize::saturating_add);
+            ensure!(
+                bytes <= limit,
+                "increase --frontier-mib to reserve witness and lift storage ({bytes} bytes)"
+            );
+            self.metrics.bytes = bytes as u64;
+            self.version = 2;
+        }
+        Ok(())
     }
     pub(super) fn masks(&self, id: Id) -> ([Vec<u32>; 3], [Vec<u32>; 3]) {
         let mut excluded: [Vec<u32>; 3] = Default::default();
@@ -367,6 +415,7 @@ impl Snapshot {
             self.matches(t, cap) && !self.nodes[0].closed(),
             "invalid frontier root"
         );
+        ensure!(cap <= t.bits.len(), "unbounded frontier cap");
         if let Some((mut dims, _)) = self.root_pass {
             let mut expected = t.dims;
             dims.sort_unstable();
@@ -407,7 +456,11 @@ impl Snapshot {
                 "invalid saved work order"
             );
             ensure!(node.cap <= cap, "invalid node cap");
-            bytes = bytes.saturating_add(node.bytes());
+            bytes = bytes.saturating_add(if self.version == 1 {
+                node.legacy_bytes()
+            } else {
+                node.bytes()
+            });
             depth = depth.max(cap - node.cap);
             closed += u64::from(node.closed());
             let mut seen = HashSet::new();
@@ -480,12 +533,19 @@ impl Snapshot {
             ensure!(
                 n.edge(edge.axis, edge.x) == Some(edge)
                     && matches!(self.nodes[edge.to].phase, Phase::Witness(..))
-                    && pending.insert((parent, edge.axis, edge.x)),
+                    && pending.insert((parent, edge.axis, edge.x, LiftSlot::Primary)),
                 "invalid or duplicate deferred lift"
             );
         }
         for lift in &self.lifts {
             let parent = self.nodes.get(lift.parent).context("invalid lift parent")?;
+            if let Some(slot) = lift.slot {
+                ensure!(
+                    self.version == 2
+                        && pending.insert((lift.parent, lift.edge.axis, lift.edge.x, slot)),
+                    "invalid or duplicate reserved lift slot"
+                );
+            }
             ensure!(
                 parent.edges.contains(&lift.edge)
                     && matches!(self.nodes[lift.edge.to].phase, Phase::Witness(..))
@@ -592,6 +652,19 @@ mod tests {
         g.deferred.push_back((0, edge));
         let valid = |g: &Snapshot| g.validate(&t, 1, g.metrics.bytes as usize).is_ok();
         assert!(valid(&g));
+        let mut legacy = g.clone();
+        legacy.version = 1;
+        legacy.metrics.bytes = legacy.nodes.iter().map(|n| n.legacy_bytes() as u64).sum();
+        assert!(valid(&legacy));
+        let state = FrontierState::default();
+        state.restore(legacy, &t, 1).unwrap();
+        let upgraded = state.take_snapshot().unwrap();
+        assert_eq!(upgraded.version, 2);
+        assert!(valid(&upgraded));
+        let migrated = scheduler::Scheduler::new(upgraded, 1 << 20, None);
+        assert_eq!(migrated.graph.lifts[0].slot, Some(LiftSlot::Primary));
+        assert!(migrated.graph.deferred.is_empty());
+        assert!(valid(&migrated.graph));
         g.deferred.push_back((0, edge));
         assert!(!valid(&g));
         g.deferred.pop_back();

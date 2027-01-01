@@ -4,6 +4,7 @@ use super::*;
 use anyhow::{Context, ensure};
 use wide::Term as LargeTerm;
 
+#[derive(Clone, Copy)]
 pub struct WideRequest<'a> {
     pub input: &'a wide::Tensor,
     pub target: usize,
@@ -25,7 +26,47 @@ impl WideRequest<'_> {
             if prior > 0 {
                 history.push((Instant::now(), w.len()));
             }
-            self.activity.best.store(w.len() as u64, Relaxed);
+            self.activity.best.store(w.len() as u64, Release);
+        }
+        Ok(())
+    }
+    fn batches(
+        &self,
+        mut walker: Walker,
+        params: &WalkParams,
+        count: usize,
+        best: &Mutex<(Vec<LargeTerm>, Instant)>,
+        done: &AtomicBool,
+    ) -> Result<()> {
+        let mut local = walker.terms.clone();
+        let mut seen = self.seed.len();
+        for batch in 0..=count {
+            // Settle the initial seed and each completed batch before the
+            // next cancellation check, even when the last step hit the cap.
+            if local.len() < seen {
+                seen = local.len();
+                let mut current = best.lock().unwrap();
+                if local.len() < current.0.len() {
+                    self.publish(&local)?;
+                    *current = (local.clone(), Instant::now());
+                    if local.len() <= self.target {
+                        done.store(true, Relaxed);
+                    }
+                }
+            }
+            if batch == count
+                || walker.rank() < 2
+                || done.load(Relaxed)
+                || self.budget.expired()
+                || (!self.plateau.is_zero() && best.lock().unwrap().1.elapsed() >= self.plateau)
+            {
+                break;
+            }
+            let before = walker.stats.flips;
+            walker.run(1024, params, &mut local, self.target, |_| {});
+            self.activity
+                .cpu_flips
+                .fetch_add(walker.stats.flips - before, Relaxed);
         }
         Ok(())
     }
@@ -53,39 +94,13 @@ impl WideRequest<'_> {
                         for j in 1..local.len() {
                             local.swap(j, rng.below(j + 1));
                         }
-                        let mut walker = Walker::from_terms(&local, rng.next_u64());
+                        let walker = Walker::from_terms(&local, rng.next_u64());
                         let params = WalkParams {
                             plateau: 128 << rng.below(5),
                             slack: 2 + rng.below(5),
                             ..Default::default()
                         };
-                        local.clone_from(&walker.terms);
-                        let mut seen = self.seed.len();
-                        for _ in 0..32 {
-                            if self.expired(last) || done.load(Relaxed) {
-                                break;
-                            }
-                            if local.len() < seen {
-                                seen = local.len();
-                                let mut current = best.lock().unwrap();
-                                if local.len() < current.0.len() {
-                                    self.publish(&local)?;
-                                    *current = (local.clone(), Instant::now());
-                                    if local.len() <= self.target {
-                                        done.store(true, Relaxed);
-                                        break;
-                                    }
-                                }
-                            }
-                            if walker.rank() < 2 {
-                                break;
-                            }
-                            let before = walker.stats.flips;
-                            walker.run(1024, &params, &mut local, self.target, |_| {});
-                            self.activity
-                                .cpu_flips
-                                .fetch_add(walker.stats.flips - before, Relaxed);
-                        }
+                        self.batches(walker, &params, 32, best, done)?;
                     }
                     Ok(())
                 }));
@@ -140,10 +155,10 @@ impl Race<'_> {
             return Ok(seed.to_vec());
         }
         let result = self.backend.search_wide(req)?;
-        ensure!(
-            result.len() <= seed.len() && wide::check_entries(t, &result),
-            "wide model validation failed"
-        );
+        ensure!(result.len() <= seed.len(), "wide model validation failed");
+        // A backend may return its final batch without a progress callback.
+        // Publish only after checking the original coordinates.
+        req.publish(&result)?;
         Ok(result)
     }
     pub fn warmup_input(
@@ -157,6 +172,7 @@ impl Race<'_> {
                 .warmup(&small, Some(&narrow_seed(seed)?), plateau)
                 .map(expand);
         }
+        let _generation = self.activity.enter(false)?;
         self.large_walk(t, *t.ranks().iter().max().unwrap(), seed, plateau)
     }
     pub fn decide(&self, t: &wide::Tensor, r: usize, seed: &[LargeTerm]) -> Result<Decision> {
@@ -180,24 +196,46 @@ impl Race<'_> {
                 ),
             });
         }
+        let gpu = self.backend.device().is_some();
+        let _generation = self.activity.enter(gpu)?;
         let reduce = || {
+            let start = Instant::now();
             let proof = self.pool.install(|| rules::solve_wide(t, r, &self.budget));
+            let end = Instant::now();
+            let calls = self
+                .budget
+                .stats
+                .calls
+                .iter()
+                .map(|n| n.load(Relaxed))
+                .sum();
+            self.activity.mark_cpu(start, end, 1, calls);
             if proof.is_some() {
-                self.budget.stop.store(true, Relaxed);
+                self.budget.stop.store(true, Release);
             } else if !self.budget.expired() {
                 let _ = self.budget.stats.reduction_open.set(Instant::now());
             }
             proof
         };
         let walk = || {
-            let model = self.large_walk(t, r, seed, Duration::ZERO);
-            if !model.as_ref().is_ok_and(|v| v.len() > r) {
-                self.budget.stop.store(true, Relaxed);
-            }
-            model
+            self.constructive(|| {
+                if gpu
+                    && let Some(&cpu) = self.budget.walk_cpus.get(self.pool.current_num_threads())
+                {
+                    bitops::affinity::pin_current_thread(cpu);
+                }
+                let mut model = self.large_walk(t, r, seed, Duration::ZERO)?;
+                while model.len() > r && !self.budget.expired() {
+                    model = self.large_walk(t, r, &model, Duration::ZERO)?;
+                }
+                if model.len() <= r {
+                    self.budget.stop.store(true, Release);
+                }
+                Ok(model)
+            })
         };
         let (proof, model) = std::thread::scope(|s| -> Result<_> {
-            if self.workers > 0 {
+            if gpu || self.workers > 0 {
                 let worker = s.spawn(walk);
                 let proof = reduce();
                 Ok((proof, worker.join().ok().context("walk thread failed")??))
@@ -213,5 +251,93 @@ impl Race<'_> {
         } else {
             Ok(Decision::Open(model))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_wide_batch_can_hit_the_target() -> Result<()> {
+        let high = 1u128 << 32;
+        let t = wide::Tensor {
+            dims: [1, 2, 33],
+            bits: vec![high ^ 4, 6],
+        };
+        let seed = vec![[1, 1, high], [1, 2, 2], [1, 3, 4]];
+        let req = WideRequest {
+            input: &t,
+            target: 2,
+            seed: &seed,
+            workers: 1,
+            budget: &Budget::new(1024, Duration::from_secs(3)),
+            plateau: Duration::ZERO,
+            activity: &Activity::default(),
+        };
+        req.publish(&seed)?;
+        let done = AtomicBool::new(false);
+        let best = Mutex::new((seed.clone(), Instant::now()));
+        let walker = Walker::from_terms(&seed, 1);
+        assert_eq!(walker.rank(), 3);
+        req.batches(walker, &WalkParams::default(), 1, &best, &done)?;
+        let model = best.into_inner().unwrap().0;
+        assert!(done.load(Relaxed));
+        assert_eq!(model.len(), 2);
+        assert!(wide::check_entries(&t, &model));
+        assert_eq!(req.activity.best.load(Acquire), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn open_wide_pass_keeps_the_selected_backend_and_closes_the_generation() -> Result<()> {
+        struct Partial {
+            gpu: bool,
+            calls: AtomicU64,
+        }
+        impl ConstructiveBackend for Partial {
+            fn device(&self) -> Option<&str> {
+                self.gpu.then_some("test accelerator")
+            }
+            fn search(&self, _: Request<'_>) -> Result<Option<Vec<Term>>> {
+                unreachable!()
+            }
+            fn search_wide(&self, req: WideRequest<'_>) -> Result<Vec<LargeTerm>> {
+                assert_eq!(req.activity.bridge.active(), self.gpu);
+                if self.calls.fetch_add(1, Relaxed) == 0 {
+                    return Ok(req.seed.to_vec());
+                }
+                Ok(vec![[1, 3, 1 << 32]])
+            }
+        }
+        let t = wide::Tensor {
+            dims: [1, 2, 33],
+            bits: vec![1 << 32; 2],
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        for gpu in [false, true] {
+            let backend = Partial {
+                gpu,
+                calls: AtomicU64::new(0),
+            };
+            let race = Race {
+                pool: &pool,
+                backend: &backend,
+                workers: 0,
+                budget: Budget::new(1024, Duration::from_secs(3)),
+                activity: &Activity::default(),
+            };
+            let Decision::Model(w) = race.decide(&t, 1, &t.terms())? else {
+                panic!("partial result ended the race");
+            };
+            assert!(wide::check_entries(&t, &w));
+            assert_eq!(backend.calls.load(Relaxed), 2);
+            assert_eq!(race.activity.best.load(Acquire), 1);
+            assert!(!race.activity.bridge.active());
+            assert!(race.budget.stop.load(Acquire));
+            let windows = race.activity.race_windows();
+            assert_eq!(windows.iter().map(|w| w.nodes).sum::<u64>(), u64::from(gpu));
+        }
+        Ok(())
     }
 }

@@ -9,6 +9,7 @@ pub mod testing;
 use crate::*;
 use anyhow::{Result, ensure};
 pub use graph::Snapshot;
+pub use lifting::{Chunk, lift_chunk};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Mutex,
@@ -124,7 +125,9 @@ impl FrontierState {
         *self.progress.lock().unwrap() = Default::default();
     }
     pub fn restore(&self, mut saved: Snapshot, t: &TensorF2, cap: usize) -> Result<()> {
-        saved.validate(t, cap, self.limit.load(Relaxed))?;
+        let limit = self.limit.load(Relaxed);
+        saved.validate(t, cap, limit)?;
+        saved.upgrade(limit)?;
         let m = &mut saved.metrics;
         m.restored = m.open + m.closed;
         m.restored_closed = m.closed;

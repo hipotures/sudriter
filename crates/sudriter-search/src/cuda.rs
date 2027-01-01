@@ -453,10 +453,17 @@ impl ConstructiveBackend for Cuda {
         }
         let mut root = Population::new(&stream, anchors.starts(&req, &best), &mut rng, WARPS)?;
         let mut auxiliary = None;
-        let mut steps = [256_u32; 2];
+        let mut steps = [256_u32; 3];
+        let mut local_population: Option<Population> = None;
         let mut batch = 0usize;
         let mut since_migration = 0usize;
         let mut rotate = 0;
+        // The elite list converges to permutations and small variations of a
+        // single decomposition. Give each fresh cohort time to descend before
+        // its rank gap makes it eligible for another migration.
+        let mut refresh = Instant::now();
+        let mut exploring = None;
+        let mut explorer = 0;
         while best.len() > req.target && !expired(last) {
             let mut reseed = false;
             if (req.activity.best.load(Acquire) as usize) < best.len()
@@ -500,16 +507,82 @@ impl ConstructiveBackend for Cuda {
                 }
             }
 
+            // Escape an extended warmup plateau with one independent cohort.
+            // Retain the incumbent and all other resident device populations.
+            // Subproblem races keep their own bridge-driven restart policy.
+            if !active
+                && root.complement.is_empty()
+                && root.width > 32
+                && last.elapsed() >= Duration::from_millis(240)
+                && refresh.elapsed() >= Duration::from_millis(240)
+                && req.budget.until.saturating_duration_since(Instant::now())
+                    >= Duration::from_millis(100)
+            {
+                let mut fresh = crate::seeds::portfolio(req.input, rng.next_u64());
+                fresh.retain(|v| v.len() <= root.width);
+                for v in &fresh {
+                    ensure!(req.input.verified(v), "invalid restart decomposition");
+                    if v.len() < best.len() {
+                        consider(&req, &mut best, &mut last, v.clone())?;
+                    }
+                }
+                if best.len() <= req.target {
+                    break;
+                }
+                if !fresh.is_empty() {
+                    let group = explorer % GROUPS;
+                    let count = WARPS / GROUPS;
+                    root.replace(
+                        &stream,
+                        group * count..(group + 1) * count,
+                        &mut fresh,
+                        &mut rng,
+                    )?;
+                    exploring = Some(group);
+                    explorer += 1;
+                    since_migration = 0;
+                }
+                refresh = Instant::now();
+            }
             if reseed || (since_migration >= 8 && since_migration.is_multiple_of(8)) {
                 let (worst, lagging) = lagging_group(&root.records, best.len());
-                if reseed || lagging || since_migration >= 64 {
-                    let group = if lagging { worst } else { rotate % GROUPS };
+                let group = if lagging { worst } else { rotate % GROUPS };
+                let protected =
+                    exploring == Some(group) && refresh.elapsed() < Duration::from_millis(160);
+                if reseed || (!protected && (lagging || since_migration >= 64)) {
                     root.migrate(&stream, anchors.starts(&req, &best), group, &mut rng)?;
                     since_migration = 0;
                     rotate += 1;
                 }
             }
-            let (pop, kind, target) = if let Some(task) = subtask {
+            // On a plateau, search overlapping random sub-sums with a
+            // single register slot per lane. Preserve the full population
+            // and alternate equal blocks of local and unrestricted work.
+            // Each local block gets a new subset, never fixed directions.
+            const LOCAL_TERMS: usize = 32 - SLACK;
+            let local = !active
+                && best.len() > LOCAL_TERMS
+                && best.len() <= 2 * LOCAL_TERMS
+                && last.elapsed() >= Duration::from_millis(160)
+                && batch % 32 >= 16;
+            let (pop, kind, target) = if local {
+                if batch % 32 == 16 || local_population.is_none() {
+                    let mut sample = best.clone();
+                    for i in 0..LOCAL_TERMS {
+                        let j = i + rng.below(sample.len() - i);
+                        sample.swap(i, j);
+                    }
+                    let rest = sample.split_off(LOCAL_TERMS);
+                    let mut pop = Population::new(&stream, vec![sample], &mut rng, WARPS)?;
+                    pop.complement = rest;
+                    local_population = Some(pop);
+                }
+                (
+                    local_population.as_mut().unwrap(),
+                    TaskKind::Root,
+                    req.target,
+                )
+            } else if let Some(task) = subtask {
                 Population::for_task(&mut auxiliary, &stream, task, &mut rng)?
             } else {
                 since_migration += 1;
@@ -525,7 +598,7 @@ impl ConstructiveBackend for Cuda {
             };
             counter.fetch_add(1, Relaxed);
             let full = matches!(kind, TaskKind::Root);
-            let size = &mut steps[usize::from(!full)];
+            let size = &mut steps[if local { 2 } else { usize::from(!full) }];
             let begin = Instant::now();
             before.record(&stream)?;
             pop.launch(&stream, self, *size, rng.next_u64() as u32, target)?;
@@ -580,7 +653,9 @@ impl ConstructiveBackend for Cuda {
                 anchors.insert(best.clone());
                 // Spread a real gain into one cohort on the next launch.
                 since_migration = 64;
-            } else if since_migration.is_multiple_of(8) {
+            } else if (local && batch.is_multiple_of(16))
+                || (!local && since_migration.is_multiple_of(8))
+            {
                 // ATS harvests both current states and per-walk bests. Read
                 // just two eligible rows, never the entire device population.
                 let start = rng.below(records.len());

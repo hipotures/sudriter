@@ -139,12 +139,15 @@ pub(super) fn search(gpu: &Cuda, req: WideRequest<'_>) -> Result<Vec<wide::Term>
         if req.expired(last) {
             break;
         }
+        let begin = Instant::now();
         before.record(&stream)?;
         pop.launch(&stream, gpu, 256, rng.next_u64() as u32, n - 1)?;
         after.record(&stream)?;
         let ms = before.elapsed_ms(&after)?;
+        let end = Instant::now();
         stream.memcpy_dtoh(&pop.state, &mut pop.records)?;
-        record(req.activity, &pop.records, ms);
+        let flips = record(req.activity, &pop.records, ms);
+        req.activity.mark_gpu(begin, end, flips);
         let (index, row) = pop
             .records
             .as_chunks::<RECORD>()

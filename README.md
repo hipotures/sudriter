@@ -86,7 +86,7 @@ An isolated installation may set `SUDRITER_NV_RUSTC` to the absolute path of the
 
 * `--gpu auto` is the default. It selects CUDA when compiled in and available, falling back to CPU walks if initialization fails.
 * `--gpu off` always selects the CPU walker. `--gpu on` requires CUDA. Device indices follow `CUDA_VISIBLE_DEVICES`. Execution errors stop the race.
-* With CUDA active, the GPU owns all flips. Warmup runs constructive search alone. At the boundary the CPU searches for a proof concurrently, sends the GPU seeds, exclusions, residuals and quotient tasks, and checks returned candidates. A quotient solution must lift back to the original tensor before it can win.
+* With CUDA active, the GPU owns all flips. At least one proof worker runs alongside the CUDA driver, even with `--threads 1`. Warmup runs constructive search alone. At the boundary the CPU searches for a proof concurrently, sends the GPU seeds, exclusions, residuals and quotient tasks, and checks returned candidates. A quotient solution must lift back to the original tensor before it can win.
 * In rank mode, `--witness` preserves the best checked decomposition on timeout. A run with `verdict=UNKNOWN` still reports the interval `[lower, upper]`. The requested cap remains unresolved.
 * To include device tests, run `cargo test --release --locked --workspace --features cuda -- --include-ignored --test-threads=1`. The descent and overlap checks target an idle RTX 4090.
 
@@ -98,7 +98,7 @@ The dashboard shows the shortest checked decomposition (**Found ≤**), the prov
 
 **Rule totals** lists root passes across targets and resumed runs, ordered by call count. **Hits** counts proven exclusions. **Share** uses the sum of inclusive rule times as its denominator. The mixed projection chart counts cells in the current grid. An empty chart is expected when no grid was scheduled.
 
-**Proof frontier**, **Rules below the root** and **CPU ↔ GPU** show work for the current target, including restored work. Check depth and open nodes to follow quotient descent, then look at exclusions to see how much evidence returned to parents. A lift attempt counts work even if it yields no solution. The JSON fields are `frontier`, `descendant_metrics` and, for CUDA concurrency diagnostics, `race_windows`.
+**Proof frontier**, **Frontier rules including root revisits** and **CPU ↔ GPU** show work for the current target, including restored work. Check depth and open nodes to follow quotient descent, then look at exclusions to see how much evidence returned to parents. A lift attempt counts work even if it yields no solution. The JSON fields are `frontier`, `descendant_metrics` and, for CUDA concurrency diagnostics, `race_windows`.
 
 An inconclusive search can still improve the lower bound. The checker independently verifies a contraction capacity dual or a binary packing bound against the original tensor. To export a partial proof separately, run `solve` at one below the new lower bound and verify its certificate at the same cap.
 

@@ -10,21 +10,25 @@ mod rng;
 mod seeds;
 pub use large::{Decision, WideRequest};
 pub mod walk;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
     },
     time::{Duration, Instant},
 };
-use sudriter_core::{rules::lift::lift, *};
+use sudriter_core::*;
 use walk::{WalkParams, Walker};
 
 #[derive(Default)]
 pub struct Activity {
     pub frontier: frontier::FrontierState,
     bridge: bridge::Bridge,
+    running: AtomicBool,
     // Independent restarts must not replay the same deterministic walks.
     walk_salt: u64,
     // Sample the engines independently. A CUDA batch must never look like
@@ -45,7 +49,36 @@ pub struct Activity {
     /// never on individual flips.
     pub descent: Mutex<Vec<(Instant, usize)>>,
 }
+// A generation owns both bridge endpoints until its scoped workers have
+// joined. Reusing the activity concurrently would also reuse quotient IDs.
+struct Generation<'a> {
+    activity: &'a Activity,
+    bridge: bool,
+}
+impl Drop for Generation<'_> {
+    fn drop(&mut self) {
+        if self.bridge {
+            self.activity.bridge.end();
+        }
+        self.activity.running.store(false, Release);
+    }
+}
 impl Activity {
+    fn enter(&self, bridge: bool) -> Result<Generation<'_>> {
+        ensure!(
+            self.running
+                .compare_exchange(false, true, AcqRel, Acquire)
+                .is_ok(),
+            "search activity already in use"
+        );
+        if bridge {
+            self.bridge.begin();
+        }
+        Ok(Generation {
+            activity: self,
+            bridge,
+        })
+    }
     pub fn with_walk_salt(walk_salt: u64) -> Self {
         Self {
             walk_salt,
@@ -68,8 +101,7 @@ impl Activity {
             history.push((Instant::now(), v.len()));
         }
         *current = Some(v.to_vec());
-        self.best
-            .store(v.len() as u64, std::sync::atomic::Ordering::Release);
+        self.best.store(v.len() as u64, Release);
     }
 }
 pub struct Request<'a> {
@@ -88,6 +120,12 @@ impl Request<'_> {
             .filter(|w| check_entries(self.input, w))
             .map_or_else(|| self.input.terms(), |w| w.to_vec());
         self.activity.publish(&first);
+        if self.activity.best.load(Acquire) < first.len() as u64
+            && let Some(best) = self.activity.best_model()
+            && check_entries(self.input, &best)
+        {
+            return best;
+        }
         first
     }
 }
@@ -181,8 +219,8 @@ impl Job {
             })
             .collect()
     }
-    // Both backends return candidates to the same host-side bridge. A
-    // quotient alone never establishes an upper bound on the parent.
+    // Sample one bounded fiber chunk. Only a reconstructed parent can
+    // improve the incumbent. The persistent frontier handles longer lifts.
     fn recover(&self, req: &Request<'_>, mut terms: Vec<Term>) -> Option<Vec<Term>> {
         match *self {
             Self::Full => Some(terms),
@@ -191,12 +229,20 @@ impl Job {
                 Some(terms)
             }
             Self::Quotient(x) if terms.len() < req.target => {
-                req.activity.lifts.fetch_add(1, Relaxed);
-                let (model, k) = lift(req.input, x, &terms, req.target, &req.budget.limited(256))?;
-                if k <= 32 {
-                    req.activity.histogram[k.min(31)].fetch_add(1, Relaxed);
+                let chunk = frontier::lift_chunk(
+                    req.input,
+                    0,
+                    x,
+                    &terms,
+                    req.target,
+                    0,
+                    &req.budget.limited(256),
+                );
+                if chunk.residual != usize::MAX {
+                    req.activity.lifts.fetch_add(1, Relaxed);
+                    req.activity.histogram[chunk.residual.min(31)].fetch_add(1, Relaxed);
                 }
-                model
+                chunk.model
             }
             _ => None,
         }
@@ -284,7 +330,9 @@ impl ConstructiveBackend for Cpu {
                         };
                         let mut seen = usize::MAX;
                         for i in 0..=[8, 32, 128][(k / 5) % 3] {
-                            if done.load(Relaxed) || req.budget.expired() {
+                            // Initialization can already have collapsed the
+                            // seed. Check it before declining another batch.
+                            if i != 0 && (done.load(Relaxed) || req.budget.expired()) {
                                 break;
                             }
                             if i != 0 && local.len() > target && w.rank() >= 2 {
@@ -372,11 +420,19 @@ pub struct Race<'a> {
     pub activity: &'a Activity,
 }
 impl Race<'_> {
+    // Cancel the other lane before the scope waits for it, including when
+    // an accelerator or worker fails while the CPU queue is idle.
+    fn constructive<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("constructive worker panicked")))
+            .inspect_err(|_| self.budget.stop.store(true, Release))
+    }
+
     pub fn run(&self, t: &TensorF2, r: usize, seed: Option<&[Term]>) -> Result<RuleOutcome> {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let stop = &self.budget.stop;
         let result = Mutex::new(RuleOutcome::Open);
         let gpu = self.backend.device().is_some();
+        let _generation = self.activity.enter(gpu)?;
         let accept = |p: RuleOutcome| -> Result<()> {
             match &p {
                 RuleOutcome::Open => return Ok(()),
@@ -401,25 +457,40 @@ impl Race<'_> {
             if gpu && let Some(&cpu) = budget.walk_cpus.get(self.pool.current_num_threads()) {
                 bitops::affinity::pin_current_thread(cpu);
             }
-            let answer = self.backend.search(Request {
-                input: t,
-                target: r,
-                seed,
-                workers: self.workers.max(1),
-                budget,
-                plateau: Duration::ZERO,
-                activity: self.activity,
+            let result = self.constructive(|| {
+                let mut next = None;
+                loop {
+                    let Some(w) = self.backend.search(Request {
+                        input: t,
+                        target: r,
+                        seed: next.as_deref().or(seed),
+                        workers: self.workers.max(1),
+                        budget: budget.clone(),
+                        plateau: Duration::ZERO,
+                        activity: self.activity,
+                    })?
+                    else {
+                        // The backend explicitly has no work.
+                        break;
+                    };
+                    if w.len() <= r {
+                        return accept(RuleOutcome::Model(w));
+                    }
+                    if !check_entries(t, &w) {
+                        break;
+                    }
+                    self.activity.publish(&w);
+                    if budget.expired() {
+                        break;
+                    }
+                    next = self.activity.best_model();
+                }
+                Ok(())
             });
             exchange.online.store(false, Release);
-            if let Some(w) = answer.inspect_err(|_| stop.store(true, Release))? {
-                accept(RuleOutcome::Model(w))?;
-            }
-            Ok(())
+            result
         };
-        if gpu {
-            self.activity.bridge.begin()
-        }
-        let outcome = std::thread::scope(|scope| -> Result<()> {
+        std::thread::scope(|scope| -> Result<()> {
             let handle = if gpu || self.workers > 0 {
                 Some(scope.spawn(|| walk(self.budget.clone())))
             } else {
@@ -445,19 +516,18 @@ impl Race<'_> {
                 walk(self.budget.clone())?;
             }
             proof
-        });
-        if gpu {
-            self.activity.bridge.end()
-        }
-        outcome?;
+        })?;
         let outcome = result.into_inner().unwrap();
-        // An improvement may have crossed the channel as the budget expired.
-        // Never save a rank checkpoint at a boundary its own witness beats.
-        if matches!(outcome, RuleOutcome::Open)
-            && let Some(w) = self.activity.best_model()
+        // A better model may have crossed the channel just as the first
+        // model won. Reconcile all verified improvements after joining.
+        if let Some(w) = self.activity.best_model()
             && w.len() <= r
             && check_entries(t, &w)
         {
+            ensure!(
+                !matches!(outcome, RuleOutcome::Excluded(_)),
+                "conflicting decomposition and proof"
+            );
             stop.store(true, Release);
             self.activity.frontier.take_snapshot();
             return Ok(RuleOutcome::Model(w));
@@ -470,6 +540,7 @@ impl Race<'_> {
         seed: Option<&[Term]>,
         plateau: Duration,
     ) -> Result<Vec<Term>> {
+        let _generation = self.activity.enter(false)?;
         let req = Request {
             input: t,
             target: t.ranks().into_iter().max().unwrap(),
@@ -479,10 +550,118 @@ impl Race<'_> {
             plateau,
             activity: self.activity,
         };
+        let first = req.start();
+        if first.len() > req.target
+            && !req.budget.expired()
+            && let Some(w) = self.backend.search(req)?
+            && w.len() < first.len()
+            && check_entries(t, &w)
+        {
+            self.activity.publish(&w);
+        }
         Ok(self
-            .backend
-            .search(req)?
-            .filter(|v| check_entries(t, v))
-            .unwrap_or_else(|| t.terms()))
+            .activity
+            .best_model()
+            .filter(|v| v.len() < first.len() && check_entries(t, v))
+            .unwrap_or(first))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_lane_continues_from_a_partial_model_after_open() -> Result<()> {
+        struct Partial(AtomicU64);
+        impl ConstructiveBackend for Partial {
+            fn search(&self, req: Request<'_>) -> Result<Option<Vec<Term>>> {
+                match self.0.fetch_add(1, Relaxed) {
+                    0 => Ok(None), // yield the short first slice to the proof pass
+                    1 => Ok(Some(vec![[1, 1, 1], [1, 6, 1]])),
+                    _ => {
+                        assert_eq!(req.seed.unwrap().len(), 2);
+                        Ok(Some(vec![[1, 7, 1]]))
+                    }
+                }
+            }
+        }
+        let mut t = TensorF2::zero([12; 3]);
+        t.add([1, 7, 1]);
+        let backend = Partial(AtomicU64::new(0));
+        let race = Race {
+            pool: &rayon::ThreadPoolBuilder::new().num_threads(1).build()?,
+            backend: &backend,
+            workers: 0,
+            budget: Budget::new(1024, Duration::from_secs(3)),
+            activity: &Activity::default(),
+        };
+        let RuleOutcome::Model(w) = race.run(&t, 1, Some(&t.terms()))? else {
+            panic!("a partial model ended the one-lane search");
+        };
+        assert!(check_entries(&t, &w));
+        assert_eq!(backend.0.load(Relaxed), 3);
+        assert_eq!(race.activity.best_model(), Some(w));
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_recovery_accepts_long_quotient_models() {
+        let t = TensorF2 {
+            dims: [2, 1, 1],
+            bits: vec![1, 1],
+        };
+        for n in [33, 65] {
+            let req = Request {
+                input: &t,
+                target: n + 1,
+                seed: None,
+                workers: 1,
+                budget: Budget::new(256, Duration::from_secs(3)),
+                plateau: Duration::ZERO,
+                activity: &Activity::default(),
+            };
+            let model = Job::Quotient(1).recover(&req, vec![[1, 1, 1]; n]).unwrap();
+            assert!(check_entries(&t, &model));
+            assert_eq!(model.len(), n + 1);
+            assert_eq!(req.activity.lifts.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn warmup_preserves_a_checked_seed_if_the_device_has_no_candidate() -> Result<()> {
+        struct Empty(AtomicU64);
+        impl ConstructiveBackend for Empty {
+            fn device(&self) -> Option<&str> {
+                Some("test accelerator")
+            }
+            fn search(&self, req: Request<'_>) -> Result<Option<Vec<Term>>> {
+                assert!(!req.activity.bridge.active());
+                self.0.fetch_add(1, Relaxed);
+                Ok(None)
+            }
+        }
+        let t = TensorF2 {
+            dims: [2, 2, 1],
+            bits: vec![1, 1, 1, 1],
+        };
+        let seed = [[1, 1, 1], [1, 2, 1], [2, 3, 1]];
+        let backend = Empty(AtomicU64::new(0));
+        let race = Race {
+            pool: &rayon::ThreadPoolBuilder::new().num_threads(1).build()?,
+            backend: &backend,
+            workers: 1,
+            budget: Budget::new(1024, Duration::from_secs(3)),
+            activity: &Activity::default(),
+        };
+        assert_eq!(race.warmup(&t, Some(&seed), Duration::ZERO)?, seed);
+        assert_eq!(backend.0.load(Relaxed), 1);
+        assert_eq!(race.activity.cpu_flips.load(Relaxed), 0);
+        let generation = race.activity.enter(true)?;
+        assert!(race.warmup(&t, None, Duration::ZERO).is_err());
+        assert!(race.activity.bridge.active());
+        drop(generation);
+        assert!(!race.activity.bridge.active());
+        Ok(())
     }
 }

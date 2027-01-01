@@ -74,4 +74,29 @@ theorem substitution_drop (s : Finset ℕ) (p : ℕ → RankOne F A B C)
     simp [dot, sum_mul, mul_assoc]
   simp_rw [e]
   rw [← add_sum_erase _ _ hi, killed, zero_mul, zero_mul, zero_add]
+
+omit [Fintype B] in
+/-- A nonzero contracted entry forces a factor in the affine cover.
+    No concision hypothesis is needed. Over K the nonzero dot product is one. -/
+theorem mandatoryCover (T : Tensor F A B C) (r : ℕ) (h : A → F)
+    (nz : ∃ j k, Contraction T h j k ≠ 0) (rows : (A → F) → D → A → F)
+    (kill : ∀ x, dot h x ≠ 0 → ∀ d, dot (rows x d) x = 0)
+    (children : ∀ x, dot h x ≠ 0 → Exclusion (Substitution T (rows x)) (r - 1)) :
+    Exclusion T r := by
+  rintro ⟨s,p,hs,rfl⟩
+  have zero : ∀ i ∈ s, dot h (p i).x = 0 := by
+    intro i hi
+    by_contra active
+    obtain ⟨w,q,b,e⟩ := substitution_drop s p (rows (p i).x) i hi (kill _ active)
+    exact children _ active ⟨w,q,by omega,e⟩
+  obtain ⟨j,k,entry⟩ := nz
+  apply entry
+  simp only [Contraction, expand, mul_sum]
+  rw [sum_comm]
+  apply sum_eq_zero
+  intro i hi
+  have e : (∑ a, h a * ((p i).x a * (p i).y j * (p i).z k)) =
+      dot h (p i).x * (p i).y j * (p i).z k := by
+    simp [dot, sum_mul, mul_assoc]
+  rw [e, zero i hi, zero_mul, zero_mul]
 end Sudriter

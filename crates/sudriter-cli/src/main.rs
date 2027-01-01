@@ -94,7 +94,8 @@ fn parse_frontier_mib(value: &str) -> Result<usize, String> {
 #[derive(Args, Clone)]
 struct Options {
     tensor: PathBuf,
-    /// Compute threads. CUDA uses one of these to drive the GPU.
+    /// Compute threads. CUDA reserves one driver and at least one proof worker,
+    /// so --threads 1 with CUDA uses two threads during a boundary race.
     #[arg(long,default_value_t=16,value_parser=clap::value_parser!(u16).range(1..=256))]
     threads: u16,
     /// Flip engine. Auto uses CUDA if available, on requires CUDA, off uses CPU.
@@ -364,10 +365,9 @@ impl Problem {
     fn inconclusive(&self, cap: usize, rank_mode: bool, best: &[wide::Term]) -> Result<Value> {
         let rule = if self.control.interrupted.load(Relaxed) {
             "Interrupted"
-        } else if Instant::now() >= self.until {
-            "TimeLimit"
         } else {
-            "Open"
+            ensure!(Instant::now() >= self.until, "premature end of search");
+            "TimeLimit"
         };
         let mut out = self.report("UNKNOWN", cap, None, rule)?;
         let v = best.to_vec();
@@ -400,7 +400,7 @@ impl Problem {
             }
         }
         self.lock().upper = Some(best.len());
-        if warm > 0 {
+        if warm > 0 && direct.is_none_or(|cap| best.len() > cap) {
             self.stage("WARMUP", direct, "start")?;
             let b = self.budget(start + Duration::from_secs(warm.min(self.opt.time_limit)));
             best = Race {
@@ -434,6 +434,12 @@ impl Problem {
                 },
             )?;
             first = false;
+            // The input, a restored model, or the final warmup batch can
+            // already meet the requested cap even at the deadline.
+            if direct.is_some() && best.len() <= r {
+                self.lock().solve = Some(ms(start));
+                return self.report("SAT", r, Some(&best), "Verified model");
+            }
             if self.control.interrupted.load(Relaxed) || Instant::now() >= self.until {
                 self.lock().solve = Some(ms(start));
                 return self.inconclusive(r, direct.is_none(), &best);
@@ -476,7 +482,25 @@ impl Problem {
                     .warmup_input(&self.t, &w, Duration::ZERO)?;
                     self.lock().upper = Some(best.len());
                 }
-                Decision::Open(w) => return self.inconclusive(r, direct.is_none(), &w),
+                Decision::Open(w) => {
+                    validate_witness(&self.t, &self.meta, &w)?;
+                    ensure!(w.len() <= best.len(), "open result lost the incumbent");
+                    if w.len() < best.len() {
+                        self.lock().upper = Some(w.len());
+                        if direct.is_none() {
+                            activity.frontier.reset();
+                        }
+                        best = w;
+                    }
+                    if best.len() <= r {
+                        continue;
+                    }
+                    if self.control.interrupted.load(Relaxed) || Instant::now() >= self.until {
+                        return self.inconclusive(r, direct.is_none(), &best);
+                    }
+                    // OPEN is local to this pass. Keep the experiment alive.
+                    std::thread::yield_now();
+                }
             }
         }
     }
@@ -515,64 +539,78 @@ fn bench(p: &Problem, r: usize, rounds: u16) -> Result<Value> {
         json!({"samples":samples,"threads":p.opt.threads,"proof_workers":p.pool.current_num_threads()}),
     )
 }
+/// This route uses only the certificate library and telemetry. It never
+/// constructs a search backend, a proof frontier, or the solver worker pool.
+fn verify_file(tensor: PathBuf, cap: usize, cert: PathBuf, threads: u16) -> Result<()> {
+    ensure!(cap <= u32::MAX as usize, "cap out of range");
+    let control = Control::install()?;
+    let title = format!("Replay {} · cap {cap}", tensor.display());
+    let view = std::env::var_os("VISUALIS_SPOOL")
+        .map(|_| sudriter_telemetry::View::gate(&title))
+        .transpose()?;
+    if let Some(v) = &view {
+        v.event("running")?;
+    }
+    control.tick(&json!({"phase":"VERIFY","target":cap}))?;
+    let result = (|| -> Result<Value> {
+        let t: sudriter_cert::wide::Tensor = serde_json::from_slice(&fs::read(tensor)?)?;
+        t.validate()?;
+        let bytes = sudriter_cert::read_certificate(cert)?;
+        let check = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads.into())
+            .build()?;
+        let start = Instant::now();
+        let (step, raw) = check.install(|| sudriter_cert::verify_input(&t, cap, &bytes))?;
+        Ok(
+            json!({"verdict":"OK","field":"f2","cap":cap,"rule":step.name(),
+           "verify_ms":ms(start),"raw_bytes":raw,"zstd_bytes":bytes.len(),
+           "cells_checked":step.cells(),"threads":threads,"proof_workers":0,
+           "cpu_flips":0,"gpu_flips":0,"sat_calls":0,"gpu":false,"lower":cap+1}),
+        )
+    })();
+    let stopped = control
+        .finish(&json!({"phase":if result.is_ok() {"VERIFIED"} else {"FAILED"},"target":cap}))?;
+    if let Some(v) = view {
+        v.event(if stopped {
+            "interrupted"
+        } else if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        })?;
+    }
+    if stopped {
+        std::process::exit(75);
+    }
+    println!("{}", result?);
+    Ok(())
+}
 fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.field.require_binary()?;
     let cmd = cli.command;
-    let (o, cap, warm, task, check, rounds, experiment) = match cmd {
+    let (o, cap, warm, task, rounds, experiment) = match cmd {
         Action::Generate(g) => return g.run(),
         Action::Rank {
             o,
             warmup_secs,
             experiment,
-        } => (o, None, warmup_secs, "rank", None, 0, Some(experiment)),
+        } => (o, None, warmup_secs, "rank", 0, Some(experiment)),
         Action::Solve {
             o,
             warmup_secs,
             cap,
             experiment,
-        } => (
-            o,
-            Some(cap),
-            warmup_secs,
-            "solve",
-            None,
-            0,
-            Some(experiment),
-        ),
-        Action::Bench { o, cap, rounds } => (o, Some(cap), 0, "ABAB", None, rounds, None),
+        } => (o, Some(cap), warmup_secs, "solve", 0, Some(experiment)),
+        Action::Bench { o, cap, rounds } => (o, Some(cap), 0, "ABAB", rounds, None),
         Action::Verify {
             tensor,
             cap,
             cert,
             threads,
-        } => (
-            Options {
-                tensor,
-                threads,
-                gpu: Device::Off,
-                device: 0,
-                pin: Pin::Off,
-                time_limit: 120,
-                nodes: 0,
-                frontier_mib: DEFAULT_FRONTIER_MIB,
-                cert: None,
-                max_cert_bytes: sudriter_cert::MAX_BYTES,
-                min_emit_mbps: 0.,
-                max_emit_mbps: 0.,
-                witness: None,
-                seed: None,
-                plateau_secs: 0,
-            },
-            Some(cap),
-            0,
-            "verify",
-            Some(cert),
-            0,
-            None,
-        ),
+        } => return verify_file(tensor, cap, cert, threads),
     };
-    if check.is_none() {
+    {
         let mut paths = vec![o.tensor.canonicalize()?];
         if let Some(input) = &o.seed {
             paths.push(input.canonicalize()?)
@@ -626,10 +664,15 @@ fn main() -> Result<()> {
         "{problem} · {task} · {basis} {}",
         cap.map_or("free".into(), |v| format!("≤ {v}"))
     );
-    let mut history = experiment
-        .as_ref()
-        .map(|request| resume::History::open(&t, &meta, cap, request, &title))
-        .transpose()?;
+    let n = o.threads as usize;
+    let cpus = cpus(o.pin, n);
+    let verifier = self::pool(n, cpus.clone())?;
+    let mut history = verifier.install(|| {
+        experiment
+            .as_ref()
+            .map(|request| resume::History::open(&t, &meta, cap, request, &title, o.frontier_mib))
+            .transpose()
+    })?;
     if let Some(receipt) = history.as_ref().and_then(|h| h.completed.as_ref()) {
         let rank = receipt["prior_rank"]
             .as_u64()
@@ -652,17 +695,15 @@ fn main() -> Result<()> {
     let frontier = frontier::FrontierState::default();
     frontier.configure(o.frontier_mib);
     let warm = if let Some(h) = &mut history
-        && h.restore_frontier(&frontier, &t, cap)?
+        && verifier.install(|| h.restore_frontier(&frontier, &t, cap))?
     {
         0
     } else {
         warm
     };
     let title = history.as_ref().map_or(title.as_str(), |h| h.name.as_str());
-    let n = o.threads as usize;
     let control = Control::install()?;
-    let cpus = cpus(o.pin, n);
-    let backend: Box<dyn ConstructiveBackend> = if rounds > 0 || check.is_some() {
+    let backend: Box<dyn ConstructiveBackend> = if rounds > 0 {
         ensure!(
             !matches!(o.gpu, Device::On),
             "bench measures only the CPU proof engine"
@@ -679,7 +720,6 @@ fn main() -> Result<()> {
         (n / 4).max(1)
     };
     let pool = pool(n.saturating_sub(walk_workers).max(1), cpus.clone())?;
-    let verifier = self::pool(n, cpus.clone())?;
     let until = Instant::now() + Duration::from_secs(o.time_limit);
     let mut live = Live::new(
         &t,
@@ -711,6 +751,7 @@ fn main() -> Result<()> {
         until,
     };
     p.control.tick(&p.lock().summary())?;
+    let mut monitor_error = None;
     let mut result = std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let job = scope.spawn(|| -> Result<Value> {
@@ -719,15 +760,7 @@ fn main() -> Result<()> {
             if history.is_none() && p.control.interrupted.load(Relaxed) {
                 return Ok(Value::Null);
             }
-            if let Some(path) = check {
-                ensure!(
-                    fs::metadata(&path)?.len() <= sudriter_cert::MAX_BYTES as u64,
-                    "oversized proof"
-                );
-                let r = cap.unwrap();
-                let name = p.verify(r, &fs::read(path)?)?;
-                p.report("OK", r, None, &name)
-            } else if rounds > 0 {
+            if rounds > 0 {
                 bench(&p, cap.unwrap(), rounds)
             } else {
                 p.run(cap, warm, history.as_ref().and_then(resume::History::model))
@@ -737,12 +770,21 @@ fn main() -> Result<()> {
         while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
             rx.recv_timeout(Duration::from_millis(250))
         {
-            if Instant::now() >= next {
-                p.control.tick(&p.lock().summary())?;
-                p.lock().publish("running", "heartbeat")?;
-                next = Instant::now() + Duration::from_secs(5)
-            } else if !p.control.paused.load(Relaxed) {
-                p.control.check_markers()?;
+            let update = if Instant::now() >= next {
+                next = Instant::now() + Duration::from_secs(5);
+                let snapshot = p.lock().summary();
+                p.control
+                    .tick(&snapshot)
+                    .and_then(|_| p.lock().publish("running", "heartbeat"))
+            } else {
+                p.control.check_markers()
+            };
+            if let Err(err) = update {
+                // A failed heartbeat must not discard the worker's checkpoint.
+                p.control.interrupted.store(true, Relaxed);
+                p.control.paused.store(false, Relaxed);
+                monitor_error = Some(err);
+                break;
             }
         }
         job.join().unwrap()
@@ -763,6 +805,9 @@ fn main() -> Result<()> {
             },
         };
     }
+    if let (Some(h), Ok(out)) = (&history, &mut result) {
+        h.finish(&mut p.lock(), p.opt.time_limit, out)?;
+    }
     let stopped = p.control.finish(&p.lock().summary())?;
     p.lock().publish(
         if stopped {
@@ -774,8 +819,8 @@ fn main() -> Result<()> {
         },
         "end",
     )?;
-    if let (Some(h), Ok(out)) = (&history, &mut result) {
-        h.finish(&mut p.lock(), p.opt.time_limit, out)?;
+    if let Some(err) = monitor_error {
+        return Err(err.context("experiment monitor"));
     }
     if stopped {
         std::process::exit(75)

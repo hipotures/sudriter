@@ -36,8 +36,11 @@ fn main() -> Result<()> {
         let source = fs::read_to_string(format!("lean/Sudriter/{name}.lean"))?;
         ensure!(
             !source
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|x| matches!(x, "sorry" | "admit" | "axiom")),
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|x| matches!(
+                    x,
+                    "sorry" | "sorryAx" | "admit" | "axiom" | "native_decide" | "unsafe" | "opaque"
+                )),
             "unexpected placeholder"
         );
         let mut count = 0;

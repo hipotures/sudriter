@@ -71,3 +71,17 @@ path = "../../tests/scorecard.rs"
 [[test]]
 name = "replay"
 path = "../../tests/replay.inc.rs"
+
+[[test]]
+name = "gates"
+path = "../../tests/gates.rs"
+
+[[test]]
+name = "lifecycle"
+path = "../../tests/lifecycle.rs"
+required-features = ["cuda"]
+
+[[test]]
+name = "perf_gate"
+path = "../../tests/perf_gate.rs"
+required-features = ["cuda"]

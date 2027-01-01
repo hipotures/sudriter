@@ -31,6 +31,34 @@ theorem labelCut (P : Prop) (s : Finset ι) (activeLabel : ι → Prop) (order :
   exact children i (mem_filter.mp hi).1 p (mem_filter.mp hi).2
     (fun j hj aj => first j (mem_filter.mpr ⟨hj,aj⟩))
 
+/-- Every completion of dimension greater than the current chamber has
+    a least exterior label in the finite table. The indexed products may
+    be any spanning family, including a compressed one. -/
+theorem firstExterior (W : Set V) (S H : Submodule K V)
+    (small : finrank K H < finrank K (span K W)) (inside : S ≤ H)
+    (s : Finset ι) (key : ι → V ⧸ S) (order : ι → ℕ)
+    (index : ∀ x ∈ W, S.mkQ x ≠ 0 → ∃ i ∈ s, key i = S.mkQ x) :
+    ∃ i ∈ s, key i ∈ (span K W).map S.mkQ ∧ key i ∉ H.map S.mkQ ∧
+      ∀ j ∈ s, key j ∈ (span K W).map S.mkQ → key j ∉ H.map S.mkQ →
+        order i ≤ order j := by
+  classical
+  let live := fun i => key i ∈ (span K W).map S.mkQ ∧ key i ∉ H.map S.mkQ
+  obtain ⟨x,hx,out⟩ := exterior W S H small inside
+  have nz : S.mkQ x ≠ 0 := by
+    intro eq
+    apply out
+    rw [eq]
+    exact (H.map S.mkQ).zero_mem
+  obtain ⟨i,hi,eq⟩ := index x hx nz
+  have ok : live i := by
+    unfold live
+    rw [eq]
+    exact ⟨⟨x,subset_span hx,rfl⟩,out⟩
+  obtain ⟨m,hm,least⟩ := exists_min_image (s.filter live) order
+    ⟨i,mem_filter.mpr ⟨hi,ok⟩⟩
+  obtain ⟨hs,hu,ho⟩ := mem_filter.mp hm
+  exact ⟨m,hs,hu,ho,fun j hj h o => least j (mem_filter.mpr ⟨hj,h,o⟩)⟩
+
 omit [FiniteDimensional K V] in
 /-- The order check for an earlier occupied element of the new affine half. -/
 theorem earlierNeighbor (H U : Submodule K V) (inside : H ≤ U)
@@ -43,7 +71,7 @@ theorem earlierNeighbor (H U : Submodule K V) (inside : H ≤ U)
     remaining dimensions to a bounded number of cosets. -/
 theorem labels2A [DecidableEq κ] (W : Set V) (base : Submodule K V)
     (s : Finset ι) (pieces : ι → Submodule K V) (bucket : ι → κ) (bins : Finset κ)
-    (cover : ∀ w ∈ W, w ∈ base ∨ ∃ i ∈ s, w ∈ pieces i)
+    (cover : ∀ w ∈ W, w ∈ base ∨ ∃ i ∈ s, w ∈ base ⊔ pieces i)
     (maps : ∀ i ∈ s, bucket i ∈ bins) (mass : κ → ℕ)
     (bound : ∀ j ∈ bins,
       (∑ i ∈ s with bucket i = j, (finrank K (pieces i) - 1)) ≤ mass j) :

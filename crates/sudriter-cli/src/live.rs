@@ -229,6 +229,9 @@ impl Live {
         json!({"time":timestamp(),"phase":self.phase,"target":self.target,"upper":self.best(),
             "lower":self.current_lower(),"cells":self.stats.cells.load(Relaxed),
             "frontier":self.activity.frontier.metrics(),"verified":self.verified,
+            "cpu_flips":self.flips().cpu,"gpu_flips":self.flips().gpu,
+            "gpu_batches":self.activity.gpu_batches.load(Relaxed),
+            "lifts":self.activity.lifts.load(Relaxed),
             "wall_s":self.started.elapsed().as_secs_f64()})
     }
 

@@ -126,7 +126,7 @@ impl ModeIndex {
     }
 
     #[inline]
-    fn insert(&mut self, key: u128, t: u32) {
+    fn insert(&mut self, key: u128, t: u32) -> bool {
         let i = self.find(key);
         let s = &mut self.slots[i];
         if s.head == NIL {
@@ -144,6 +144,7 @@ impl ModeIndex {
         if old != NIL {
             self.prev[old as usize] = t;
         }
+        old != NIL
     }
 
     #[inline]
@@ -330,11 +331,11 @@ impl Walker {
     }
 
     #[inline]
-    fn set_factor(&mut self, i: u32, d: usize, new: u128) {
+    fn set_factor(&mut self, i: u32, d: usize, new: u128) -> bool {
         let old = self.terms[i as usize][d];
         self.idx[d].remove(old, i);
         self.terms[i as usize][d] = new;
-        self.idx[d].insert(new, i);
+        self.idx[d].insert(new, i) || new == 0
     }
 
     fn remove_term(&mut self, i: u32) {
@@ -382,7 +383,9 @@ impl Walker {
     /// Find a term `u != x` agreeing with `x` in two modes; returns (u, differing mode).
     fn find_partner(&self, x: u32) -> Option<(u32, usize)> {
         let t = self.terms[x as usize];
-        for d in 0..3 {
+        // Every pair of equal modes intersects {0, 1}. After checking
+        // (0, 1) and (0, 2), only (1, 2) remains.
+        for d in 0..2 {
             if let Some(sl) = self.idx[d].get(t[d]) {
                 if sl.len < 2 {
                     continue;
@@ -396,7 +399,7 @@ impl Walker {
                     if tu[e] == t[e] {
                         return Some((u, f));
                     }
-                    if tu[f] == t[f] {
+                    if d == 0 && tu[f] == t[f] {
                         return Some((u, e));
                     }
                 }
@@ -458,10 +461,15 @@ impl Walker {
         };
         let tx = self.terms[x as usize];
         let ty = self.terms[y as usize];
-        self.set_factor(x, e, tx[e] ^ ty[e]);
-        self.set_factor(y, f, ty[f] ^ tx[f]);
-        self.work.push(x);
-        self.work.push(y);
+        // A reduced scheme can only acquire a new merge through a
+        // changed factor. The index insertion tells us if another term
+        // holds it. Zero factors are always placed on the work list.
+        if self.set_factor(x, e, tx[e] ^ ty[e]) {
+            self.work.push(x);
+        }
+        if self.set_factor(y, f, ty[f] ^ tx[f]) {
+            self.work.push(y);
+        }
         true
     }
 
@@ -490,10 +498,22 @@ impl Walker {
             self.set_factor(y32, s, tx[s] ^ ty[s]);
             let z = self.add_term(mid);
             self.work.extend([x32, y32, z]);
-            self.drain_reductions();
+            let drops = self.drain_reductions();
+            self.stats.reductions += drops;
             return true;
         }
         false
+    }
+
+    // Both flips and plus moves can trigger chains of merges. Save the
+    // result before another move, a restart or the end of this batch.
+    fn save_improvement(&self, best: &mut Vec<Term>, on_improve: &mut dyn FnMut(&[Term])) -> bool {
+        if self.rank() >= best.len() {
+            return false;
+        }
+        best.clone_from(&self.terms);
+        on_improve(&self.terms);
+        true
     }
 
     fn init_guided_buffers(&mut self, p: &WalkParams) {
@@ -677,13 +697,8 @@ impl Walker {
             self.stats.reductions += total_drops;
             self.since_reduction = 0;
         }
-        if self.rank() < best.len() {
-            best.clear();
-            best.extend_from_slice(&self.terms);
-            on_improve(&self.terms);
-            if self.rank() <= target {
-                return true;
-            }
+        if self.save_improvement(best, on_improve) && self.rank() <= target {
+            return true;
         }
         if p.tabu {
             self.tabu_push(self.state_hash);
@@ -830,11 +845,8 @@ impl Walker {
                         self.lahc_hist[self.lahc_idx] = lahc_cost(self.rank(), self.cur_nnz);
                         self.lahc_idx = (self.lahc_idx + 1) % LAHC_LEN;
                     }
-                    if self.rank() < best.len() {
-                        best.clear();
-                        best.extend_from_slice(&self.terms);
+                    if self.save_improvement(best, on_improve) {
                         best_nnz = self.cur_nnz;
-                        on_improve(&self.terms);
                         if self.rank() <= target {
                             return;
                         }
@@ -894,6 +906,12 @@ impl Walker {
                 } else if self.plus() {
                     self.stats.plus += 1;
                     self.sync_cost_and_hash();
+                    if self.save_improvement(best, on_improve) {
+                        best_nnz = self.cur_nnz;
+                        if self.rank() <= target {
+                            return;
+                        }
+                    }
                     if p.lahc {
                         self.bump_lahc_for_rank();
                     }
@@ -927,6 +945,10 @@ impl Walker {
         target: usize,
         on_improve: &mut dyn FnMut(&[Term]),
     ) {
+        self.save_improvement(best, on_improve);
+        if best.len() <= target || self.rank() < 2 {
+            return;
+        }
         if p.lns || p.lahc || p.tabu {
             self.run_guided(steps, p, best, target, on_improve);
             return;
@@ -945,13 +967,8 @@ impl Walker {
                 if drops > 0 {
                     self.stats.reductions += drops;
                     self.since_reduction = 0;
-                    if self.rank() < best.len() {
-                        best.clear();
-                        best.extend_from_slice(&self.terms);
-                        on_improve(&self.terms);
-                        if self.rank() <= target {
-                            return;
-                        }
+                    if self.save_improvement(best, on_improve) && self.rank() <= target {
+                        return;
                     }
                 } else {
                     self.since_reduction += 1;
@@ -968,6 +985,9 @@ impl Walker {
                     self.stats.resets += 1;
                 } else if self.plus() {
                     self.stats.plus += 1;
+                    if self.save_improvement(best, on_improve) && self.rank() <= target {
+                        return;
+                    }
                 }
             }
         }
@@ -1012,5 +1032,52 @@ impl Walker {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_final_plus_can_reduce_the_rank_without_a_flip() {
+        let terms = [[1, 1, 1], [2, 2, 2], [3, 3, 1], [2, 1, 3]];
+        for tabu in [false, true] {
+            let p = WalkParams {
+                probes: 0,
+                plateau: 1,
+                tabu,
+                ..Default::default()
+            };
+            // The first two terms admit a split whose middle and right
+            // products merge with the last two terms. Exercise both loops.
+            let mut reduced = false;
+            for salt in 0..256 {
+                let mut walker = Walker::from_terms(&terms, salt);
+                let mut best = terms.to_vec();
+                let mut published = Vec::new();
+                walker.run(1, &p, &mut best, 3, |model| published.push(model.to_vec()));
+                if walker.rank() < terms.len() {
+                    assert_eq!(walker.stats.flips, 0);
+                    assert_eq!(walker.stats.plus, 1);
+                    assert!(walker.stats.reductions >= 2);
+                    assert_eq!(walker.terms, best);
+                    assert_eq!(published, [best]);
+                    reduced = true;
+                    break;
+                }
+            }
+            assert!(reduced);
+        }
+    }
+
+    #[test]
+    fn a_reduced_seed_is_published_without_another_move() {
+        let mut best = vec![[1, 1, 1], [1, 1, 2]];
+        let mut walker = Walker::from_terms(&best, 1);
+        let mut seen = 0;
+        walker.run(0, &WalkParams::default(), &mut best, 1, |_| seen += 1);
+        assert_eq!(best, [[1, 1, 3]]);
+        assert_eq!(seen, 1);
     }
 }

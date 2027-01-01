@@ -237,7 +237,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  bounds(),
  timeline(),
  json!({"id":"tree","kind":"table","title":"Proof frontier · current target","datasets":["proof_frontier"]}),
- json!({"id":"child_rules","kind":"table","title":"Rules below the root · current target","datasets":["descendant_rules"]}),
+ json!({"id":"child_rules","kind":"table","title":"Frontier rules including root revisits · current target","datasets":["descendant_rules"]}),
  json!({"id":"bridge","kind":"table","title":"CPU ↔ GPU · current target","datasets":["exchange"]}),
  json!({"id":"root_decisions","kind":"table","title":"Current target · which root rules ran and why others were skipped","datasets":["root_pass"]}),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),

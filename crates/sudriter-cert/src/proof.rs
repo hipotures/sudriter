@@ -132,7 +132,7 @@ pub fn verify(t: &TensorF2, r: usize, p: &Step) -> Result<()> {
     check(t, r, p, 0)
 }
 fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
-    ensure!(depth <= 48, "proof depth");
+    ensure!(depth <= crate::MAX_DEPTH, "proof depth");
     ensure!(r < t.bits.len(), "coordinate upper bound");
     let axis = |a: &u8| -> Result<usize> {
         ensure!(*a < 3, "axis");

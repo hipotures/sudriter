@@ -69,4 +69,26 @@ theorem restrictedExclusion (T : TensorF2 A B C) (r : ℕ) (allowed : Set (Matri
     Exclusion T r := by
   rintro ⟨s,p,hs,rfl⟩
   exact trace.sound (restrictedRQ s p allowed (bounds s p hs rfl) hs)
+
+/-- Recover the admissibility premise from checked quotient exclusions
+    on either input axis. All maps act in the current node's coordinates. -/
+theorem checkedRestrictions {ι D E : Type} (T : TensorF2 A B C) (r : ℕ)
+    (u : ι → D → Vec A) (v : ι → E → Vec B)
+    (cuts : ∀ i, Exclusion (Quotient T (u i) (v i)) (r-1))
+    (allowed : Set (MatrixF2 A B))
+    (table : ∀ x y, simple x y ∉ allowed →
+      ∃ i, (∀ a, dot (u i a) x = 0) ∨ (∀ b, dot (v i b) y = 0))
+    (trace : ProofTree (∃ U ⊆ allowed, slices T ≤ span K U ∧
+      finrank K (span K U) = min r (finrank K (span K allowed)))) :
+    Exclusion T r := by
+  refine restrictedExclusion T r allowed ?_ trace
+  rintro s p hs rfl n hn
+  by_contra absent
+  obtain ⟨i,kill⟩ := table (p n).x (p n).y absent
+  obtain ⟨w,q,b,e⟩ := quotient_drop s {n} p (u i) (v i) (by
+    intro j hj
+    obtain rfl := mem_singleton.mp hj
+    exact kill)
+  rw [card_sdiff_of_subset (singleton_subset_iff.mpr hn),card_singleton] at b
+  exact cuts i ⟨w,q,by omega,e⟩
 end Sudriter

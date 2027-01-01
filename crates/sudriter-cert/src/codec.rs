@@ -6,7 +6,31 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 pub const MAX_BYTES: usize = 16 << 20;
+pub const MAX_DEPTH: usize = 48;
+/// Count the expanded tree, including slots for absent grid witnesses.
+pub const MAX_OBJECTS: usize = 262_144;
+const MAX_GRID_CELLS: u32 = 65_536;
 const TRAILER: [u8; 8] = [0x50, 0x2a, 0x4d, 0x18, 32, 0, 0, 0];
+
+/// Bound the read itself even when file metadata is stale or unavailable.
+pub fn read_certificate(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_BYTES, "oversized proof");
+    Ok(bytes)
+}
+
+#[derive(Default)]
+struct Objects(usize);
+impl Objects {
+    fn charge(&mut self, n: usize) -> Result<()> {
+        ensure!(n <= MAX_OBJECTS - self.0, "proof object limit");
+        self.0 += n;
+        Ok(())
+    }
+}
 fn binding(t: &TensorF2, r: usize) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"sudriter-v2");
@@ -30,6 +54,7 @@ fn wide_binding(t: &wide::Tensor, r: usize) -> [u8; 32] {
 struct Output<W> {
     out: W,
     size: usize,
+    objects: Objects,
 }
 impl<W: Write> Output<W> {
     fn put(&mut self, buf: &[u8]) -> Result<()> {
@@ -69,7 +94,11 @@ impl<W: Write> Output<W> {
         Ok(())
     }
     fn node(&mut self, p: &Step, d: usize) -> Result<()> {
-        ensure!(d <= 48, "excessive proof depth");
+        self.objects.charge(1)?;
+        self.charged_node(p, d)
+    }
+    fn charged_node(&mut self, p: &Step, d: usize) -> Result<()> {
+        ensure!(d <= MAX_DEPTH, "excessive proof depth");
         match p {
             Step::Flat(a) => self.put(&[1, *a])?,
             Step::Packing(a, k) => self.put(&[17, *a, *k])?,
@@ -161,6 +190,8 @@ impl<W: Write> Output<W> {
                 }
             }
             Step::Grid(g) => {
+                ensure!(g.cells.len() <= MAX_GRID_CELLS as usize, "grid size");
+                self.objects.charge(g.cells.len())?;
                 self.put(&[11, g.conflict])?;
                 for h in g.masks {
                     self.int(h as usize)?
@@ -168,7 +199,7 @@ impl<W: Write> Output<W> {
                 self.int(g.cells.len())?;
                 for child in &g.cells {
                     if let Some(c) = child {
-                        self.node(c, d + 1)?
+                        self.charged_node(c, d + 1)?
                     } else {
                         self.put(&[0])?
                     }
@@ -200,6 +231,7 @@ fn encode_bound(digest: [u8; 32], p: &Step) -> Result<(Vec<u8>, usize)> {
     let mut w = Output {
         out: encoder,
         size: 0,
+        objects: Objects::default(),
     };
     w.put(b"SDT\x02")?;
     w.put(&[FieldSpec::F2.tag()])?;
@@ -214,7 +246,7 @@ fn encode_bound(digest: [u8; 32], p: &Step) -> Result<(Vec<u8>, usize)> {
 }
 struct Input<'a> {
     bytes: &'a [u8],
-    objects: usize,
+    objects: Objects,
 }
 impl<'a> Input<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -250,8 +282,11 @@ impl<'a> Input<'a> {
             .collect()
     }
     fn node(&mut self, d: usize) -> Result<Step> {
-        self.objects += 1;
-        ensure!(d <= 48 && self.objects <= 262144, "proof limit");
+        self.objects.charge(1)?;
+        self.charged_node(d)
+    }
+    fn charged_node(&mut self, d: usize) -> Result<Step> {
+        ensure!(d <= MAX_DEPTH, "excessive proof depth");
         let key = self.byte()?;
         Ok(match key {
             1 => Step::Flat(self.byte()?),
@@ -334,13 +369,18 @@ impl<'a> Input<'a> {
             11 => {
                 let conflict = self.byte()?;
                 let masks = [self.int(511)?, self.int(511)?];
-                let mut cells = vec![];
-                for _ in 0..self.int(65536)? {
+                let n = self.int(MAX_GRID_CELLS)? as usize;
+                // Reserve all slots before allocating. A nested grid cannot
+                // spend the budget already assigned to its parent's cells.
+                self.objects.charge(n)?;
+                ensure!(n <= self.bytes.len(), "truncated proof");
+                let mut cells = Vec::with_capacity(n);
+                for _ in 0..n {
                     cells.push(if self.bytes.first() == Some(&0) {
                         self.byte()?;
                         None
                     } else {
-                        Some(self.node(d + 1)?)
+                        Some(self.charged_node(d + 1)?)
                     })
                 }
                 let mut removals = vec![];
@@ -386,7 +426,7 @@ fn decode_bound(digest: [u8; 32], input: &[u8]) -> Result<(Step, usize)> {
     );
     let mut c = Input {
         bytes: &buf,
-        objects: 0,
+        objects: Objects::default(),
     };
     ensure!(
         c.take(4)? == b"SDT\x02" && c.byte()? == FieldSpec::F2.tag() && c.take(32)? == digest,
@@ -414,6 +454,68 @@ pub fn verify_input(t: &wide::Tensor, r: usize, bytes: &[u8]) -> Result<(Step, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_nested_grids_charge_each_slot_once_before_allocation() -> Result<()> {
+        let grid = |cells| {
+            Step::Grid(Grid {
+                masks: [1, 1],
+                cells,
+                removals: vec![],
+                conflict: 0,
+            })
+        };
+        // One outer grid, three slots, two slots in the inner grid.
+        let p = grid(vec![
+            None,
+            Some(Step::Flat(0)),
+            Some(grid(vec![None, None])),
+        ]);
+        let writer = |room: usize| Output {
+            out: Vec::new(),
+            size: 0,
+            objects: Objects(MAX_OBJECTS - room),
+        };
+        let mut w = writer(6);
+        w.node(&p, 0)?;
+        assert_eq!(w.objects.0, MAX_OBJECTS);
+        let reader = |room: usize| Input {
+            bytes: &w.out,
+            objects: Objects(MAX_OBJECTS - room),
+        };
+        let mut r = reader(6);
+        assert_eq!(r.node(0)?, p);
+        assert!(r.bytes.is_empty());
+        assert_eq!(r.objects.0, MAX_OBJECTS);
+
+        assert_eq!(
+            writer(5).node(&p, 0).unwrap_err().to_string(),
+            "proof object limit"
+        );
+        let mut short = reader(5);
+        assert_eq!(short.node(0).unwrap_err().to_string(), "proof object limit");
+        // Rejection precedes consumption of any nested cell.
+        assert_eq!(short.bytes, &[0, 0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn full_size_grids_share_one_budget_across_cover_branches() {
+        // Wire data from a producer without an object limit. Each block
+        // represents 65,536 empty cells and an empty removal list.
+        let mut bytes = vec![10, 0, 1, 4];
+        for _ in 0..4 {
+            bytes.extend([11, 0, 1, 1, 0x80, 0x80, 4]);
+            bytes.resize(bytes.len() + 65_536 + 1, 0);
+        }
+        let mut r = Input {
+            bytes: &bytes,
+            objects: Objects::default(),
+        };
+        assert_eq!(r.node(0).unwrap_err().to_string(), "proof object limit");
+        assert_eq!(r.bytes.len(), 65_536 + 1);
+    }
+
     #[test]
     fn rejects_reserved_header_even_with_valid_digests() -> Result<()> {
         let t = TensorF2 {

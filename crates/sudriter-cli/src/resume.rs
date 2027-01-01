@@ -1,9 +1,14 @@
 //! Unfinished searches retain their verified bounds and geometric frontier.
 //! A continuation rechecks the saved evidence before dispatching open work.
 use super::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
-use std::env;
+use std::{
+    cell::Cell,
+    env,
+    io::{BufReader, BufWriter, Read, Seek, Write},
+    path::Path,
+};
 use sudriter_telemetry::{View, ident};
 
 fn label(value: &str) -> Result<&str> {
@@ -85,6 +90,151 @@ struct Checkpoint {
     frontier: Option<frontier::Snapshot>,
 }
 
+fn small_file(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let mut bytes = vec![];
+    fs::File::open(path)?
+        .take(max + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= max, "oversized {}", path.display());
+    Ok(bytes)
+}
+
+// Before allocating the graph, skip its arrays and check the recorded charge.
+// The second pass still validates the actual graph, counters and evidence.
+// Keep metadata (especially arbitrary JSON in session) out of the graph budget.
+const HEADER_BYTES: u64 = 64 << 10;
+const BUFFER: usize = 64 << 10;
+
+struct Progress<'a> {
+    input: std::io::Take<&'a mut fs::File>,
+    position: &'a Cell<u64>,
+    digest: Sha256,
+}
+impl Read for Progress<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.position.set(self.position.get() + n as u64);
+        self.digest.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+struct Preview<'a> {
+    position: &'a Cell<u64>,
+    limit: u64,
+    model_bytes: u64,
+}
+impl<'de> de::Visitor<'de> for Preview<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a checkpoint object")
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        #[derive(Deserialize)]
+        struct Charge {
+            bytes: u64,
+        }
+        #[derive(Deserialize)]
+        struct Graph {
+            metrics: Charge,
+        }
+        let mut metadata = 0;
+        while let Some(key) = map.next_key::<String>()? {
+            let before = self.position.get();
+            if key == "frontier" {
+                let graph: Option<Graph> = map.next_value()?;
+                let charge = graph.map_or(0, |g| g.metrics.bytes);
+                // JSON represents a certificate byte as up to three digits and
+                // a separator. Other graph fields have lower expansion ratios.
+                if charge > self.limit
+                    || self.position.get() - before
+                        > charge
+                            .saturating_mul(4)
+                            .saturating_add(HEADER_BYTES + BUFFER as u64)
+                {
+                    return Err(de::Error::custom(
+                        "saved frontier exceeds --frontier-mib or its declared size",
+                    ));
+                }
+            } else {
+                map.next_value::<de::IgnoredAny>()?;
+                let bytes = self.position.get() - before;
+                if key == "model" {
+                    if bytes > self.model_bytes + BUFFER as u64 {
+                        return Err(de::Error::custom("oversized checkpoint model"));
+                    }
+                } else {
+                    metadata += bytes;
+                    if metadata > HEADER_BYTES + BUFFER as u64 {
+                        return Err(de::Error::custom("oversized checkpoint metadata"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_checkpoint(mut file: fs::File, terms: usize, mib: usize) -> Result<(Checkpoint, String)> {
+    let limit = (mib as u64).saturating_mul(1 << 20);
+    // At most three 39-digit u128 masks per model term, plus JSON delimiters.
+    let model_bytes = terms as u64 * 122 + 2;
+    let meta = file.metadata()?;
+    let len = meta.len();
+    ensure!(
+        meta.is_file()
+            && len
+                <= limit
+                    .saturating_mul(4)
+                    .saturating_add(model_bytes + HEADER_BYTES),
+        "checkpoint file exceeds --frontier-mib and model allowance"
+    );
+    let position = Cell::new(0);
+    let mut reader = BufReader::with_capacity(
+        BUFFER,
+        Progress {
+            input: (&mut file).take(len),
+            position: &position,
+            digest: Sha256::new(),
+        },
+    );
+    let mut de = serde_json::Deserializer::from_reader(&mut reader);
+    (&mut de).deserialize_map(Preview {
+        position: &position,
+        limit,
+        model_bytes,
+    })?;
+    de.end()?;
+    let digest = format!("{:x}", reader.into_inner().digest.finalize());
+    file.rewind()?;
+    let saved = serde_json::from_reader(BufReader::with_capacity(BUFFER, file.take(len)))?;
+    Ok((saved, digest))
+}
+
+// Publish only complete, synced JSON, without holding an additional serialized
+// copy of the entire graph in memory or overwriting an existing checkpoint.
+fn save_checkpoint(path: &Path, saved: &Checkpoint) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(".{}.tmp", sudriter_telemetry::uid()?));
+    let mut writer = BufWriter::with_capacity(BUFFER, fs::File::create_new(&tmp)?);
+    let result = (|| -> Result<()> {
+        serde_json::to_writer(&mut writer, saved)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        fs::hard_link(&tmp, path)?;
+        Ok(())
+    })();
+    drop(writer);
+    let cleanup = fs::remove_file(&tmp);
+    result?;
+    cleanup?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 pub struct History {
     pub name: String,
     pub completed: Option<Value>,
@@ -140,6 +290,7 @@ impl History {
         cap: Option<usize>,
         experiment: &Experiment,
         fallback: &str,
+        frontier_mib: usize,
     ) -> Result<Self> {
         // Tensor serialization includes the field, shape and all coefficients.
         // None identifies rank, Some(r) identifies solve with exactly cap r.
@@ -165,8 +316,12 @@ impl History {
         };
         let id = match request {
             Some(id) => id.clone(),
-            None => match fs::read_to_string(history.latest(session)) {
-                Ok(id) => id,
+            None => match fs::File::open(history.latest(session)) {
+                Ok(file) => {
+                    let mut id = String::new();
+                    file.take(33).read_to_string(&mut id)?;
+                    id
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
                     "No unfinished search or saved result for this tensor, command, cap and session in {}. Older completed runs have no checkpoint. Start the first run without --resume only if you want a new search.",
                     history.dir.display()
@@ -182,7 +337,7 @@ impl History {
         let path = history.dir.join(format!("{id}.json"));
         if marker.try_exists()? && (request.is_none() || !path.try_exists()?) {
             // A receipt is only a UI hint. Never import it as a proof or a bound.
-            let data = fs::read(marker)?;
+            let data = small_file(&marker, HEADER_BYTES)?;
             if let Ok(receipt) = serde_json::from_slice::<Value>(&data) {
                 ensure!(
                     receipt["work_id"] == history.work_id
@@ -197,8 +352,8 @@ impl History {
                 "The last matching search has already been resolved. There is nothing to resume."
             );
         }
-        let bytes = match fs::read(&path) {
-            Ok(data) => data,
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
                 "No local checkpoint for {id} in {}. Only unfinished searches can be resumed.",
                 history.dir.display()
@@ -208,7 +363,7 @@ impl History {
                     .with_context(|| format!("cannot read checkpoint {}", path.display()));
             }
         };
-        let mut saved: Checkpoint = serde_json::from_slice(&bytes)?;
+        let (mut saved, digest) = read_checkpoint(file, t.bits.len(), frontier_mib)?;
         ensure!(
             saved.id == id && saved.work_id == history.work_id,
             "checkpoint does not match the tensor, command or cap"
@@ -236,7 +391,8 @@ impl History {
                 .join(&id)
                 .join("definitions/00000001.json");
             let def: Value = serde_json::from_slice(
-                &fs::read(path).context("missing predecessor definition in VISUALIS_SPOOL")?,
+                &small_file(&path, 4 << 20)
+                    .context("missing predecessor definition in VISUALIS_SPOOL")?,
             )?;
             ensure!(
                 def["experiment_id"] == id
@@ -247,17 +403,14 @@ impl History {
         }
         check_bounds(t, meta, &saved)?;
         if saved.totals.rules.is_none() && saved.visualis {
-            let file = format!("{:x}.json", Sha256::digest(&bytes));
+            let file = format!("{digest}.json");
             let installed = env::current_exe()
                 .ok()
                 .and_then(|exe| Some(exe.parent()?.parent()?.join("share/sudriter/rule-counts")));
             let local = history.dir.join("rule-counts");
             saved.totals.rules = std::iter::once(local).chain(installed).find_map(|dir| {
                 let path = dir.join(&file);
-                if fs::metadata(&path).ok()?.len() > 16384 {
-                    return None;
-                }
-                metrics::RuleTotals::from_counts(&fs::read(path).ok()?)
+                metrics::RuleTotals::from_counts(&small_file(&path, 16384).ok()?)
             });
             if saved.totals.rules.is_some() {
                 eprintln!("Loaded archived rule counts. Timing starts with this run.");
@@ -402,7 +555,7 @@ impl History {
                 frontier: a.frontier.take_snapshot(),
             };
             let path = self.dir.join(format!("{}.json", saved.id));
-            atomic(&path, &serde_json::to_vec(&saved)?, false)?;
+            save_checkpoint(&path, &saved)?;
             eprintln!(
                 "Checkpoint {} (continue with --resume {})",
                 path.display(),
@@ -425,6 +578,78 @@ impl History {
             true,
         )?;
         atomic(&self.latest(None), live.id.as_bytes(), true)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_rejects_oversize_before_deserializing_the_graph() -> Result<()> {
+        let path = env::temp_dir().join(sudriter_telemetry::uid()?);
+        let file = fs::File::create_new(&path)?;
+        file.set_len(5 << 20)?;
+        let failure = || -> Result<String> {
+            let err = read_checkpoint(fs::File::open(&path)?, 1, 1)
+                .err()
+                .context("accepted oversized checkpoint")?;
+            Ok(err.to_string())
+        };
+        assert!(failure()?.contains("checkpoint file exceeds"));
+        // The declared graph charge alone must reject this file. A full decode
+        // would reach the deliberately invalid node array.
+        fs::write(
+            &path,
+            br#"{"frontier":{"nodes":false,"metrics":{"bytes":1048577}}}"#,
+        )?;
+        assert!(failure()?.contains("saved frontier exceeds"));
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"session":"X".repeat(256 << 10)}))?,
+        )?;
+        assert!(failure()?.contains("oversized checkpoint metadata"));
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_checkpoint_keeps_archive_key_and_never_replaces_state() -> Result<()> {
+        let dir = env::temp_dir().join(sudriter_telemetry::uid()?);
+        fs::create_dir(&dir)?;
+        let path = dir.join("state.json");
+        let mut saved = Checkpoint {
+            id: "original".into(),
+            work_id: "work".into(),
+            name: "test".into(),
+            session: json!({"id":"session"}),
+            visualis: false,
+            model: vec![[u128::MAX; 3]; 1024],
+            lower: 0,
+            totals: Totals {
+                budget_s: 1,
+                wall_ms: 1.,
+                flips: 0,
+                gpu_flips: 0,
+                lifts: 0,
+                attempts: [0; 3],
+                histogram: [0; 32],
+                rules: None,
+            },
+            frontier: None,
+        };
+        save_checkpoint(&path, &saved)?;
+        let expected = Sha256::digest(serde_json::to_vec(&saved)?);
+        saved.id = "replacement".into();
+        assert!(save_checkpoint(&path, &saved).is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        let (original, digest) = read_checkpoint(fs::File::open(&path)?, 1024, 1)?;
+        assert_eq!(digest, format!("{expected:x}"));
+        assert_eq!(original.id, "original");
+        assert_eq!(original.model, saved.model);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
         Ok(())
     }
 }
