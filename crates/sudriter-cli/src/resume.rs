@@ -1,5 +1,6 @@
 //! Unfinished searches retain their verified bounds and geometric frontier.
-//! A continuation rechecks the saved evidence before dispatching open work.
+//! A continuation rechecks bounds and graph integrity. The final certificate
+//! supplies the proof of any new lower bound.
 use super::*;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
@@ -100,7 +101,7 @@ fn small_file(path: &Path, max: u64) -> Result<Vec<u8>> {
 }
 
 // Before allocating the graph, skip its arrays and check the recorded charge.
-// The second pass still validates the actual graph, counters and evidence.
+// Check the actual graph, counters and payloads after the second pass.
 // Keep metadata (especially arbitrary JSON in session) out of the graph budget.
 const HEADER_BYTES: u64 = 64 << 10;
 const BUFFER: usize = 64 << 10;
@@ -213,26 +214,27 @@ fn read_checkpoint(mut file: fs::File, terms: usize, mib: usize) -> Result<(Chec
 
 // Publish only complete, synced JSON, without holding an additional serialized
 // copy of the entire graph in memory or overwriting an existing checkpoint.
-fn save_checkpoint(path: &Path, saved: &Checkpoint) -> Result<()> {
+fn save_checkpoint(path: &Path, saved: &Checkpoint) -> Result<u64> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let tmp = dir.join(format!(".{}.tmp", sudriter_telemetry::uid()?));
     let mut writer = BufWriter::with_capacity(BUFFER, fs::File::create_new(&tmp)?);
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<u64> {
         serde_json::to_writer(&mut writer, saved)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
+        let bytes = writer.get_ref().metadata()?.len();
         fs::hard_link(&tmp, path)?;
-        Ok(())
+        Ok(bytes)
     })();
     drop(writer);
     let cleanup = fs::remove_file(&tmp);
-    result?;
+    let bytes = result?;
     cleanup?;
     fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    Ok(bytes)
 }
 
 pub struct History {
@@ -363,6 +365,10 @@ impl History {
                     .with_context(|| format!("cannot read checkpoint {}", path.display()));
             }
         };
+        eprintln!(
+            "Loading checkpoint {id} ({} bytes). Frontier proof replay skipped (0 s).",
+            file.metadata()?.len()
+        );
         let (mut saved, digest) = read_checkpoint(file, t.bits.len(), frontier_mib)?;
         ensure!(
             saved.id == id && saved.work_id == history.work_id,
@@ -470,9 +476,18 @@ impl History {
                 .checked_sub(1)
                 .context("empty model has no lower target")?,
         };
+        eprintln!(
+            "Restoring frontier at cap {target} with {} threads",
+            rayon::current_num_threads()
+        );
         state
             .restore(snapshot, &input, target)
             .context("invalid checkpoint frontier")?;
+        let m = state.metrics();
+        eprintln!(
+            "Frontier restored (open {}, refuted {}, exclusions {})",
+            m.open, m.refuted, m.exclusions
+        );
         Ok(true)
     }
 
@@ -555,9 +570,9 @@ impl History {
                 frontier: a.frontier.take_snapshot(),
             };
             let path = self.dir.join(format!("{}.json", saved.id));
-            save_checkpoint(&path, &saved)?;
+            let bytes = save_checkpoint(&path, &saved)?;
             eprintln!(
-                "Checkpoint {} (continue with --resume {})",
+                "Checkpoint {} ({bytes} bytes, continue with --resume {})",
                 path.display(),
                 saved.id
             );
@@ -639,7 +654,8 @@ mod tests {
             },
             frontier: None,
         };
-        save_checkpoint(&path, &saved)?;
+        let bytes = save_checkpoint(&path, &saved)?;
+        assert_eq!(bytes, path.metadata()?.len());
         let expected = Sha256::digest(serde_json::to_vec(&saved)?);
         saved.id = "replacement".into();
         assert!(save_checkpoint(&path, &saved).is_err());

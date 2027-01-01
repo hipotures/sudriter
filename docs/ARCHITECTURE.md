@@ -146,9 +146,13 @@ the current cap. It stores node tensors and phases, queue order, generation curs
 edges, local certificates, cover recipes, child witnesses, lift jobs and
 offsets, root probe decisions and cumulative frontier counters. Before
 starting the next segment the host checks the root identity, memory budget,
-quotient edges and caps, cover completeness, local evidence and lift inputs.
-It rebuilds parent links, the deduplication index and work priorities.
-Refuted directions follow from the checked edges. Restoring this graph
+quotient edges and caps, cover completeness and lift inputs. The verifier
+pool checks quotient tensors, models and storage checksums in parallel.
+Local proofs stay compressed until first use, when decoding checks the
+tensor and cap binding and supplies a cached size summary. Saved exclusions
+guide search. A root refutation must pass semantic verification against the
+original tensor before it can establish a new bound. The scheduler rebuilds
+parent links, the deduplication index and work priorities. Restoring this graph
 skips warmup. A checkpoint without a frontier resumes from the checked
 bounds. Device populations and candidate queues are transient. Walks use
 a fresh per-segment salt.

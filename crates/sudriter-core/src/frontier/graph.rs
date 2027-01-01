@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::Context;
+use rayon::prelude::*;
 use std::{
     collections::{HashSet, VecDeque},
     sync::OnceLock,
@@ -504,7 +505,7 @@ impl Snapshot {
     }
 
     /// The cap decreases strictly on every edge, precluding cycles.
-    /// Return the verified refutation count, independent of stored telemetry.
+    /// Count saved refutations independently of the telemetry counters.
     pub(super) fn validate(&self, t: &TensorF2, cap: usize, limit: usize) -> Result<u64> {
         ensure!(
             self.matches(t, cap) && !self.nodes[0].closed(),
@@ -571,10 +572,6 @@ impl Snapshot {
                         && node.cap.checked_sub(1) == Some(child.cap),
                     "invalid quotient edge"
                 );
-                ensure!(
-                    geometry::child(&node.tensor, e.axis, e.x).0 == child.tensor,
-                    "quotient mismatch"
-                );
                 incoming[e.to] = true;
                 if child.refuted() {
                     exclusions += 1;
@@ -582,15 +579,6 @@ impl Snapshot {
             }
             match &node.phase {
                 Phase::Fresh => ensure!(node.edges.is_empty(), "unvisited node with edges"),
-                Phase::Witness(w, _) => ensure!(
-                    w.len() <= node.cap && node.tensor.verified(w),
-                    "invalid stored witness"
-                ),
-                Phase::Refuted(Recipe::Local(z)) => {
-                    let (p, size) = sudriter_cert::verify_bytes(&node.tensor, node.cap, z)?;
-                    // Reuse the mandatory verification pass on resume.
-                    let _ = node.summary.set(Summary::local(&p, size)?);
-                }
                 Phase::Refuted(Recipe::Cover(a, h)) | Phase::Generate { axis: a, h, .. } => {
                     ensure!(
                         *a < 3
@@ -678,6 +666,29 @@ impl Snapshot {
                 && self.metrics.exclusions == exclusions,
             "inconsistent frontier counters or orphaned nodes"
         );
+        // All indices, shapes and allocations have been checked. Use the
+        // caller's pool for independent quotient and storage checks. Leave
+        // local proofs compressed until summary() or expand() needs them.
+        // Only a verified root proof can raise the bound.
+        self.nodes.par_iter().try_for_each(|node| -> Result<()> {
+            for e in &node.edges {
+                ensure!(
+                    geometry::child(&node.tensor, e.axis, e.x).0 == self.nodes[e.to].tensor,
+                    "quotient mismatch"
+                );
+            }
+            match &node.phase {
+                Phase::Witness(w, _) => ensure!(
+                    w.len() <= node.cap && node.tensor.verified(w),
+                    "invalid stored witness"
+                ),
+                Phase::Refuted(Recipe::Local(z)) => {
+                    sudriter_cert::checked_frame(z)?;
+                }
+                _ => (),
+            }
+            Ok(())
+        })?;
         Ok(refuted)
     }
 }
@@ -760,6 +771,53 @@ mod tests {
             graph.nodes[0].edges.push(Edge { axis: 0, x, to: 1 });
         }
         graph
+    }
+
+    #[test]
+    fn resume_checks_storage_and_defers_decoding_until_first_use() {
+        let mut t = TensorF2::zero([2; 3]);
+        t.add([1; 3]);
+        let mut g = Snapshot::new(t.clone(), 1);
+        g.nodes[0].phase = Phase::Generate {
+            axis: 0,
+            h: 1,
+            next: 4,
+        };
+        for x in [1, 3] {
+            let mut child = Node::new(geometry::child(&t, 0, x).0, 0);
+            // x=1 kills the only term. Its flattening claim is false, but
+            // the encoding and tensor binding are both well formed.
+            child.phase = Phase::Refuted(Recipe::local(&child.tensor, 0, &Step::Flat(0)).unwrap());
+            let to = g.nodes.len();
+            g.nodes.push(child);
+            g.nodes[0].insert_edge(Edge { axis: 0, x, to });
+        }
+        g.metrics.max_depth = 1;
+        g.metrics.closed = 2;
+        g.metrics.exclusions = 2;
+        g.metrics.bytes = g.nodes.iter().map(|n| n.bytes() as u64).sum();
+
+        let mut corrupt = g.clone();
+        let Phase::Refuted(Recipe::Local(z)) = &mut corrupt.nodes[1].phase else {
+            unreachable!()
+        };
+        z[0] ^= 1;
+        assert!(corrupt.validate(&t, 1, 1 << 20).is_err());
+
+        let state = FrontierState::default();
+        state.restore(g, &t, 1).unwrap();
+        let mut g = state.take_snapshot().unwrap();
+        assert_eq!(g.metrics.restored_exclusions, 2);
+        assert!(g.nodes[1].summary.get().is_none());
+        let mut misbound = g.clone();
+        misbound.nodes[1].phase = g.nodes[2].phase.clone();
+        assert!(misbound.summary(1, 0).is_err());
+        g.nodes[0].phase = Phase::Refuted(Recipe::Cover(0, 1));
+        let p = g.evidence(0).unwrap();
+        assert!(g.nodes[1].summary.get().is_some());
+        assert!(sudriter_cert::verify(&t, 1, &p).is_err());
+        let (bytes, _) = sudriter_cert::encode(&t, 1, &p).unwrap();
+        assert!(sudriter_cert::verify_bytes(&t, 1, &bytes).is_err());
     }
 
     #[test]

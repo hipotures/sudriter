@@ -405,7 +405,9 @@ pub fn decode(t: &TensorF2, r: usize, input: &[u8]) -> Result<(Step, usize)> {
     t.validate()?;
     decode_bound(binding(t, r), input)
 }
-fn decode_bound(digest: [u8; 32], input: &[u8]) -> Result<(Step, usize)> {
+/// Check storage integrity only. A matching checksum says nothing about
+/// the bound or validity of the proof inside the compressed frame.
+pub fn checked_frame(input: &[u8]) -> Result<&[u8]> {
     ensure!(
         (41..=MAX_BYTES).contains(&input.len()),
         "invalid proof length"
@@ -415,6 +417,11 @@ fn decode_bound(digest: [u8; 32], input: &[u8]) -> Result<(Step, usize)> {
         trailer[..8] == TRAILER && Sha256::digest(z)[..] == trailer[8..],
         "transport digest mismatch"
     );
+    Ok(z)
+}
+
+fn decode_bound(digest: [u8; 32], input: &[u8]) -> Result<(Step, usize)> {
+    let z = checked_frame(input)?;
     let mut decoder = zstd::stream::read::Decoder::with_buffer(z)?.single_frame();
     decoder.window_log_max(24)?;
     let mut buf = vec![];

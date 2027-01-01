@@ -59,8 +59,10 @@ Keep the same Visualis spool available.
   `--resume ID` selects the checkpoint printed by a previous run. For example,
   `sudriter solve mm622.json --cap 20 --resume ID --time-limit 600` requires a
   previous `solve` on that input with the same cap.
-* A continuation inherits the session and experiment group. It rechecks the
-  bounds and saved graph, including closed branches and their evidence.
+* A continuation inherits the session and experiment group. It checks the
+  bounds, graph structure and storage checksums before the search clock
+  starts. Saved local proofs stay compressed until needed. Only the proofs
+  included in the final certificate require replay when the root closes.
   Restoring a frontier skips warmup and continues at the saved target.
   Increase `--frontier-mib` if the saved graph exceeds the new limit.
   Walks restart with fresh randomness. Visualis adds segment budgets and

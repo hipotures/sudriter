@@ -24,7 +24,7 @@ pub struct Metrics {
     pub open: u64,
     pub closed: u64,
     /// Counts distinct nodes, including closed nodes reused on several edges.
-    /// Recomputed from verified phases for every checkpoint version.
+    /// Recomputed from saved phases for every checkpoint version.
     #[serde(default)]
     pub witnesses: u64,
     #[serde(default)]
