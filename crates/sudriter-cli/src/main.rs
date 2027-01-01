@@ -425,6 +425,20 @@ impl Problem {
  "wall_ms":ms(l.started),"metrics":l.run_rules().report(),"root_pass":metrics::root_pass(c)}),
         )
     }
+    fn proof_exhausted(&self) -> bool {
+        if self.backend.enabled() {
+            return false;
+        }
+        let live = self.lock();
+        let tree = live.activity.frontier.metrics();
+        if self.t.narrow().is_some() {
+            tree.idle
+                && tree.memory_pending == 0
+                && live.stats.reduction_open.get().is_some()
+        } else {
+            live.stats.reduction_open.get().is_some()
+        }
+    }
     fn inconclusive(&self, cap: usize, rank_mode: bool, best: &[wide::Term]) -> Result<Value> {
         let rule = if self.control.interrupted.load(Relaxed) {
             "Interrupted"
@@ -433,6 +447,13 @@ impl Problem {
                 "Frontier paused after repeated memory pressure without proof progress. Increase --frontier-mib or supply a better seed."
             );
             "ReclaimStalled"
+        } else if Instant::now() >= self.until {
+            "TimeLimit"
+        } else if self.proof_exhausted() {
+            eprintln!(
+                "Proof frontier exhausted without closing cap {cap} (flips disabled). Supply a better --seed, lower --cap, or enable flips."
+            );
+            "ProofExhausted"
         } else {
             ensure!(Instant::now() >= self.until, "premature end of search");
             "TimeLimit"
@@ -486,21 +507,25 @@ impl Problem {
             self.lock().upper = Some(best.len());
         }
         let mut first = true;
+        let mut published_target = None;
         loop {
             let r = direct.unwrap_or(best.len().saturating_sub(1));
             if direct.is_none() && best.is_empty() {
                 self.lock().solve = Some(ms(start));
                 return self.report("EXACT", 0, Some(&best), "Zero");
             }
-            self.stage(
-                "BOUNDARY_RACE",
-                Some(r),
-                if first && warm != 0 {
-                    "warmup_end"
-                } else {
-                    "boundary"
-                },
-            )?;
+            if first || published_target != Some(r) {
+                self.stage(
+                    "BOUNDARY_RACE",
+                    Some(r),
+                    if first && warm != 0 {
+                        "warmup_end"
+                    } else {
+                        "boundary"
+                    },
+                )?;
+                published_target = Some(r);
+            }
             first = false;
             // The input, a restored model, or the final warmup batch can
             // already meet the requested cap even at the deadline.
@@ -556,7 +581,8 @@ impl Problem {
                 Decision::Open(w) => {
                     validate_witness(&self.t, &self.meta, &w)?;
                     ensure!(w.len() <= best.len(), "open result lost the incumbent");
-                    if w.len() < best.len() {
+                    let improved = w.len() < best.len();
+                    if improved {
                         self.lock().upper = Some(w.len());
                         if direct.is_none() {
                             activity.frontier.reset();
@@ -567,6 +593,7 @@ impl Problem {
                         continue;
                     }
                     if activity.frontier.metrics().reclaim_stalled
+                        || (!improved && self.proof_exhausted())
                         || self.control.interrupted.load(Relaxed)
                         || Instant::now() >= self.until
                     {

@@ -358,6 +358,13 @@ impl Live {
                 "Frontier paused · {} pressure passes without proof progress · {target} unresolved",
                 tree.reclaim_streak
             ),
+            "UNKNOWN"
+                if self.engine == "OFF"
+                    && tree.memory_pending == 0
+                    && (tree.idle || self.stats.reduction_open.get().is_some()) =>
+            {
+                format!("Proof frontier exhausted · flips disabled · {target} unresolved")
+            }
             "UNKNOWN" => format!("Search ended · {target} unresolved"),
             "STOPPED" => format!("Stopped · {target} unresolved"),
             "FAILED" => "Run failed".to_string(),
