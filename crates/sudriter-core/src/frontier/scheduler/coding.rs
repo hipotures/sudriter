@@ -13,6 +13,7 @@ pub(super) fn scan(state: &mut NodeState, b: &Budget) -> RuleOutcome {
         &rules::subcode_spectrum::SubcodeSpectrum,
         &rules::higher_rank_pricing::HigherRankPricing,
         &rules::triple_packing::TriplePacking,
+        &rules::multi_puncture::MultiPuncture,
     ] {
         let result = dispatch(rule, state, EventMask::ROOT, b);
         if !matches!(result, RuleOutcome::Open) {
