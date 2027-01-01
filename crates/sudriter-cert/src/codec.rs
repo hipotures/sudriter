@@ -110,6 +110,7 @@ impl<W: Write> Output<W> {
             Step::HigherRankPricing(a) => self.put(&[23, *a])?,
             Step::TriplePacking(a) => self.put(&[24, *a])?,
             Step::MultiPuncture(a) => self.put(&[25, *a])?,
+            Step::SplitCompatibility(a) => self.put(&[26, *a])?,
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -307,6 +308,7 @@ impl<'a> Input<'a> {
             23 => Step::HigherRankPricing(self.byte()?),
             24 => Step::TriplePacking(self.byte()?),
             25 => Step::MultiPuncture(self.byte()?),
+            26 => Step::SplitCompatibility(self.byte()?),
             16 => {
                 let a = self.byte()?;
                 let n = self.byte()?;

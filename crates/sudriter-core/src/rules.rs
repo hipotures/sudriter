@@ -62,8 +62,10 @@ pub mod higher_rank_pricing;
 pub mod triple_packing;
 #[path = "rules/multi_puncture.rs"]
 pub mod multi_puncture;
+#[path = "rules/split_compatibility.rs"]
+pub mod split_compatibility;
 
-const ROOTS: [&dyn Rule; 20] = [
+const ROOTS: [&dyn Rule; 21] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -84,6 +86,7 @@ const ROOTS: [&dyn Rule; 20] = [
     &higher_rank_pricing::HigherRankPricing,
     &triple_packing::TriplePacking,
     &multi_puncture::MultiPuncture,
+    &split_compatibility::SplitCompatibility,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -191,6 +194,9 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             continue;
         }
         if packing_done && rule.id() == RuleId::MultiPuncture {
+            continue;
+        }
+        if packing_done && rule.id() == RuleId::SplitCompatibility {
             continue;
         }
         // The root scan tries both coding leaves after Packing on every open child.

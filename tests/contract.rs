@@ -680,11 +680,11 @@ fn check_flip_counts(batch: &Path, out: &Value, engine: &str) {
 #[test]
 fn rule_totals_are_cumulative_sorted_and_independent_of_sample_count() {
     let dir = sandbox();
-    let input = sudriter_core::generate::mm(6, 2, 2).unwrap();
+    let input = sudriter_core::generate::mm(8, 2, 2).unwrap();
     fs::write(dir.join("input.json"), serde_json::to_vec(&input).unwrap()).unwrap();
     let mut previous = 0;
     for i in 0..3 {
-        let mut args = vec!["solve", "input.json", "--cap", "20"];
+        let mut args = vec!["solve", "input.json", "--cap", "27"];
         if i > 0 {
             args.push("--resume");
         }
@@ -712,7 +712,7 @@ fn rule_totals_are_cumulative_sorted_and_independent_of_sample_count() {
                 sample["datasets"]["outcome"][0]["result"]
                     .as_str()
                     .unwrap()
-                    .starts_with("MM 6×2×2")
+                    .starts_with("MM 8×2×2")
             );
             for event in sample["datasets"]["rule_calls"].as_array().unwrap() {
                 observed += event["count"].as_u64().unwrap();
