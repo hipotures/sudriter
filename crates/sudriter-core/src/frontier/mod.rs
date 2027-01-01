@@ -1,5 +1,6 @@
 //! Persistent quotient DAG. Only the coordinator writes nodes. Rayon workers
 //! own local rule state and return immutable answers tagged with a revision.
+mod blocks;
 mod geometry;
 mod graph;
 mod lifting;

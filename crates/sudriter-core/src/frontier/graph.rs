@@ -19,9 +19,27 @@ pub(super) struct Edge {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum Recipe {
     /// An independent SDT v2 certificate bound to the exact subproblem.
-    Local(Vec<u8>),
+    Local(#[serde(with = "certificate_bytes")] Vec<u8>),
     /// The edges store child ids. Expand in checker order only on demand.
     Cover(usize, u32),
+}
+
+// Copy compressed SDT frames as byte slices. The legacy JSON reader
+// still accepts arrays of decimal octets.
+mod certificate_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        if d.is_human_readable() {
+            Vec::<u8>::deserialize(d)
+        } else {
+            Ok(<&[u8]>::deserialize(d)?.to_vec())
+        }
+    }
 }
 
 // SDT v2 budgets count expanded occurrences, even for shared DAG nodes.
@@ -294,7 +312,7 @@ pub(super) struct LiftJob {
     pub terms: Vec<Term>,
     pub offset: u64,
     pub origin: Origin,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub slot: Option<LiftSlot>,
 }
 impl LiftJob {
@@ -312,7 +330,11 @@ impl LiftJob {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
-    version: u32,
+    pub(super) version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) blocks: Option<blocks::Index>,
+    #[serde(skip)]
+    pub(super) base: blocks::Base,
     pub(super) nodes: Vec<Node>,
     pub(super) lifts: VecDeque<LiftJob>,
     // Version 1 deferred a reference to a canonical witness. Verify those
@@ -336,6 +358,8 @@ impl Snapshot {
         };
         Self {
             version: 2,
+            blocks: None,
+            base: Default::default(),
             nodes: vec![root],
             lifts: VecDeque::new(),
             deferred: VecDeque::new(),
@@ -347,7 +371,8 @@ impl Snapshot {
         }
     }
     pub(super) fn matches(&self, t: &TensorF2, cap: usize) -> bool {
-        matches!(self.version, 1 | 2)
+        self.blocks.is_none()
+            && matches!(self.version, 1 | 2)
             && self
                 .nodes
                 .first()

@@ -11,6 +11,12 @@ anyhow.workspace = true
 sudriter-cert.workspace = true
 rayon.workspace = true
 libc.workspace = true
+bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
+sha2.workspace = true
+zstd = "0.13"
 
 [features]
 replay-fixtures = []
+
+[dev-dependencies]
+serde_json.workspace = true

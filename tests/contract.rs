@@ -509,6 +509,31 @@ fn large_root_reports_real_skips_and_rechecks_packing_on_resume() {
         let out = success(&mut segment(&dir, &args));
         assert_eq!(out["verdict"], "UNKNOWN");
         assert_eq!(out["lower"], 25);
+        let file = dir.join(out["checkpoint"].as_str().unwrap());
+        let manifest = read(&file);
+        let graph = &manifest["frontier"];
+        assert_eq!(graph["version"], 3);
+        assert_eq!(graph["nodes"], serde_json::json!([]));
+        assert_eq!(graph["lifts"], serde_json::json!([]));
+        assert_eq!(graph["metrics"], out["frontier"]);
+        let pack = file.with_extension("sdb");
+        assert_eq!(
+            out["checkpoint_bytes_written"],
+            file.metadata().unwrap().len() + pack.metadata().map_or(0, |m| m.len())
+        );
+        if !resume {
+            let bytes = fs::read(&pack).unwrap();
+            let retry = || segment(&dir, &["solve", "random.json", "--cap", "32", "--resume"]);
+            let missing = pack.with_extension("missing");
+            fs::rename(&pack, &missing).unwrap();
+            rejected(&mut retry(), "missing frontier pack");
+            fs::write(&pack, &bytes[..bytes.len() - 1]).unwrap();
+            rejected(&mut retry(), "invalid frontier blocks");
+            fs::rename(missing, &pack).unwrap();
+            assert_eq!(read(&file), manifest);
+        } else {
+            assert!(out["frontier"]["restored"].as_u64().unwrap() > 0);
+        }
         let rows = out["root_pass"].as_array().unwrap();
         let called = rows
             .iter()

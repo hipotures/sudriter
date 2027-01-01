@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
     env,
-    io::{BufReader, BufWriter, Read, Seek, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use sudriter_telemetry::{View, ident};
@@ -212,9 +212,12 @@ fn read_checkpoint(mut file: fs::File, terms: usize, mib: usize) -> Result<(Chec
     Ok((saved, digest))
 }
 
-// Publish only complete, synced JSON, without holding an additional serialized
-// copy of the entire graph in memory or overwriting an existing checkpoint.
-fn save_checkpoint(path: &Path, saved: &Checkpoint) -> Result<u64> {
+// Publish the immutable pack before its manifest. An empty delta needs no
+// new pack. Neither publication can replace a file from another branch.
+fn publish_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<fs::File>) -> Result<()>,
+) -> Result<u64> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -222,11 +225,13 @@ fn save_checkpoint(path: &Path, saved: &Checkpoint) -> Result<u64> {
     let tmp = dir.join(format!(".{}.tmp", sudriter_telemetry::uid()?));
     let mut writer = BufWriter::with_capacity(BUFFER, fs::File::create_new(&tmp)?);
     let result = (|| -> Result<u64> {
-        serde_json::to_writer(&mut writer, saved)?;
+        write(&mut writer)?;
         writer.flush()?;
-        writer.get_ref().sync_all()?;
         let bytes = writer.get_ref().metadata()?.len();
-        fs::hard_link(&tmp, path)?;
+        if bytes != 0 {
+            writer.get_ref().sync_all()?;
+            fs::hard_link(&tmp, path)?;
+        }
         Ok(bytes)
     })();
     drop(writer);
@@ -235,6 +240,36 @@ fn save_checkpoint(path: &Path, saved: &Checkpoint) -> Result<u64> {
     cleanup?;
     fs::File::open(dir)?.sync_all()?;
     Ok(bytes)
+}
+
+fn save_checkpoint(path: &Path, saved: &mut Checkpoint) -> Result<u64> {
+    let mut bytes = 0;
+    if let Some(graph) = saved.frontier.take() {
+        bytes = publish_file(&path.with_extension("sdb"), |file| {
+            saved.frontier = Some(graph.pack(&saved.id, |block| Ok(file.write_all(block)?))?);
+            Ok(())
+        })?;
+    }
+    bytes += publish_file(path, |file| Ok(serde_json::to_writer(file, saved)?))?;
+    Ok(bytes)
+}
+
+fn load_blocks(dir: &Path, graph: &mut frontier::Snapshot, mib: usize) -> Result<()> {
+    let mut current: Option<(String, fs::File)> = None;
+    graph.unpack(mib.saturating_mul(1 << 20), |id, offset, size| {
+        if current.as_ref().is_none_or(|(name, _)| name != id) {
+            let path = dir.join(format!("{id}.sdb"));
+            let file = fs::File::open(&path)
+                .with_context(|| format!("missing frontier pack {}", path.display()))?;
+            ensure!(file.metadata()?.is_file(), "not a regular frontier pack");
+            current = Some((id.to_owned(), file));
+        }
+        let (_, file) = current.as_mut().unwrap();
+        file.seek(SeekFrom::Start(offset))?;
+        let mut data = vec![0; size];
+        file.read_exact(&mut data)?;
+        Ok(data)
+    })
 }
 
 pub struct History {
@@ -366,7 +401,7 @@ impl History {
             }
         };
         eprintln!(
-            "Loading checkpoint {id} ({} bytes). Frontier proof replay skipped (0 s).",
+            "Loading checkpoint {id} (JSON: {} bytes). Frontier proof replay skipped (0 s).",
             file.metadata()?.len()
         );
         let (mut saved, digest) = read_checkpoint(file, t.bits.len(), frontier_mib)?;
@@ -408,6 +443,9 @@ impl History {
             );
         }
         check_bounds(t, meta, &saved)?;
+        if let Some(graph) = &mut saved.frontier {
+            load_blocks(&history.dir, graph, frontier_mib).context("invalid frontier blocks")?;
+        }
         if saved.totals.rules.is_none() && saved.visualis {
             let file = format!("{digest}.json");
             let installed = env::current_exe()
@@ -558,7 +596,7 @@ impl History {
         out["cumulative"]["cpu_flips"] = json!(flips.cpu);
         fs::create_dir_all(&self.dir)?;
         if let Some(model) = live.checkpoint.take() {
-            let saved = Checkpoint {
+            let mut saved = Checkpoint {
                 id: live.id.clone(),
                 work_id: self.work_id.clone(),
                 name: self.name.clone(),
@@ -570,13 +608,14 @@ impl History {
                 frontier: a.frontier.take_snapshot(),
             };
             let path = self.dir.join(format!("{}.json", saved.id));
-            let bytes = save_checkpoint(&path, &saved)?;
+            let bytes = save_checkpoint(&path, &mut saved)?;
             eprintln!(
-                "Checkpoint {} ({bytes} bytes, continue with --resume {})",
+                "Checkpoint {} ({bytes} new bytes, continue with --resume {})",
                 path.display(),
                 saved.id
             );
             out["checkpoint"] = json!(path);
+            out["checkpoint_bytes_written"] = json!(bytes);
         } else if matches!(out["verdict"].as_str(), Some("EXACT" | "SAT" | "UNSAT")) {
             let receipt = json!({"experiment_id":live.id,"session_id":self.session["id"],
                 "work_id":self.work_id,"prior_verdict":out["verdict"],"prior_rank":out["rank"],
@@ -654,11 +693,11 @@ mod tests {
             },
             frontier: None,
         };
-        let bytes = save_checkpoint(&path, &saved)?;
+        let bytes = save_checkpoint(&path, &mut saved)?;
         assert_eq!(bytes, path.metadata()?.len());
         let expected = Sha256::digest(serde_json::to_vec(&saved)?);
         saved.id = "replacement".into();
-        assert!(save_checkpoint(&path, &saved).is_err());
+        assert!(save_checkpoint(&path, &mut saved).is_err());
         assert_eq!(fs::read_dir(&dir)?.count(), 1);
         let (original, digest) = read_checkpoint(fs::File::open(&path)?, 1024, 1)?;
         assert_eq!(digest, format!("{expected:x}"));

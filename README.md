@@ -51,9 +51,20 @@ The default search budget is 120 seconds per invocation, including warmup.
 Use `--time-limit 600` for ten minutes. An unfinished `rank` or `solve`
 saves its checked decomposition, bounds and available proof frontier in
 `.sudriter/` on timeout or a graceful stop such as Ctrl+C. A hard kill
-cannot publish a final checkpoint. Run from the
-same directory or set `SUDRITER_STATE_DIR` to a shared local directory.
-Keep the same Visualis spool available.
+cannot publish a final checkpoint. Run from the same directory or set
+`SUDRITER_STATE_DIR` to a shared local directory. Keep the same Visualis
+spool available.
+
+Each checkpoint has a JSON manifest. New or changed frontier blocks go
+into one compressed `.sdb` file per segment. Unchanged blocks can refer to
+older packs. **Keep the packs together with the manifests** when moving or
+backing up the state directory. Deleting an older pack can break a later
+resume. The CLI reports new manifest and pack bytes in
+`checkpoint_bytes_written`. The two small latest-ID pointers are separate.
+
+Old standalone JSON checkpoints remain readable. The first save after
+loading one writes a binary base. Later saves reuse those blocks. New
+proofs still use disk space, and the live frontier still needs RAM.
 
 * `--resume` selects the latest matching local checkpoint. An explicit
   `--resume ID` selects the checkpoint printed by a previous run. For example,

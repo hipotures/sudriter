@@ -141,8 +141,29 @@ that problem, a session, verified terms and the reported lower bound. On
 resume, the host rechecks every coefficient and reconstructs any lower bound
 stronger than flattening using the applicable capacity or packing check.
 
-The same atomic checkpoint can include a versioned geometric snapshot for
-the current cap. It stores node tensors and phases, queue order, generation cursors,
+The version 3 frontier manifest indexes binary blocks by pack ID, offset,
+compressed length, raw length, kind and SHA-256 of the kind and raw data.
+Each block contains at most 1,024 records encoded with bincode 2 standard
+settings and compressed as an independent Zstandard frame. The binary
+layout depends on field order, enum ordinals and integer encoding. Bump
+the format version for incompatible changes. The loader bounds block
+sizes and total decoded bytes before restoring the graph.
+
+For a fixed target, node IDs are append-only and closed nodes are immutable.
+A validated restore remembers which IDs already have sealed records.
+Each subsequent save carries forward those references and packs newly
+closed nodes separately. Open nodes use stable ID ranges. Matching open
+and FIFO blocks also retain their previous references. A new target starts
+a fresh graph without inherited references. A fork needs only its own
+manifest and the referenced packs. Version 1 and 2 inline JSON graphs
+produce a complete binary base at their next save.
+
+The CLI syncs and publishes the new immutable pack before publishing its
+manifest and then updating the latest-ID pointers. An interruption between
+publications can leave an unreferenced pack. Older manifests remain usable.
+The CLI reports the total new manifest and pack bytes for that segment.
+
+The geometric snapshot covers the current cap. It stores node tensors and phases, queue order, generation cursors,
 edges, local certificates, cover recipes, child witnesses, lift jobs and
 offsets, root probe decisions and cumulative frontier counters. Before
 starting the next segment the host checks the root identity, memory budget,

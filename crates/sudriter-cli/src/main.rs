@@ -42,7 +42,8 @@ Resume an unfinished search (rank or solve only)
   sudriter rank input.json --resume
   sudriter solve input.json --cap 20 --resume ID --time-limit 120
   Start without --resume. On timeout, Sudriter saves a checkpoint in
-  .sudriter/. Omit ID to resume the latest match with an additional budget.
+  .sudriter/. Keep the JSON manifests and all referenced .sdb packs together.
+  Omit ID to resume the latest match with an additional budget.
   A finished search prints its saved result and performs no more work."#
 )]
 struct Cli {
