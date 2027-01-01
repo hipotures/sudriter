@@ -443,6 +443,7 @@ impl Snapshot {
         let root = Node::new(t, cap);
         let metrics = Metrics {
             open: 1,
+            live_open: 1,
             bytes: root.bytes() as u64,
             ..Default::default()
         };

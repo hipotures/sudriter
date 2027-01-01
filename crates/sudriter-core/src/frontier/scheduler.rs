@@ -445,6 +445,7 @@ impl<'a> Scheduler<'a> {
             fifo: BTreeSet::new(),
         };
         s.graph.metrics.memory_pending = 0;
+        s.graph.metrics.live_open = 0;
         for (id, node) in s.graph.nodes.iter_mut().enumerate() {
             // Waiting is local to one invocation. A resumed leaf may have
             // missed its entire pass, and a parent must re-evaluate its cuts.
@@ -510,6 +511,7 @@ impl<'a> Scheduler<'a> {
         if self.links[id].live > 1 || self.graph.nodes[id].closed() {
             return;
         }
+        self.graph.metrics.live_open += 1;
         let link = &mut self.links[id];
         if link.cancel.load(Relaxed) {
             link.cancel = Arc::default()
@@ -526,6 +528,7 @@ impl<'a> Scheduler<'a> {
             let child = self.graph.nodes[id].edges[i].to;
             self.links[child].live -= 1;
             if self.links[child].live == 0 && !self.graph.nodes[child].closed() {
+                self.graph.metrics.live_open -= 1;
                 self.cancel(child);
             }
         }
@@ -801,9 +804,11 @@ impl<'a> Scheduler<'a> {
             return;
         }
         self.graph.metrics.bytes += delta as u64;
+        self.graph.metrics.live_open -= 1;
         self.graph.metrics.close(self.graph.nodes[id].refuted());
         if id == 0 {
             self.remove(id);
+            self.graph.metrics.live_open = 0;
             // The common stop token cancels the entire graph in constant time.
             return;
         }
@@ -1270,6 +1275,7 @@ impl<'a> Scheduler<'a> {
             self.graph.metrics.expanded += 1;
             self.graph.root_pass = b.stats.root_pass.get().map(rules::RootPass::saved);
             if !matches!(result, RuleOutcome::Open) {
+                self.graph.metrics.live_open = 0;
                 self.graph
                     .metrics
                     .close(matches!(result, RuleOutcome::Excluded(_)));

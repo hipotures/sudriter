@@ -147,7 +147,15 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         .iter()
         .find(|w| w["id"] == "frontier_trend")
         .unwrap();
-    assert_eq!(trend["datasets"], serde_json::json!(["frontier_history"]));
+    assert_eq!(trend["datasets"], serde_json::json!(["frontier_history_v2"]));
+    assert_eq!(
+        trend["option"]["legend"]["selected"],
+        serde_json::json!({
+            "Live open": true,
+            "Dirty / uncollected": false,
+            "Total unclosed": false
+        })
+    );
     let dataset = def["datasets"]
         .as_array()
         .unwrap()
@@ -155,13 +163,24 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         .find(|d| d["id"] == "frontier_history")
         .unwrap();
     assert_eq!(dataset["mode"], "append");
+    let dataset_v2 = def["datasets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "frontier_history_v2")
+        .unwrap();
+    assert_eq!(dataset_v2["mode"], "append");
     let series = trend["option"]["series"].as_array().unwrap();
-    assert_eq!(series.len(), 1);
-    assert_eq!(series[0]["step"], "end");
-    assert_eq!(
-        series[0]["encode"],
-        serde_json::json!({"x":"wall","y":"open"})
-    );
+    assert_eq!(series.len(), 3);
+    for (line, (field, name)) in series.iter().zip([
+        ("live_open", "Live open"),
+        ("dirty_open", "Dirty / uncollected"),
+        ("open", "Total unclosed"),
+    ]) {
+        assert_eq!(line["step"], "end");
+        assert_eq!(line["name"], name);
+        assert_eq!(line["encode"], serde_json::json!({"x":"wall","y":field}));
+    }
     let rates = widgets
         .iter()
         .find(|w| w["id"] == "frontier_speed")
@@ -190,6 +209,13 @@ fn inspect(dir: &Path, status: &str) -> PathBuf {
         let data = &sample["datasets"];
         let point = &data["frontier_history"][0];
         assert_eq!(point["wall"], progress["wall"]);
+        let point_v2 = &data["frontier_history_v2"][0];
+        assert_eq!(point_v2["wall"], progress["wall"]);
+        assert_eq!(point_v2["open"], point["open"]);
+        assert_eq!(
+            point_v2["live_open"].as_u64().unwrap() + point_v2["dirty_open"].as_u64().unwrap(),
+            point_v2["open"].as_u64().unwrap()
+        );
         let detail = &data["proof_frontier_v2"][0];
         let coverage = &data["root_coverage"][0];
         for field in [
@@ -439,8 +465,15 @@ fn stop_and_signals() {
             // SAFETY: the PID is the live test child with registered handlers.
             assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
         }
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(75));
+        assert!(rest.contains("Stopping..."), "missing stop notice: {rest:?}");
+        assert!(
+            rest.contains("Saving checkpoint "),
+            "missing saving notice: {rest:?}"
+        );
         inspect(&dir, "interrupted");
         assert_eq!(
             read(&dir.join(".a2/checkpoint.json")),

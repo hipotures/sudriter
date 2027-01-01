@@ -619,10 +619,19 @@ impl History {
                 frontier: a.frontier.take_snapshot(),
             };
             let path = self.dir.join(format!("{}.json", saved.id));
+            let tree = a.frontier.metrics();
+            let nodes = tree.open.saturating_add(tree.closed);
+            let save_start = Instant::now();
+            if nodes > 0 {
+                eprintln!("Saving checkpoint {} ({nodes} nodes)...", path.display());
+            } else {
+                eprintln!("Saving checkpoint {}...", path.display());
+            }
             let bytes = save_checkpoint(&path, &mut saved)?;
             eprintln!(
-                "Checkpoint {} ({bytes} new bytes, continue with --resume {})",
+                "Checkpoint {} ({bytes} new bytes, {:.1}s, continue with --resume {})",
                 path.display(),
+                save_start.elapsed().as_secs_f64(),
                 saved.id
             );
             out["checkpoint"] = json!(path);

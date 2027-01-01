@@ -249,6 +249,7 @@ impl Scheduler<'_> {
             if self.links[parent].live > 0 {
                 self.links[e.to].live -= 1;
                 if self.links[e.to].live == 0 {
+                    self.graph.metrics.live_open -= 1;
                     self.cancel(e.to);
                 }
             }

@@ -573,6 +573,7 @@ impl Live {
             .map(|(field, label)| json!({"activity":label,"count":exchange[field]}));
         let [feasible_a, feasible_b, feasible_c] = tree.feasible_rank;
         let [models_a, models_b, models_c] = tree.root_feasible;
+        let dirty_open = tree.open.saturating_sub(tree.live_open);
         let mut datasets = json!({"history":history,"progress":[row],"rule_totals":totals,"targets":targets,
             "outcome":[{"result":self.result_line(best,lower,tree)}],"rule_calls":calls,"rule_cuts":cuts,"rule_cost":costs,"milestones":milestones,
             "root_pass":metrics::root_pass(c),
@@ -580,6 +581,7 @@ impl Live {
             "proof_frontier":[front],"proof_frontier_v2":[detailed],
             "frontier_summary":[summary],
             "frontier_history":[{"wall":wall,"open":tree.open,"refuted":tree.refuted,"exclusions":tree.exclusions}],
+            "frontier_history_v2":[{"wall":wall,"open":tree.open,"live_open":tree.live_open,"dirty_open":dirty_open,"refuted":tree.refuted,"exclusions":tree.exclusions}],
             "frontier_rates":[{"wall":wall,"expanded_s":expanded_s,"refuted_s":refuted_s,"exclusions_s":exclusions_s}],
             "root_coverage":[{"root_settled":tree.root_settled,
                 "models_a":models_a,"models_b":models_b,"models_c":models_c,"feasible_a":feasible_a,"feasible_b":feasible_b,

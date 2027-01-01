@@ -272,6 +272,7 @@ impl Scheduler<'_> {
         }
         m.open = next as u64 - m.closed;
         debug_assert_eq!((m.closed, m.refuted), settled);
+        debug_assert_eq!(m.live_open, m.open);
         m.witnesses = m.closed - m.refuted;
         m.collections = m.collections.saturating_add(1);
         m.collected_nodes = m.collected_nodes.saturating_add((map.len() - next) as u64);
@@ -425,6 +426,8 @@ mod tests {
         assert_eq!(s.links[sibling].live, 0);
         assert_eq!(s.graph.metrics.memory_pending, 0);
         assert_eq!(s.links[cached].live, 0);
+        assert_eq!(s.graph.metrics.live_open, 2);
+        assert_eq!(s.graph.metrics.open, 3);
         let masks = s.graph.masks(0);
         assert_eq!(masks.0[0], [15]);
         assert_eq!(masks.1[0], [1]);
@@ -437,6 +440,8 @@ mod tests {
         assert!(s.graph.metrics.bytes < charged);
         assert_eq!(s.graph.metrics.collected_nodes, 1);
         assert_eq!(s.graph.metrics.collected_exclusions, 1);
+        assert_eq!(s.graph.metrics.live_open, 2);
+        assert_eq!(s.graph.metrics.open, 2);
         assert_eq!(s.graph.metrics.refuted, 4);
         assert_eq!(s.graph.metrics.cumulative_refuted, 4);
         assert_eq!(s.graph.metrics.cumulative_exclusions, 4);
@@ -657,5 +662,46 @@ mod tests {
         assert_eq!(saved, s.graph.metrics.bytes);
         assert_eq!(s.graph.metrics.reclaimed_bytes, credit);
         s.graph.validate(&diagonal(), 3, LIMIT).unwrap();
+    }
+
+    #[test]
+    fn live_open_tracks_diamonds_discard_resurrection_and_root_closure() {
+        let mut s = scheduler(5);
+        assert_eq!((s.graph.metrics.open, s.graph.metrics.live_open), (1, 1));
+        let a = s.connect(0, 0, 1).unwrap().to;
+        let b = s.connect(0, 0, 3).unwrap().to;
+        let shared = s.connect(a, 0, 1).unwrap().to;
+        assert_eq!(s.connect(b, 0, 1).unwrap().to, shared);
+        let dead_only = s.connect(a, 0, 3).unwrap().to;
+        assert_eq!((s.graph.metrics.open, s.graph.metrics.live_open), (5, 5));
+
+        // Cancelling branch `a` kills `a` and `dead_only`, keeps `shared` live via `b`.
+        let model_a = s.graph.nodes[a].tensor.terms();
+        s.candidate(a, model_a, Origin::Local).unwrap();
+        assert_eq!(s.links[shared].live, 1);
+        assert_eq!(s.links[dead_only].live, 0);
+        assert_eq!((s.graph.metrics.open, s.graph.metrics.live_open), (4, 3));
+
+        // Resurrecting the uncollected dead node via the index restores `live_open`.
+        let resurrected = s.connect(b, 1, 4).unwrap().to;
+        assert_eq!(resurrected, dead_only);
+        assert_eq!(s.links[dead_only].live, 1);
+        assert_eq!((s.graph.metrics.open, s.graph.metrics.live_open), (4, 4));
+
+        // Dropping `b` via cover invalidation cancels `b`, `shared`, and `dead_only`.
+        s.graph.nodes[0].phase = Phase::Generate {
+            axis: 0,
+            h: 1,
+            next: 2,
+        };
+        s.invalidate_cover(0, s.graph.nodes[0].edge(0, 3).unwrap());
+        assert_eq!((s.graph.metrics.open, s.graph.metrics.live_open), (4, 1));
+
+        s.collect();
+        assert_eq!((s.graph.metrics.open, s.graph.metrics.live_open), (1, 1));
+
+        let root_model = s.graph.nodes[0].tensor.terms();
+        s.settle(0, Phase::Witness(root_model, Origin::Local));
+        assert_eq!((s.graph.metrics.open, s.graph.metrics.live_open), (0, 0));
     }
 }

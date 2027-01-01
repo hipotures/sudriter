@@ -184,8 +184,13 @@ fn chart(
         if id == "frontier_trend" {
             s["step"] = json!("end");
             s["showSymbol"] = json!(false);
-            s["lineStyle"] = json!({"width":3});
-            s["name"] = json!("Open nodes");
+            s["lineStyle"] = json!({"width": if y == "live_open" { 3 } else { 2 }});
+            s["name"] = json!(match y {
+                "live_open" => "Live open",
+                "dirty_open" => "Dirty / uncollected",
+                "open" => "Total unclosed",
+                _ => y,
+            });
         }
         if id == "frontier_speed" {
             // Each sample measures the interval ending at this timestamp.
@@ -225,7 +230,17 @@ fn chart(
     } else {
         json!({"type":"category"})
     };
-    json!({"id":id,"title":title,"kind":"chart","datasets":[data],"option":{"xAxis":axis,"yAxis":axes,"series":series}})
+    let mut option = json!({"xAxis":axis,"yAxis":axes,"series":series});
+    if id == "frontier_trend" {
+        option["legend"] = json!({
+            "selected": {
+                "Live open": true,
+                "Dirty / uncollected": false,
+                "Total unclosed": false
+            }
+        });
+    }
+    json!({"id":id,"title":title,"kind":"chart","datasets":[data],"option":option})
 }
 fn bounds() -> Value {
     let mut w = chart(
@@ -282,7 +297,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  json!({"id":"result","kind":"kpi","title":"Result","datasets":["outcome"],"field":"result","reduce":"last"}),
  bounds(),
  timeline(),
- chart("frontier_trend","Open frontier nodes","frontier_history","wall","Nodes","",&["open"]),
+ chart("frontier_trend","Open frontier nodes","frontier_history_v2","wall","Nodes","",&["live_open","dirty_open","open"]),
  chart("frontier_speed","Frontier throughput","frontier_rates","wall","Events/s","",&["expanded_s","refuted_s","exclusions_s"]),
  json!({"id":"root_coverage","kind":"table","title":"Root directions and feasible span ranks","datasets":["root_coverage"],
  "description":"Settled includes verified models and refutations. A, B and C count feasible directions. Rank measures their span on each axis. Fibers counts distinct completed lift problems for this target."}),
@@ -333,6 +348,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  dataset("root_pass","snapshot","rule action shape target reason"),
  dataset("descendant_rules","snapshot","rule ran_count prunes time_ms"),
  dataset("frontier_history","append","wall open refuted exclusions"),
+ dataset("frontier_history_v2","append","wall open live_open dirty_open refuted exclusions"),
  dataset("frontier_rates","append","wall expanded_s refuted_s exclusions_s"),
  dataset("root_coverage","snapshot","root_settled models_a models_b models_c feasible_a feasible_b feasible_c root_fibers"),
  dataset("frontier_summary","snapshot","expanded open closed witnesses refuted max_depth cache_hits exclusions restored proof_limits"),
@@ -389,9 +405,38 @@ mod tests {
             find("datasets", "frontier_history"),
             &dataset("frontier_history", "append", "wall open refuted exclusions")
         );
-        let trend = &find("widgets", "frontier_trend")["option"]["series"];
-        assert_eq!(trend.as_array().unwrap().len(), 1);
-        assert_eq!(trend[0]["encode"]["y"], "open");
+        assert_eq!(
+            find("datasets", "frontier_history_v2"),
+            &dataset(
+                "frontier_history_v2",
+                "append",
+                "wall open live_open dirty_open refuted exclusions"
+            )
+        );
+        let trend = &find("widgets", "frontier_trend");
+        assert_eq!(trend["datasets"], json!(["frontier_history_v2"]));
+        assert_eq!(
+            trend["option"]["legend"]["selected"],
+            json!({
+                "Live open": true,
+                "Dirty / uncollected": false,
+                "Total unclosed": false
+            })
+        );
+        let series = trend["option"]["series"].as_array().unwrap();
+        assert_eq!(series.len(), 3);
+        for (i, (field, name)) in [
+            ("live_open", "Live open"),
+            ("dirty_open", "Dirty / uncollected"),
+            ("open", "Total unclosed"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(series[i]["encode"]["y"], *field);
+            assert_eq!(series[i]["name"], *name);
+            assert_eq!(series[i]["step"], "end");
+        }
         let rates = find("datasets", "frontier_rates");
         assert_eq!(rates["mode"], "append");
         let speed = &find("widgets", "frontier_speed")["option"]["series"];

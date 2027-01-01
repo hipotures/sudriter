@@ -53,6 +53,10 @@ pub struct Metrics {
     pub cumulative_exclusions: u64,
     pub expanded: u64,
     pub open: u64,
+    /// Open nodes currently reachable from the root (excluding uncollected dead subtrees).
+    /// Recomputed on scheduler startup and maintained incrementally in O(1).
+    #[serde(default)]
+    pub live_open: u64,
     pub closed: u64,
     /// Counts distinct nodes, including closed nodes reused on several edges.
     /// Recomputed from saved phases for every checkpoint version.
@@ -245,6 +249,7 @@ impl FrontierState {
         if engine.graph.nodes[0].closed() {
             // Root closure cancels the entire graph without walking it.
             engine.graph.metrics.memory_pending = 0;
+            engine.graph.metrics.live_open = 0;
         }
         if !engine.graph.nodes[0].closed() && engine.graph.metrics.open > 0 {
             let saved = engine.into_checkpoint();

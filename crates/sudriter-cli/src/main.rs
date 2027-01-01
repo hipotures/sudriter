@@ -819,9 +819,10 @@ fn main() -> Result<()> {
                 p.run(cap, warm, history.as_ref().and_then(resume::History::model))
             }
         });
+        let mut stop_announced = false;
         let mut next = Instant::now() + Duration::from_secs(5);
         while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-            rx.recv_timeout(Duration::from_millis(250))
+            rx.recv_timeout(Duration::from_millis(100))
         {
             let update = if Instant::now() >= next {
                 next = Instant::now() + Duration::from_secs(5);
@@ -839,8 +840,22 @@ fn main() -> Result<()> {
                 monitor_error = Some(err);
                 break;
             }
+            if !stop_announced && p.control.interrupted.load(Relaxed) {
+                stop_announced = true;
+                if history.is_some() {
+                    eprintln!(
+                        "\nStopping... waiting for workers (checkpoint will be saved, please wait)."
+                    );
+                } else {
+                    eprintln!("\nStopping... waiting for workers.");
+                }
+            }
         }
-        job.join().unwrap()
+        let outcome = job.join().unwrap();
+        if !stop_announced && p.control.interrupted.load(Relaxed) {
+            eprintln!("\nStopping...");
+        }
+        outcome
     });
     {
         let mut live = p.lock();
