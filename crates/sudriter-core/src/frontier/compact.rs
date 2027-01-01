@@ -254,7 +254,7 @@ mod tests {
         let pending = Node::new(t.clone(), 2);
         assert_eq!(
             charge,
-            pending.bytes() - pending.witness_reserve() + d.charge()
+            pending.bytes() - pending.witness_reserve() + d.charge() - (OPEN_BYTES - CLOSED_BYTES)
         );
         let Step::Restricted(xs, trace) = d.steps().unwrap() else {
             panic!()

@@ -302,9 +302,20 @@ impl Node {
             self.edges.insert(i, edge);
         }
     }
+    fn base_charge(&self) -> usize {
+        if self.closed() {
+            CLOSED_BYTES
+        } else {
+            OPEN_BYTES
+        }
+    }
+    fn layout_credit(&self) -> usize {
+        OLD_NODE_BYTES - self.base_charge() + self.edges.len() * (OLD_EDGE_BYTES - EDGE_BYTES)
+    }
     fn legacy_bytes(&self) -> usize {
-        1024 + self.tensor.bits.len() * 4
-            + self.edges.len() * EDGE_BYTES
+        OLD_NODE_BYTES
+            + self.tensor.bits.len() * 4
+            + self.edges.len() * OLD_EDGE_BYTES
             + match &self.phase {
                 Phase::Refuted(Recipe::Local(bytes)) => bytes.len(),
                 Phase::Refuted(Recipe::Decisions(d)) => d.old_charge(),
@@ -323,7 +334,8 @@ impl Node {
             Phase::Refuted(p) => p.charge(),
             _ => self.witness_reserve(),
         };
-        1024 + self.tensor.bits.len() * 4
+        self.base_charge()
+            + self.tensor.bits.len() * 4
             + self.edges.len() * Self::edge_bytes(self.cap.saturating_sub(1))
             + payload
     }
@@ -349,7 +361,17 @@ impl Node {
         2 * LiftJob::charge(child_cap)
     }
 }
-pub(super) const EDGE_BYTES: usize = 256;
+const OLD_NODE_BYTES: usize = 1024;
+const OLD_EDGE_BYTES: usize = 256;
+
+// On 64-bit hosts Node (including the page reference), Links and two
+// hash slots total 352 B. Allow 64 B allocation overhead and 20% slack.
+// Open nodes add 240 B for scheduling and queues, plus headroom for
+// sparse blocker allocations and vector growth. Payloads are separate.
+pub(super) const CLOSED_BYTES: usize = 512;
+pub(super) const OPEN_BYTES: usize = 960;
+// Two slots each for Edge and its reverse link, plus allocator slack.
+pub(super) const EDGE_BYTES: usize = 160;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum LiftSlot {
@@ -388,6 +410,8 @@ pub struct Snapshot {
     pub(super) release_refuted_slots: bool,
     #[serde(default)]
     pub(super) compact_charges: bool,
+    #[serde(default)]
+    calibrated_layout: bool,
     #[serde(
         skip_deserializing,
         skip_serializing_if = "blocks::Pages::is_empty",
@@ -482,6 +506,7 @@ impl Snapshot {
             version: 2,
             release_refuted_slots: false,
             compact_charges: true,
+            calibrated_layout: true,
             pages: Default::default(),
             blocks: None,
             base: Default::default(),
@@ -525,7 +550,17 @@ impl Snapshot {
             );
             self.metrics.bytes = bytes as u64;
             self.version = 2;
+            self.calibrated_layout = true;
             self.compact_charges = true;
+        }
+        if !self.calibrated_layout {
+            let credit: u64 = self.nodes.iter().map(|n| n.layout_credit() as u64).sum();
+            self.metrics.bytes -= credit;
+            self.calibrated_layout = true;
+            self.metrics.reclaim_progress = [0; 4];
+            self.metrics.reclaim_limit = 0;
+            self.metrics.reclaim_streak = 0;
+            self.metrics.reclaim_stalled = false;
         }
         if !self.compact_charges {
             // Validate legacy counters before crediting old transport reservations.
@@ -737,6 +772,9 @@ impl Snapshot {
                 "invalid saved work order"
             );
             ensure!(node.cap <= cap, "invalid node cap");
+            if self.version != 1 && !self.calibrated_layout {
+                bytes = bytes.saturating_add(node.layout_credit());
+            }
             bytes = bytes.saturating_add(if self.version == 1 {
                 node.legacy_bytes()
             } else if !self.compact_charges {
@@ -910,6 +948,29 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_layout_is_validated_before_crediting_compaction() {
+        let mut g = shared_leaf(1);
+        g.nodes[0].phase = Phase::Waiting;
+        g.metrics.max_depth = 1;
+        g.metrics.closed = 1;
+        g.metrics.exclusions = 2;
+        g.metrics.bytes = g.nodes.iter().map(|n| n.bytes() as u64).sum();
+        let t = g.nodes[0].tensor.clone();
+        let cap = g.nodes[0].cap;
+        let expected = g.metrics.bytes;
+        g.calibrated_layout = false;
+        assert!(g.validate(&t, cap, 1 << 24).is_err());
+        g.metrics.bytes += g
+            .nodes
+            .iter()
+            .map(|n| n.layout_credit() as u64)
+            .sum::<u64>();
+        g.validate(&t, cap, 1 << 24).unwrap();
+        g.upgrade(1 << 24).unwrap();
+        assert_eq!(g.metrics.bytes, expected);
+        g.validate(&t, cap, 1 << 24).unwrap();
+    }
     use super::*;
 
     #[test]
@@ -1118,6 +1179,7 @@ mod tests {
         assert!(!valid(&g));
         g.root_pass = None;
         g.nodes[1].phase = Phase::Waiting;
+        g.metrics.bytes += (OPEN_BYTES - CLOSED_BYTES) as u64;
         g.metrics.open += 1;
         g.metrics.closed -= 1;
         assert!(!valid(&g));

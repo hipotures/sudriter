@@ -289,7 +289,9 @@ impl Snapshot {
             .checked_add(self.metrics.closed)
             .context("invalid node count")?;
         ensure!(
-            self.metrics.bytes <= limit as u64 && count > 0 && count <= self.metrics.bytes / 1024,
+            self.metrics.bytes <= limit as u64
+                && count > 0
+                && count <= self.metrics.bytes / CLOSED_BYTES as u64,
             "invalid frontier block budget"
         );
         let raw_limit = self.metrics.bytes.saturating_mul(2);

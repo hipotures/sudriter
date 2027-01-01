@@ -2254,6 +2254,27 @@ mod tests {
     }
 
     #[test]
+    fn retained_layout_fits_frontier_charges() {
+        let base = size_of::<Node>() + size_of::<Links>() + 2 * size_of::<(u64, Bucket)>();
+        let active =
+            base + size_of::<Scheduling>() + 2 * (size_of::<Priority>() + size_of::<(u64, Id)>());
+        let edge = 2 * (size_of::<Edge>() + size_of::<(Id, Edge)>());
+        println!(
+            "Node {} Links {} index {} Scheduling {} Priority {} Edge {} closed {base} active {active} edge {edge}",
+            size_of::<Node>(),
+            size_of::<Links>(),
+            size_of::<(u64, Bucket)>(),
+            size_of::<Scheduling>(),
+            size_of::<Priority>(),
+            size_of::<Edge>()
+        );
+        assert!(
+            base * 6 <= CLOSED_BYTES * 5
+                && active * 6 <= OPEN_BYTES * 5
+                && edge * 6 <= EDGE_BYTES * 5
+        );
+    }
+    #[test]
     fn scan_covers_more_than_128_directions_before_descent() {
         let mut t = TensorF2::zero([9, 9, 9]);
         for i in 0..9 {
@@ -2481,7 +2502,7 @@ mod tests {
         };
         let leaf = s.connect(parent, 0, 1).unwrap().to;
         let n = &s.graph.nodes[parent];
-        let proof = Recipe::local(&n.tensor, n.cap, &Step::Flat(0)).unwrap();
+        let proof = Recipe::Local(vec![0; OPEN_BYTES - CLOSED_BYTES + n.witness_reserve() + 1]);
         s.limit = s.graph.metrics.bytes as usize;
         s.settle(parent, Phase::Refuted(proof));
         assert!(matches!(
@@ -2538,6 +2559,7 @@ mod tests {
         let other = vec![[1, 1, 5], [1, 2, 10], [1, 5, 4], [1, 10, 8]];
         s.limit = s.graph.metrics.bytes as usize;
         s.candidate(e.to, primary.clone(), Origin::Local).unwrap();
+        s.limit = s.graph.metrics.bytes as usize;
         s.candidate(e.to, other.clone(), Origin::Device).unwrap();
         assert_eq!(s.graph.lifts[0].terms, primary);
         assert_eq!(s.graph.lifts[1].terms, other);

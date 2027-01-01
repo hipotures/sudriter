@@ -195,7 +195,7 @@ impl Scheduler<'_> {
         let target = Self::cache_target(limit);
         if g.release_refuted_slots
             && g.deferred.is_empty()
-            && g.metrics.closed > (target / 1024) as u64
+            && g.metrics.closed > (target / CLOSED_BYTES) as u64
         {
             Self::compact_graph(g, target);
             // The restored scheduler will rebuild reachability from scratch.
@@ -272,7 +272,7 @@ impl Scheduler<'_> {
         // entire subgraph in for one last cache slot could exceed the limit.
         let mut retained = 0;
         for (id, node) in g.nodes.iter().enumerate().rev() {
-            if cache_target - retained < 1024 {
+            if cache_target - retained < CLOSED_BYTES {
                 break;
             }
             if map[id] == DEAD
