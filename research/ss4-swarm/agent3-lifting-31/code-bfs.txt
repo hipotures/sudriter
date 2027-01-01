@@ -1,0 +1,1 @@
+Rank-one BFS spaces 56725 hyperplanes 255 full spaces 1 eligible 210 + 1 caps 2110 cuts 1266 false cuts 0

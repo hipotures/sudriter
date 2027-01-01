@@ -1,0 +1,5 @@
+Nonzero output masks 65535 low masks 226 ranks [0, 0, 0, 0, 226, 0, 4145, 6160, 24892, 20320, 9792]
+Support families 16 planes per side 174251 signatures 2501 x 2501 max masks rank-one 4 rank-two 7
+Rank 2 complementary splits 126560 low pair candidates 3528000 maximum triples per double bin 2
+Output dimension 16 cap 24 admissible pair histograms 10 max triple bound 1596 required 2024 contradiction margin 428 lower 25
+Output dimension 15 cap 23 admissible pair histograms 17 max triple bound 1755 required 1771 contradiction margin 16 lower 24

@@ -1,0 +1,2 @@
+Raw body bytes 1029. Checkable leaves under production PairPacking 452. Scratch mixed leaves 60.
+Stock decoder rejected the private tag. Scratch replay rejected truncation, wrong cover, wrong axis and all-PairPacking template.

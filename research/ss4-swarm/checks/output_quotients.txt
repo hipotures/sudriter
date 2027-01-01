@@ -1,0 +1,3 @@
+A directions by class [903, 15, 105]. Required C collisions at (15,22) are 147 for distance four and 126 for distance three. Upper bounds are 132, 114, 114.
+C directions per chosen input vector [0, 4369, 4369, 4369, 4369, 4369, 4369, 4369, 4369, 4369, 4369, 4369, 4369, 4369, 4369, 4369]. Projected input contraction ranks [0, 0, 0, 225, 65310].
+All 65535 output quotients have rank >= 24. Verified 33553920 covered child exclusions using 1023 complete input spectra and exact mask restrictions.

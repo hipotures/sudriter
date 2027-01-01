@@ -1,0 +1,5 @@
+SS4 output spectrum [0, 0, 0, 0, 226, 0, 4145, 6160, 24892, 20320, 9792]
+Axis A projected minima [0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0], 1575 intersections, 225 hyperplane ranks [0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 0], support memberships 0/1/2 = [903, 0, 120] including diagonal.
+Axis B projected minima [0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0], 1575 intersections, 225 hyperplane ranks [0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 0], support memberships 0/1/2 = [903, 0, 120] including diagonal.
+Puncturing all coordinates, collisions at most 1020, at least 1125. SS4 rank >= 26.
+Both length-32 models agree on all 100 products. Certified interval [26,32].

@@ -1,0 +1,22 @@
+Model 1 original states 27 possible affected directions 621 unchanged directions 64914
+Model 2 original states 27 possible affected directions 621 unchanged directions 64914
+C searches 1242 cap 5000 explored 177480 closed 1242 shortened classes 0
+Class 1 initial 31 best 31 searches 32
+Class 1 initial 32 best 32 searches 56
+Class 2 initial 31 best 31 searches 8
+Class 2 initial 32 best 32 searches 108
+Class 18 initial 31 best 31 searches 30
+Class 18 initial 32 best 32 searches 84
+Class 19 initial 32 best 32 searches 132
+Class 20 initial 32 best 32 searches 168
+Class 21 initial 32 best 32 searches 180
+Class 33 initial 32 best 32 searches 12
+Class 292 initial 32 best 32 searches 84
+Class 294 initial 32 best 32 searches 120
+Class 296 initial 32 best 32 searches 36
+Class 297 initial 32 best 32 searches 30
+Class 299 initial 32 best 32 searches 42
+Class 311 initial 32 best 32 searches 60
+Class 315 initial 32 best 32 searches 36
+Class 4680 initial 32 best 32 searches 6
+Class 4686 initial 32 best 32 searches 18

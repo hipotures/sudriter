@@ -1,0 +1,2 @@
+T1 axis A child cap 22 directions 511 distance_below_three 14 open 159 best_open 48 of 256 first_mask 128 ties 1
+T1 axis A child cap 23 directions 511 distance_below_three 14 open 511 best_open 256 of 256 first_mask 1 ties 511

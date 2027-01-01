@@ -1,0 +1,4 @@
+event,m,t,x,q,rank,quotient_rank,min_delta_shortest,max_delta_shortest,one_budget
+strict quotient,2,22,1,16,3,1,2,2,3
+strict quotient,3,22,1,16,3,1,2,2,3
+strict quotient,4,22,1,16,3,1,2,2,3

@@ -1,0 +1,9 @@
+Root ranks 4 to 10 = [226, 0, 4145, 6160, 24892, 20320, 9792]
+x=1 N3=16 raw_J4=4 exceptional_pairs=0 exceptional_A_dim=0 support_basis=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0] short_cap=16 tight_cap=23 collisions=117 required=170
+x=2 N3=30 raw_J4=8 exceptional_pairs=315 exceptional_A_dim=2 support_basis=[0, 0, 164, 584, 0, 0, 0, 0, 0, 0] short_cap=24 tight_cap=30 collisions=162 required=170
+N3=0 J4=4 short_cap=0 tight_cap=23 collisions=69 directions=168
+N3=0 J4=6 short_cap=0 tight_cap=26 collisions=78 directions=35
+N3=0 J4=8 short_cap=0 tight_cap=46 collisions=138 directions=700
+N3=16 J4=4 short_cap=16 tight_cap=23 collisions=117 directions=15
+N3=30 J4=8 short_cap=24 tight_cap=30 collisions=162 directions=105
+Certified A quotients 1023 / 1023, SS4 tensor rank >= 25

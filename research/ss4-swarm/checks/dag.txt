@@ -1,0 +1,7 @@
+id=2 rank4=226 J=6
+id=3 rank4=226 J=8
+id=4 rank4=226 J=8
+id=5 rank4=226 J=4
+nodes=202 references=1920 swaps=56 basis_products=148224
+PairPacking=4 covers=190 SpanCut=21281 Q4=863
+Q4_branches=2074247 Q4_max_branches=26392 verified_lower_bound=25

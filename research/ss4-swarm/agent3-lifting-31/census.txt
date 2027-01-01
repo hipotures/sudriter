@@ -1,0 +1,15 @@
+Witnesses 2 terms 32 products 100 GL size 20160
+Axis 0 orbits 6 raw {30: 6, 31: 122} distinct short 3
+Axis 0 short reps [2] good directions 105 span 10
+Axis 0 masks 1023 short min 0 max 2
+Axis 0 masks 1023 short min 28 max 60
+Axis 1 orbits 6 raw {30: 6, 31: 122} distinct short 3
+Axis 1 short reps [2] good directions 105 span 10
+Axis 1 masks 1023 short min 0 max 2
+Axis 1 masks 1023 short min 28 max 60
+Axis 2 orbits 33 raw {31: 140} distinct short 0
+Axis 2 short reps [] good directions 0 span 0
+Trace cover orbits 14 reps [1, 19, 21, 292, 294, 296, 310, 314, 1057, 4681, 4699, 4701, 4703, 4798]
+C masks 65535 orbits touched {14: 1, 32: 32766, 33: 32768} contraction ranks {0: 1, 4: 226, 6: 4145, 7: 6160, 8: 24892, 9: 20320, 10: 9792}
+C quotient upper bounds {31: 3, 32: 30}
+Verified quotient products 441 failures 0

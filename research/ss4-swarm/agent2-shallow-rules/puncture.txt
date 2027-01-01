@@ -1,0 +1,4 @@
+Axis A regular groups=15 hyperplanes=225 minimum opposite support >=9 max membership=2 singleton=0x8421
+Axis B regular groups=15 hyperplanes=225 minimum opposite support >=9 max membership=2 singleton=0x8421
+Puncturing all 25 coordinates needs >= 1125 collisions, upper = 1065, W4 <= 13, 2 W4 + W5 <= 32
+SS4 tensor rank >= 26

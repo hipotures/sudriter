@@ -1,0 +1,15 @@
+# Per-run local Visualis validation copies, executables and review bundles.
+.visualis/
+/publish
+/checks/verify_cover
+/checks/replay
+/review/
+/checks/.work/
+/checks/ss4_26
+/agent2-shallow-rules/puncture
+/agent2-shallow-rules/certify
+/agent2-shallow-rules/survey
+/agent2-shallow-rules/charge
+/agent2-shallow-rules/bfs
+/agent2-shallow-rules/bounds_by_rule
+/agent1-orbit-dag/ss4_rank25

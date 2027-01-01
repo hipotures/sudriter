@@ -1,0 +1,2 @@
+Axes 2 directions 210 controls 420 envelope minors 420
+Seed 41 attempts 52866 flips 639853 zero flip 597 repeated 2269 additional 50000 distinct rejected 50420 incomplete 0

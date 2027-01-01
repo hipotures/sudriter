@@ -1,0 +1,2 @@
+T1 axis B child cap 22 directions 1023 distance_below_three 110 open 249 best_open 68 of 512 first_mask 1 ties 2
+T1 axis B child cap 23 directions 1023 distance_below_three 110 open 895 best_open 416 of 512 first_mask 19 ties 1

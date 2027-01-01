@@ -1,0 +1,10 @@
+Model 1 x 108 dim 30 envelope 46 minor Some([12, 96, 17, 34]) new normalized components 48
+Model 1 x 298 dim 30 envelope 46 minor Some([34, 264, 8224, 32896]) new normalized components 0
+Model 1 x 326 dim 30 envelope 46 minor Some([6, 320, 4097, 32776]) new normalized components 0
+Model 2 x 108 dim 30 envelope 46 minor Some([36, 72, 17408, 34816]) new normalized components 0
+Model 2 x 298 dim 30 envelope 46 minor Some([10, 288, 257, 1028]) new normalized components 0
+Model 2 x 326 dim 30 envelope 46 minor Some([6, 320, 4097, 32776]) new normalized components 0
+Off-diagonal missing component sums {0: 48, 22: 384, 23: 384, 25: 1440}
+Direct positive delta-one 52 delta-two 6 transports 1152 normalized components 48 envelopes 48
+Models per component 7560 projected witnesses over two axes 76204800 liftable at cap 31 0
+Normalized overlap 0 affine fibers per direction 362880 distinct fibers over two axes 76204800

@@ -1,0 +1,17 @@
+BFS 2x2x2 full=256 eligible=0 cuts=0 beyond_basic_packing=0 false_cuts=0 distance_four_pair_cuts=0
+BFS 2x2x3 full=4096 eligible=0 cuts=0 beyond_basic_packing=0 false_cuts=0 distance_four_pair_cuts=0
+BFS 2x3x2 full=4096 eligible=0 cuts=0 beyond_basic_packing=0 false_cuts=0 distance_four_pair_cuts=0
+BFS 3x2x2 full=4096 eligible=0 cuts=0 beyond_basic_packing=0 false_cuts=0 distance_four_pair_cuts=0
+BFS 3x3x2 full=262144 eligible=8064 cuts=40320 beyond_basic_packing=0 false_cuts=0 distance_four_pair_cuts=0
+BFS 3x2x3 full=262144 eligible=0 cuts=0 beyond_basic_packing=0 false_cuts=0 distance_four_pair_cuts=0
+BFS 2x3x3 full=262144 eligible=0 cuts=0 beyond_basic_packing=0 false_cuts=0 distance_four_pair_cuts=0
+BFS 4x4x1 full=65536 eligible=57960 cuts=194040 beyond_basic_packing=20160 false_cuts=0 distance_four_pair_cuts=20160
+4x4x2 test, 675 atoms, 161326 states within radius two. Exact rank 6. Punctures reject caps 4 and 5 (45 < 60), allow cap 6 (54 = 54). Zero false cuts.
+Root Facts { n: 16, threes: 0, fours: 226, max_joint: 4, heavy_dim: 0, projected_distance: 4 }
+Separate representative x=2 Facts { n: 16, threes: 30, fours: 196, max_joint: 8, heavy_dim: 2, projected_distance: 3 }, max collisions 165
+count=72, max collisions=69, Facts { n: 16, threes: 0, fours: 226, max_joint: 4, heavy_dim: 0, projected_distance: 4 }
+count=20, max collisions=102, Facts { n: 16, threes: 0, fours: 226, max_joint: 6, heavy_dim: 2, projected_distance: 2 }
+count=240, max collisions=138, Facts { n: 16, threes: 0, fours: 226, max_joint: 8, heavy_dim: 5, projected_distance: 1 }
+count=120, max collisions=138, Facts { n: 16, threes: 0, fours: 226, max_joint: 8, heavy_dim: 9, projected_distance: 0 }
+count=60, max collisions=165, Facts { n: 16, threes: 30, fours: 196, max_joint: 8, heavy_dim: 2, projected_distance: 3 }
+h=40 has contraction rank 10. Checked 512 quotients, 452 baseline cuts. SS4 rank >= 25.

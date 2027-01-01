@@ -1,0 +1,4 @@
+Shape 2x2x2 tensors 256 spaces 50 directions 768 active covers 720 quotient gap 72 mixed shortest 0 shortest suboptimal 0 false cuts 0
+Shape 3x2x2 tensors 4096 spaces 50 directions 28672 active covers 26880 quotient gap 420 mixed shortest 0 shortest suboptimal 0 false cuts 0
+Shape 4x2x2 tensors 65536 spaces 50 directions 983040 active covers 921600 quotient gap 1980 mixed shortest 0 shortest suboptimal 0 false cuts 0
+Shape 2x3x3 tensors 262144 fixed direction shortest lifts 2885632 quotient gap 109368 mixed shortest 103488 shortest suboptimal 0 invalid constructions 0
