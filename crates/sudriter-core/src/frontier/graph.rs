@@ -1,6 +1,9 @@
 use super::*;
 use anyhow::Context;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::OnceLock,
+};
 use sudriter_cert::{MAX_DEPTH, MAX_OBJECTS};
 
 pub(super) type Id = usize;
@@ -29,7 +32,7 @@ pub(super) fn varint(x: usize) -> usize {
     (usize::BITS - x.leading_zeros()).max(1).div_ceil(7) as usize
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Cost {
     bytes: usize,
     objects: usize,
@@ -107,26 +110,79 @@ impl Cost {
     }
 }
 
+/// Only closed nodes can supply a premise. Their phase and cover edges
+/// never change. The summary is derived from evidence, never deserialized.
+#[derive(Clone, Debug)]
+pub(super) struct Summary {
+    cost: Cost,
+    projection: Option<rules::Projection>,
+}
+impl Summary {
+    fn local(p: &Step, size: usize) -> Result<Self> {
+        let mut cost = Cost::local(p, 0)?;
+        cost.bytes = size - HEADER;
+        let projection = match p {
+            Step::Project(j, map, _) => Some((*j, map.clone())),
+            _ => None,
+        };
+        Ok(Self { cost, projection })
+    }
+}
+
 impl Recipe {
-    pub(super) fn local(t: &TensorF2, cap: usize, p: &Step) -> Option<Self> {
-        Cost::local(p, 0).ok()?;
+    pub(super) fn prepare(t: &TensorF2, cap: usize, p: &Step) -> Option<(Self, Summary)> {
         let (bytes, _) = sudriter_cert::encode(t, cap, p).ok()?;
         // The SDT decoder enforces additional opcode-specific limits.
-        sudriter_cert::decode(t, cap, &bytes).ok()?;
-        Some(Self::Local(bytes))
+        let (decoded, size) = sudriter_cert::decode(t, cap, &bytes).ok()?;
+        Some((Self::Local(bytes), Summary::local(&decoded, size).ok()?))
+    }
+
+    pub(super) fn local(t: &TensorF2, cap: usize, p: &Step) -> Option<Self> {
+        Self::prepare(t, cap, p).map(|(recipe, _)| recipe)
     }
 }
 
 pub(super) struct ProofBudget {
-    // Cache the cost once per DAG node, but charge it on every incoming edge.
-    costs: HashMap<Id, Cost>,
     restricted: Cost,
+}
+impl ProofBudget {
+    fn charge(
+        &mut self,
+        e: Edge,
+        depth: usize,
+        transport: &geometry::Transport,
+        summary: &Summary,
+    ) -> Result<()> {
+        let (wrappers, bytes) = transport.prefix_cost();
+        ensure!(
+            depth + 1 + wrappers + summary.cost.depth <= MAX_DEPTH,
+            "proof depth limit"
+        );
+        self.restricted
+            .add(summary.cost, (wrappers, bytes + 1 + varint(e.x as usize)))
+    }
+
+    pub(super) fn bans(t: &TensorF2, inputs: Vec<(Edge, Summary)>) -> Vec<rules::Ban> {
+        let mut budget = Self::default();
+        let mut bans = Vec::with_capacity(inputs.len());
+        for (e, summary) in inputs {
+            let (_, transport) = geometry::child(t, e.axis, e.x);
+            if budget.charge(e, 2, &transport, &summary).is_err() {
+                break;
+            }
+            bans.push((
+                e.axis as u8,
+                e.x,
+                transport.leading_projection(summary.projection),
+            ));
+        }
+        bans
+    }
 }
 impl Default for ProofBudget {
     fn default() -> Self {
         // Restricted opcode and maximum encoded lengths for bans and trace.
         Self {
-            costs: HashMap::new(),
             restricted: Cost::root(1 + 3 + 4),
         }
     }
@@ -150,6 +206,8 @@ pub(super) struct Node {
     pub tensor: TensorF2,
     pub cap: usize,
     pub phase: Phase,
+    #[serde(skip)]
+    pub summary: OnceLock<Summary>,
     pub edges: Vec<Edge>,
     pub revision: u64,
     pub queued_at: Option<u64>,
@@ -160,6 +218,7 @@ impl Node {
             tensor,
             cap,
             phase: Phase::Fresh,
+            summary: OnceLock::new(),
             edges: vec![],
             revision: 0,
             queued_at: None,
@@ -347,37 +406,31 @@ impl Snapshot {
                 == width
     }
 
-    // Measure the entire expanded recipe before allocating any cover tree.
-    // These maps are temporary and belong to one immutable graph revision.
-    fn measure(&self, id: Id, depth: usize, budget: &mut ProofBudget) -> Result<Cost> {
+    // Cache one bounded descriptor per immutable refutation. Check depth
+    // on every use, even when a shared node was measured on a shorter path.
+    pub(super) fn summary(&self, id: Id, depth: usize) -> Result<&Summary> {
         ensure!(depth <= MAX_DEPTH, "proof depth limit");
-        if let Some(&cost) = budget.costs.get(&id) {
-            ensure!(depth + cost.depth <= MAX_DEPTH, "proof depth limit");
-            return Ok(cost);
-        }
         let node = &self.nodes[id];
-        let cost = match &node.phase {
-            Phase::Refuted(Recipe::Local(bytes)) => {
-                let (p, size) = sudriter_cert::decode(&node.tensor, node.cap, bytes)?;
-                let mut cost = Cost::local(&p, depth)?;
-                cost.bytes = size - HEADER;
-                cost
-            }
-            Phase::Refuted(Recipe::Cover(a, h)) => self.measure_cover(id, *a, *h, depth, budget)?,
-            _ => anyhow::bail!("open premise"),
-        };
-        budget.costs.insert(id, cost);
-        Ok(cost)
+        if node.summary.get().is_none() {
+            let summary = match &node.phase {
+                Phase::Refuted(Recipe::Local(bytes)) => {
+                    let (p, size) = sudriter_cert::decode(&node.tensor, node.cap, bytes)?;
+                    Summary::local(&p, size)?
+                }
+                Phase::Refuted(Recipe::Cover(a, h)) => Summary {
+                    cost: self.measure_cover(id, *a, *h, depth)?,
+                    projection: None,
+                },
+                _ => anyhow::bail!("open premise"),
+            };
+            let _ = node.summary.set(summary);
+        }
+        let summary = node.summary.get().unwrap();
+        ensure!(depth + summary.cost.depth <= MAX_DEPTH, "proof depth limit");
+        Ok(summary)
     }
 
-    fn measure_cover(
-        &self,
-        id: Id,
-        a: usize,
-        h: u32,
-        depth: usize,
-        budget: &mut ProofBudget,
-    ) -> Result<Cost> {
+    fn measure_cover(&self, id: Id, a: usize, h: u32, depth: usize) -> Result<Cost> {
         let node = &self.nodes[id];
         let width = 1usize << (node.tensor.dims[a] - 1);
         ensure!(width <= MAX_COVER_CHILDREN, "cover exceeds SDT child limit");
@@ -385,14 +438,14 @@ impl Snapshot {
         for x in directions(node.tensor.dims[a], h) {
             let e = node.edge(a, x).context("incomplete cover")?;
             let prefix = geometry::child(&node.tensor, a, x).1.prefix_cost();
-            let child = self.measure(e.to, depth + 1 + prefix.0, budget)?;
+            let child = self.summary(e.to, depth + 1 + prefix.0)?.cost;
             total.add(child, prefix)?;
         }
         Ok(total)
     }
 
     pub(super) fn cover_fits(&self, id: Id, a: usize, h: u32) -> bool {
-        let Ok(cost) = self.measure_cover(id, a, h, 0, &mut ProofBudget::default()) else {
+        let Ok(cost) = self.measure_cover(id, a, h, 0) else {
             return false;
         };
         // Near the transport limit, also check the zstd frame and checksum.
@@ -407,7 +460,7 @@ impl Snapshot {
     }
 
     pub(super) fn evidence(&self, id: Id) -> Result<Step> {
-        self.measure(id, 0, &mut ProofBudget::default())?;
+        self.summary(id, 0)?;
         self.expand(id)
     }
     pub(super) fn premise(
@@ -418,11 +471,7 @@ impl Snapshot {
         budget: &mut ProofBudget,
     ) -> Result<Step> {
         let (_, transport) = geometry::child(&self.nodes[id].tensor, e.axis, e.x);
-        let (wrappers, bytes) = transport.prefix_cost();
-        let child = self.measure(e.to, depth + 1 + wrappers, budget)?;
-        budget
-            .restricted
-            .add(child, (wrappers, bytes + 1 + varint(e.x as usize)))?;
+        budget.charge(e, depth, &transport, self.summary(e.to, 0)?)?;
         Ok(transport.proof(self.expand(e.to)?))
     }
 
@@ -538,7 +587,9 @@ impl Snapshot {
                     "invalid stored witness"
                 ),
                 Phase::Refuted(Recipe::Local(z)) => {
-                    sudriter_cert::verify_bytes(&node.tensor, node.cap, z)?;
+                    let (p, size) = sudriter_cert::verify_bytes(&node.tensor, node.cap, z)?;
+                    // Reuse the mandatory verification pass on resume.
+                    let _ = node.summary.set(Summary::local(&p, size)?);
                 }
                 Phase::Refuted(Recipe::Cover(a, h)) | Phase::Generate { axis: a, h, .. } => {
                     ensure!(
@@ -714,10 +765,11 @@ mod tests {
     #[test]
     fn preflight_counts_transport_and_every_shared_leaf_occurrence() {
         let g = shared_leaf(0);
-        let mut budget = ProofBudget::default();
-        let cost = g.measure(0, 0, &mut budget).unwrap();
-        assert_eq!(budget.costs.len(), 2);
+        let cost = g.summary(0, 0).unwrap().cost;
+        assert!(g.nodes.iter().all(|node| node.summary.get().is_some()));
         assert_eq!((cost.depth, cost.objects), (3, 7));
+        assert!(g.summary(0, MAX_DEPTH - cost.depth).is_ok());
+        assert!(g.summary(0, MAX_DEPTH - cost.depth + 1).is_err());
         let proof = g.evidence(0).unwrap();
         let (bytes, raw) = sudriter_cert::encode(&g.nodes[0].tensor, 1, &proof).unwrap();
         assert_eq!(HEADER + cost.bytes, raw);

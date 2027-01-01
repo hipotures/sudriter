@@ -24,18 +24,20 @@ pub(super) fn decide(
     for &(a, x, _) in bans {
         deny[a as usize].push(x)
     }
-    decide_in(s, b, &deny, rule, || bans.to_vec())
+    match decide_in(s, b, &deny) {
+        Open => Open,
+        Model(w) => Model(w),
+        Excluded(trace) => Excluded(match rule {
+            RuleId::Q4 => Step::Four(trace),
+            RuleId::RestrictedRQ => Step::Restricted(bans.to_vec(), trace),
+            _ => Step::Labels(trace),
+        }),
+    }
 }
 
 // Keep potentially large quotient proofs borrowed while trying other axes.
 // Materialize the proof tree only once a complete partition closes.
-pub(super) fn decide_in(
-    s: &NodeState,
-    b: &Budget,
-    deny: &[Vec<u32>; 2],
-    rule: RuleId,
-    evidence: impl FnOnce() -> Vec<(u8, u32, Step)>,
-) -> RuleOutcome {
+pub(super) fn decide_in(s: &NodeState, b: &Budget, deny: &[Vec<u32>; 2]) -> RuleOutcome<Vec<u8>> {
     let t = &s.tensor;
     if !fits(s) {
         return Open;
@@ -75,11 +77,7 @@ pub(super) fn decide_in(
                 };
             }
         }
-        Excluded(match rule {
-            RuleId::Q4 => Step::Four(trace),
-            RuleId::RestrictedRQ => Step::Restricted(evidence(), trace),
-            _ => Step::Labels(trace),
-        })
+        Excluded(trace)
     })
 }
 struct Search<'a> {

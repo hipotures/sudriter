@@ -79,9 +79,9 @@ pub enum Applicability {
     Skip,
     Run,
 }
-pub enum RuleOutcome {
+pub enum RuleOutcome<P = Step> {
     Open,
-    Excluded(Step),
+    Excluded(P),
     Model(Vec<Term>),
 }
 pub trait Rule: Sync {

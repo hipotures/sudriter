@@ -251,12 +251,63 @@ pub(crate) fn can_revisit(t: &TensorF2, cap: usize, axis: usize) -> bool {
         })
 }
 
-type Premise<'a> = (u8, u32, &'a Step);
+pub(crate) type Projection = (u8, Vec<u32>);
+pub(crate) type Ban = (u8, u32, Option<Projection>);
+
+/// A successful partition still needs the exact quotient proofs from the DAG.
+/// Keep this distinct from a Step so an unresolved ban cannot be certified.
+pub(crate) struct Restriction {
+    swap: usize,
+    projection: Option<Projection>,
+    directions: Vec<(u8, u32)>,
+    trace: Vec<u8>,
+}
+
+impl Restriction {
+    pub(crate) fn prove(
+        self,
+        mut premise: impl FnMut(u8, u32) -> anyhow::Result<Step>,
+    ) -> anyhow::Result<Step> {
+        let wrap = |p| {
+            if self.swap == 2 {
+                p
+            } else {
+                Step::Swap(self.swap as u8, Box::new(p))
+            }
+        };
+        let mut order = [0, 1, 2];
+        order.swap(self.swap, 2);
+        let mut proofs = Vec::with_capacity(self.directions.len());
+        for (axis, x) in self.directions {
+            let mut p = premise(axis, x)?;
+            if let Some((j, map)) = &self.projection {
+                let Step::Project(k, rows, child) = p else {
+                    anyhow::bail!("missing quotient projection")
+                };
+                anyhow::ensure!(
+                    *j == k && axis != k && *map == rows,
+                    "quotient projection mismatch"
+                );
+                p = *child;
+            }
+            proofs.push((order[axis as usize] as u8, x, wrap(p)));
+        }
+        let p = wrap(Step::Restricted(proofs, self.trace));
+        Ok(match self.projection {
+            Some((j, map)) => Step::Project(j, map, Box::new(p)),
+            None => p,
+        })
+    }
+}
 
 /// The class checker works on axes 0 and 1. Each unordered pair is
 /// reachable by one involution. A swap commutes with the quotient when
 /// the direction retains its bits and the axis index follows the swap.
-fn revisit_pairs(node: &NodeState, budget: &Budget, bans: &[Premise<'_>]) -> RuleOutcome {
+fn revisit_pairs(
+    node: &NodeState,
+    budget: &Budget,
+    bans: &[(u8, u32)],
+) -> RuleOutcome<Restriction> {
     for swap in [2, 0, 1] {
         if budget.expired() {
             break;
@@ -268,7 +319,7 @@ fn revisit_pairs(node: &NodeState, budget: &Budget, bans: &[Premise<'_>]) -> Rul
             continue;
         }
         let mut deny = [vec![], vec![]];
-        for &(axis, x, _) in bans {
+        for &(axis, x) in bans {
             let dest = order[axis as usize];
             if dest < 2 {
                 deny[dest].push(x);
@@ -290,30 +341,25 @@ fn revisit_pairs(node: &NodeState, budget: &Budget, bans: &[Premise<'_>]) -> Rul
             rotated = NodeState::new(node.tensor.permute(order), node.cap);
             &rotated
         };
-        let wrap = |p| {
-            if swap == 2 {
-                p
-            } else {
-                Step::Swap(swap as u8, Box::new(p))
-            }
-        };
         let result = measured(
             budget,
             RuleId::RestrictedRQ,
-            || {
-                labels_2a::decide_in(local, budget, &deny, RuleId::RestrictedRQ, || {
-                    bans.iter()
-                        .filter_map(|&(axis, x, p)| {
-                            let dest = order[axis as usize];
-                            (dest < 2).then(|| (dest as u8, x, wrap(p.clone())))
-                        })
-                        .collect()
-                })
-            },
+            || labels_2a::decide_in(local, budget, &deny),
             |p| matches!(p, Excluded(_)),
         );
         match result {
-            Excluded(p) => return Excluded(wrap(p)),
+            Excluded(trace) => {
+                return Excluded(Restriction {
+                    swap,
+                    projection: None,
+                    directions: bans
+                        .iter()
+                        .copied()
+                        .filter(|&(axis, _)| order[axis as usize] < 2)
+                        .collect(),
+                    trace,
+                });
+            }
             Model(mut terms) => {
                 for term in &mut terms {
                     term.swap(swap, 2);
@@ -329,13 +375,13 @@ fn revisit_pairs(node: &NodeState, budget: &Budget, bans: &[Premise<'_>]) -> Rul
 }
 
 /// Replay the exclusion-dependent part of the local fixpoint. Each ban
-/// carries a complete proof in this node's own quotient coordinates.
+/// describes a proved child direction in this node's quotient coordinates.
 pub(crate) fn revisit(
     node: &NodeState,
     budget: &Budget,
     events: EventMask,
-    bans: &[(u8, u32, Step)],
-) -> RuleOutcome {
+    bans: &[Ban],
+) -> RuleOutcome<Restriction> {
     if !events.has(EventMask::EXCLUSION_ADDED)
         || bans.is_empty()
         || node.cap == 0
@@ -345,12 +391,12 @@ pub(crate) fn revisit(
     }
     let raw: Vec<_> = bans
         .iter()
-        .filter_map(|(a, x, p)| {
+        .filter_map(|(a, x, _)| {
             node.tensor
                 .dims
                 .get(*a as usize)
                 .filter(|&&n| n > 1 && valid(*x, n))
-                .map(|_| (*a, *x, p))
+                .map(|_| (*a, *x))
         })
         .collect();
     let result = revisit_pairs(node, budget, &raw);
@@ -360,13 +406,16 @@ pub(crate) fn revisit(
     // P_j Q_i = Q_i P_j for distinct modes. Hoist only the *identical*
     // leading map from each collected premise. A ban on an unprojected
     // quotient alone would imply nothing about a projected quotient.
-    let mut groups = std::collections::BTreeMap::<(u8, &[u32]), Vec<Premise<'_>>>::new();
-    for &(axis, x, p) in &raw {
-        if let Step::Project(j, map, child) = p
-            && *j != axis
-            && node.tensor.dims[axis as usize] + map.len() <= 16
+    let mut groups = std::collections::BTreeMap::<(u8, &[u32]), Vec<(u8, u32)>>::new();
+    for (axis, x, projection) in bans {
+        if let Some((j, map)) = projection
+            && j != axis
+            && let Some(&n) = node.tensor.dims.get(*axis as usize)
+            && n > 1
+            && valid(*x, n)
+            && n + map.len() <= 16
         {
-            groups.entry((*j, map)).or_default().push((axis, x, child));
+            groups.entry((*j, map)).or_default().push((*axis, *x));
         }
     }
     for ((j, map), group) in groups {
@@ -390,8 +439,9 @@ pub(crate) fn revisit(
         let projected = NodeState::new(t, node.cap);
         // Projection only gives the implication needed for a lower bound.
         // A projected SAT model must never become a parent witness.
-        if let Excluded(p) = revisit_pairs(&projected, budget, &group) {
-            return Excluded(Step::Project(j, map.to_vec(), Box::new(p)));
+        if let Excluded(mut plan) = revisit_pairs(&projected, budget, &group) {
+            plan.projection = Some((j, map.to_vec()));
+            return Excluded(plan);
         }
     }
     Open
@@ -407,13 +457,36 @@ mod tests {
             let q = node.tensor.quotient(*axis as usize, *x);
             sudriter_cert::verify(&q, node.cap - 1, proof).unwrap();
         }
+        let summaries: Vec<_> = bans
+            .iter()
+            .map(|(a, x, p)| {
+                (
+                    *a,
+                    *x,
+                    match p {
+                        Step::Project(j, map, _) => Some((*j, map.clone())),
+                        _ => None,
+                    },
+                )
+            })
+            .collect();
         assert!(matches!(
-            revisit(node, &budget, EventMask::ROOT, bans),
+            revisit(node, &budget, EventMask::ROOT, &summaries),
             Open
         ));
-        let Excluded(p) = revisit(node, &budget, EventMask::EXCLUSION_ADDED, bans) else {
+        let Excluded(plan) = revisit(node, &budget, EventMask::EXCLUSION_ADDED, &summaries) else {
             panic!("missing restriction proof")
         };
+        let p = plan
+            .prove(|a, x| {
+                Ok(bans
+                    .iter()
+                    .find(|&&(axis, v, _)| axis == a && x == v)
+                    .unwrap()
+                    .2
+                    .clone())
+            })
+            .unwrap();
         let (bytes, _) = sudriter_cert::encode(&node.tensor, node.cap, &p).unwrap();
         sudriter_cert::verify_bytes(&node.tensor, node.cap, &bytes).unwrap();
         p
@@ -462,7 +535,7 @@ mod tests {
         assert!(matches!(xs[0].2, Step::Swap(0, _)));
         xs[0].2 = Step::Flat(0);
         assert!(sudriter_cert::verify(&node.tensor, node.cap, &p).is_err());
-        let same = Step::Project(2, vec![1], Box::new(Step::Flat(0)));
+        let same = Some((2, vec![1]));
         let budget = Budget::new(100_000, Duration::from_secs(5));
         assert!(matches!(
             revisit(&node, &budget, EventMask::EXCLUSION_ADDED, &[(2, 2, same)]),

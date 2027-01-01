@@ -248,6 +248,20 @@ impl Transport {
         (objects, bytes)
     }
 
+    /// Outermost opcode of proof(), without expanding the child. Even a
+    /// single swap hides any projection at the start of the local recipe.
+    pub(super) fn leading_projection(
+        &self,
+        inner: Option<rules::Projection>,
+    ) -> Option<rules::Projection> {
+        for (axis, basis) in self.sections.iter().enumerate() {
+            if !basis.is_empty() {
+                return Some((axis as u8, pivots(basis).collect()));
+            }
+        }
+        if self.order == 0 { inner } else { None }
+    }
+
     /// Turn a canonical child proof into a proof about the raw quotient.
     pub(super) fn proof(&self, mut p: Step) -> Step {
         for &a in ORDERS[self.order].1.iter().rev() {

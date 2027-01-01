@@ -216,7 +216,7 @@ enum Work {
         fresh: bool,
         excluded: [Vec<u32>; 3],
         blocked: [Vec<u32>; 3],
-        bans: Vec<(u8, u32, Step)>,
+        bans: Vec<(Edge, Summary)>,
     },
     Pressure {
         leaf: bool,
@@ -227,9 +227,24 @@ enum Work {
     },
     Lift(LiftJob),
 }
+enum Refutation {
+    Local(Option<(Recipe, Summary)>),
+    Restricted(rules::Restriction),
+}
+
+fn prepare(s: &NodeState, result: RuleOutcome) -> RuleOutcome<Refutation> {
+    match result {
+        RuleOutcome::Open => RuleOutcome::Open,
+        RuleOutcome::Model(w) => RuleOutcome::Model(w),
+        RuleOutcome::Excluded(p) => {
+            RuleOutcome::Excluded(Refutation::Local(Recipe::prepare(s.tensor(), s.cap(), &p)))
+        }
+    }
+}
+
 enum Update {
-    Local(u64, RuleOutcome, Option<(usize, u32)>, bool),
-    Pressure(RuleOutcome),
+    Local(u64, RuleOutcome<Refutation>, Option<(usize, u32)>, bool),
+    Pressure(RuleOutcome<Refutation>),
     Lift(LiftJob, lifting::Chunk),
 }
 struct Completion {
@@ -250,9 +265,17 @@ impl Work {
                 bans,
             } => {
                 let result = if fresh {
-                    rules::solve(&mut s, &b)
+                    let result = rules::solve(&mut s, &b);
+                    prepare(&s, result)
                 } else {
-                    rules::revisit(&s, &b, EventMask::EXCLUSION_ADDED, &bans)
+                    let bans = ProofBudget::bans(s.tensor(), bans);
+                    match rules::revisit(&s, &b, EventMask::EXCLUSION_ADDED, &bans) {
+                        RuleOutcome::Open => RuleOutcome::Open,
+                        RuleOutcome::Model(w) => RuleOutcome::Model(w),
+                        RuleOutcome::Excluded(plan) => {
+                            RuleOutcome::Excluded(Refutation::Restricted(plan))
+                        }
+                    }
                 };
                 let cover = if matches!(result, RuleOutcome::Open) && s.cap() > 0 {
                     geometry::choose_cover(s.tensor(), s.cap(), &excluded, &blocked)
@@ -271,7 +294,7 @@ impl Work {
                 } else {
                     RuleOutcome::Open
                 };
-                Update::Pressure(result)
+                Update::Pressure(prepare(&s, result))
             }
             Self::Trial { axis, xs } => {
                 let w = measured(
@@ -865,15 +888,14 @@ impl<'a> Scheduler<'a> {
             let eligible: [bool; 3] = std::array::from_fn(|axis| {
                 !excluded[axis].is_empty() && rules::can_revisit(&node.tensor, node.cap, axis)
             });
-            let mut fuel = ProofBudget::default();
             // The checker accepts at most 65535 exclusions per Restricted
             // node. A subset remains sound. Keep the full geometric masks.
             for &e in &node.edges {
                 if eligible[e.axis] && self.graph.nodes[e.to].refuted() {
-                    let Ok(p) = self.graph.premise(id, e, 2, &mut fuel) else {
+                    let Ok(summary) = self.graph.summary(e.to, 0) else {
                         break;
                     };
-                    bans.push((e.axis as u8, e.x, p));
+                    bans.push((e, summary.clone()));
                     if bans.len() == u16::MAX as usize {
                         break;
                     }
@@ -914,6 +936,44 @@ impl<'a> Scheduler<'a> {
         }
         Ok(())
     }
+    // A worker can finish after further children close. Replay exactly
+    // the directions it used, in order, never the parent's current masks.
+    fn refute(&mut self, id: Id, proof: Refutation, optional: bool) -> Result<()> {
+        let node = &self.graph.nodes[id];
+        let prepared = match proof {
+            Refutation::Local(prepared) => prepared,
+            Refutation::Restricted(plan) => {
+                let mut fuel = ProofBudget::default();
+                let p = plan.prove(|axis, x| {
+                    let e = node
+                        .edge(axis as usize, x)
+                        .context("missing restriction edge")?;
+                    self.graph.premise(id, e, 2, &mut fuel)
+                })?;
+                Recipe::prepare(&node.tensor, node.cap, &p)
+            }
+        };
+        let Some((recipe, summary)) = prepared else {
+            self.graph.metrics.proof_limits += 1;
+            if !optional {
+                self.graph.nodes[id].phase = Phase::Waiting;
+            }
+            return Ok(());
+        };
+        // An optional pressure result must not postpone a new revisit.
+        if optional
+            && let Recipe::Local(bytes) = &recipe
+            && !self.room(bytes.len())
+        {
+            return Ok(());
+        }
+        self.settle(id, Phase::Refuted(recipe));
+        if self.graph.nodes[id].refuted() {
+            let _ = self.graph.nodes[id].summary.set(summary);
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, c: Completion, exchange: &dyn Exchange, expired: bool) -> Result<()> {
         let id = c.id;
         self.graph.totals.include(&c.stats);
@@ -924,22 +984,10 @@ impl<'a> Scheduler<'a> {
                     return Ok(());
                 }
                 self.graph.metrics.expanded += 1;
-                let node = &self.graph.nodes[id];
                 match outcome {
                     RuleOutcome::Open => (),
                     RuleOutcome::Model(w) => self.candidate(id, w, Origin::Local)?,
-                    RuleOutcome::Excluded(p) => {
-                        let Some(Recipe::Local(bytes)) = Recipe::local(&node.tensor, node.cap, &p)
-                        else {
-                            self.graph.metrics.proof_limits += 1;
-                            return Ok(());
-                        };
-                        // A failed optional result must not postpone a new
-                        // revisit or replace an existing generator cursor.
-                        if self.room(bytes.len()) {
-                            self.settle(id, Phase::Refuted(Recipe::Local(bytes)));
-                        }
-                    }
+                    RuleOutcome::Excluded(p) => self.refute(id, p, true)?,
                 }
             }
             Update::Lift(mut job, chunk) => {
@@ -1003,14 +1051,7 @@ impl<'a> Scheduler<'a> {
                         }
                         self.schedule(id)
                     }
-                    RuleOutcome::Excluded(p) => {
-                        if let Some(recipe) = Recipe::local(&node.tensor, node.cap, &p) {
-                            self.settle(id, Phase::Refuted(recipe));
-                        } else {
-                            self.graph.metrics.proof_limits += 1;
-                            self.graph.nodes[id].phase = Phase::Waiting;
-                        }
-                    }
+                    RuleOutcome::Excluded(p) => self.refute(id, p, false)?,
                     RuleOutcome::Model(w) => self.candidate(id, w, Origin::Local)?,
                 }
             }
@@ -1215,12 +1256,24 @@ impl<'a> Scheduler<'a> {
                     }
                     continue;
                 }
-                let done = rx
-                    .recv()
-                    .context("frontier worker disconnected")?
-                    .map_err(|_| anyhow::anyhow!("frontier worker panicked"))?;
-                active -= 1;
-                self.finish(done, exchange, b.expired())?;
+                // Generating edges consumes admission turns without
+                // launching work. Keep feeding free lanes in that case.
+                let first = if active < workers && !expired && !self.ready.is_empty() {
+                    let Ok(done) = rx.try_recv() else { continue };
+                    done
+                } else {
+                    rx.recv().context("frontier worker disconnected")?
+                };
+                // Coalesce sibling notifications before launching a parent
+                // revisit. Preserve channel order and stop at a root decision.
+                for done in std::iter::once(first).chain(rx.try_iter()).take(active) {
+                    active -= 1;
+                    let done = done.map_err(|_| anyhow::anyhow!("frontier worker panicked"))?;
+                    self.finish(done, exchange, b.expired())?;
+                    if self.graph.nodes[0].closed() {
+                        break;
+                    }
+                }
             }
             Ok(())
         })
@@ -1582,8 +1635,66 @@ mod tests {
         };
         assert_eq!(excluded[2], [1]);
         assert_eq!(bans.len(), 1);
-        assert_eq!((bans[0].0, bans[0].1), (2, 1));
-        sudriter_cert::verify(&t.quotient(2, 1), 2, &bans[0].2).unwrap();
+        assert_eq!(bans[0].0, e);
+        let bans = ProofBudget::bans(&t, bans);
+        let proof = s
+            .graph
+            .premise(0, e, 2, &mut ProofBudget::default())
+            .unwrap();
+        sudriter_cert::verify(&t.quotient(2, 1), 2, &proof).unwrap();
+        assert_eq!(
+            bans[0].2,
+            match proof {
+                Step::Project(j, map, _) => Some((j, map)),
+                _ => None,
+            }
+        );
+    }
+
+    #[test]
+    fn restriction_replays_only_the_dispatched_directions_after_a_parent_wake() {
+        let mut t = TensorF2::zero([2; 3]);
+        for term in [[1, 1, 2], [1, 2, 1], [2, 1, 1]] {
+            t.add(term);
+        }
+        for axis in 0..3 {
+            let mut s = Scheduler::new(Snapshot::new(t.clone(), 2), 1 << 20, None);
+            let exclude = |s: &mut Scheduler<'_>, a, x| {
+                let id = s.connect(0, a, x).unwrap().to;
+                let child = &s.graph.nodes[id];
+                if !child.refuted() {
+                    let p = Step::Flat(1);
+                    sudriter_cert::verify(&child.tensor, 1, &p).unwrap();
+                    let prepared = Recipe::prepare(&child.tensor, 1, &p).unwrap();
+                    s.refute(id, Refutation::Local(Some(prepared)), false)
+                        .unwrap();
+                }
+                assert!(s.graph.nodes[id].summary.get().is_some());
+            };
+            exclude(&mut s, axis, 2);
+            exclude(&mut s, axis, 3);
+            let (id, work) = s.work(1, &Offline).unwrap().unwrap();
+            assert_eq!(id, 0);
+            let done = work.perform(
+                id,
+                NodeState::new(t.clone(), 2),
+                Budget::new(100_000, Duration::from_secs(5)),
+                &Offline,
+            );
+            // A sibling finishes before the coordinator consumes the result.
+            exclude(&mut s, (axis + 1) % 3, 2);
+            s.finish(done, &Offline, false).unwrap();
+            let p = s.graph.evidence(0).unwrap();
+            sudriter_cert::verify(&t, 2, &p).unwrap();
+            let inner = match &p {
+                Step::Swap(_, inner) => inner.as_ref(),
+                other => other,
+            };
+            let Step::Restricted(xs, _) = inner else {
+                panic!("expected restriction")
+            };
+            assert_eq!(xs.iter().map(|x| x.1).collect::<Vec<_>>(), [2, 3]);
+        }
     }
 
     #[test]
