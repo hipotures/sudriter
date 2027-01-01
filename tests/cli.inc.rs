@@ -20,7 +20,7 @@ pub fn run(dir: &Path, cmd: &[&str]) -> Value {
 }
 pub fn directory() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = root.join("runs").join(sudriter_telemetry::uid().unwrap());
+    let dir = root.join("target/cli-tests").join(sudriter_telemetry::uid().unwrap());
     fs::create_dir_all(&dir).unwrap();
     dir.canonicalize().unwrap()
 }

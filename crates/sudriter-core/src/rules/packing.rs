@@ -98,12 +98,16 @@ fn spectrum(t: &TensorF2, axis: usize, b: &Budget, count_low: bool) -> Option<Sp
 pub(crate) enum PackingKind {
     Puncture(u8),
     Pairs,
+    PuncturedCode,
+    MixedDistancePacking,
 }
 impl PackingKind {
     fn proof(self, axis: usize) -> Step {
         match self {
             Self::Puncture(k) => Step::Packing(axis as u8, k),
             Self::Pairs => Step::PairPacking(axis as u8),
+            Self::PuncturedCode => Step::PuncturedCode(axis as u8),
+            Self::MixedDistancePacking => Step::MixedDistancePacking(axis as u8),
         }
     }
 }
@@ -175,16 +179,16 @@ fn can_exclude(dims: [usize; 3], axis: usize, cap: usize) -> bool {
             && (first_room(n) + d - 3 > cap || (d >= 4 && pair_excludes(n, cap, 0)))
 }
 
-fn coding_leaf(t: &TensorF2, a: usize, r: usize, spec: &Spectrum) -> Option<Step> {
-    for (puncture, step) in [
-        (true, Step::PuncturedCode(a as u8)),
-        (false, Step::MixedDistancePacking(a as u8)),
+fn coding_leaf(t: &TensorF2, a: usize, r: usize, spec: &Spectrum) -> Option<PackingKind> {
+    for (puncture, kind) in [
+        (true, PackingKind::PuncturedCode),
+        (false, PackingKind::MixedDistancePacking),
     ] {
         if spec.distance >= (if puncture { 4 } else { 2 })
             && spec.counts.excludes(t, a, r, puncture)
         {
-            debug_assert!(sudriter_cert::verify(t, r, &step).is_ok());
-            return Some(step);
+            debug_assert!(sudriter_cert::verify(t, r, &kind.proof(a)).is_ok());
+            return Some(kind);
         }
     }
     None
@@ -223,7 +227,9 @@ impl Rule for Packing {
             let candidates = start..=s.cap.min(31);
             let pairs = max_d >= 4 && candidates.clone().any(|r| pair_excludes(n, r, 0));
             let coding = max_d >= 2
-                && (possible(n, s.cap, false) || (max_d >= 4 && possible(n, s.cap, true)));
+                && candidates
+                    .clone()
+                    .any(|r| possible(n, r, false) || (max_d >= 4 && possible(n, r, true)));
             if !coding && (max_d < 3 || (!pairs && m + max_d - 3 <= best.min(s.cap))) {
                 continue;
             }
@@ -243,6 +249,7 @@ impl Rule for Packing {
                 && spec.distance >= 4
                 && let Some(j) = joint_limit(&s.tensor, a, &spec.counts.four, &b)
                 && let Some(r) = candidates
+                    .clone()
                     .rev()
                     .find(|&r| r >= best && pair_excludes(n, r, j))
             {
@@ -252,13 +259,22 @@ impl Rule for Packing {
                 best = r + 1;
                 s.packing_hint = Some((best, a, PackingKind::Pairs));
             }
-            // All three leaf families share the measured Packing dispatch and
-            // the same complete Gray-code scan. Try only the requested cap.
-            if coding
-                && !b.expired()
-                && let Some(step) = coding_leaf(&s.tensor, a, s.cap, &spec)
-            {
-                return Excluded(step);
+            // Only the original root can publish a partial bound. Descendants
+            // use the same scan but only try their actual decision cap.
+            if coding {
+                for r in candidates.rev() {
+                    if b.expired() || (r < best && r != s.cap) {
+                        break;
+                    }
+                    if let Some(kind) = coding_leaf(&s.tensor, a, r, &spec) {
+                        if r == s.cap {
+                            return Excluded(kind.proof(a));
+                        }
+                        best = r + 1;
+                        s.packing_hint = Some((best, a, kind));
+                        break;
+                    }
+                }
             }
         }
         Open
@@ -275,7 +291,7 @@ impl NodeState {
         self.checked_capacity_lower()
     }
 }
-/// Check both old puncture bounds and the new pair bound on the original input.
+/// Replay all supported packing bounds on the original input.
 pub fn recheck(t: &TensorF2, lower: usize) -> bool {
     lower > 0
         && t.dims.iter().enumerate().any(|(axis, &n)| {
@@ -287,6 +303,12 @@ pub fn recheck(t: &TensorF2, lower: usize) -> bool {
                 && sudriter_cert::verify(t, lower - 1, &Step::Packing(axis as u8, k as u8)).is_ok())
                 || (pair_excludes(n, lower - 1, 0)
                     && sudriter_cert::verify(t, lower - 1, &Step::PairPacking(axis as u8)).is_ok())
+                || [
+                    PackingKind::PuncturedCode,
+                    PackingKind::MixedDistancePacking,
+                ]
+                .into_iter()
+                .any(|kind| sudriter_cert::verify(t, lower - 1, &kind.proof(axis)).is_ok())
         })
 }
 
@@ -330,12 +352,14 @@ mod tests {
         assert!(pair_excludes(16, 23, j));
         assert!(!pair_excludes(16, 24, j));
         assert!(recheck(&t, 22));
-        assert!(!recheck(&t, 25));
+        assert!(recheck(&t, 25));
+        assert!(recheck(&t, 26));
+        assert!(!recheck(&t, 27));
         let (dense, _, _) = generate::dense(t.clone(), 507).unwrap();
         for tensor in [t, dense.permute([2, 1, 0])] {
             let mut s = NodeState::new(tensor.clone(), 31);
             assert!(matches!(solve(&mut s, &b), Open));
-            assert_eq!(s.checked_root_lower(), Some(24));
+            assert_eq!(s.checked_root_lower(), Some(26));
             assert!(recheck(&tensor, 24));
             let mut node = NodeState::new(tensor.clone(), 23);
             let Excluded(proof) = solve(&mut node, &b) else {
@@ -413,7 +437,7 @@ mod tests {
         assert!(matches!(crate::rules::solve(&mut s, &b), Open));
         assert_eq!(b.stats.calls[RuleId::Packing as usize].load(Relaxed), 1);
         let lower = s.checked_root_lower().unwrap();
-        assert_eq!(lower, 25);
+        assert_eq!(lower, 26);
         assert!(recheck(&t, 24));
         let (bound, axis, k) = s.packing_hint.unwrap();
         assert_eq!((bound, axis), (lower, 2));
