@@ -3,6 +3,8 @@ pub use sudriter_cert::wide;
 pub use sudriter_cert::{Grid, Step, TensorF2, Term, directions, ones, parity, rank, valid};
 #[path = "bitops/mod.rs"]
 pub mod bitops;
+#[path = "coding.rs"]
+mod coding;
 #[path = "generate.rs"]
 pub mod generate;
 #[path = "rules.rs"]
@@ -39,8 +41,10 @@ pub enum RuleId {
     Multiplicity,
     TightCover,
     Packing,
+    PuncturedCode,
+    MixedDistancePacking,
 }
-pub const N: usize = 18;
+pub const N: usize = 20;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -60,6 +64,8 @@ pub const NAMES: [&str; N] = [
     "Multiplicity",
     "TightCover",
     "Packing",
+    "PuncturedCode",
+    "MixedDistancePacking",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);

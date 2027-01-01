@@ -136,6 +136,7 @@ impl RuleTotals {
         if rows.keys().any(|name| !NAMES.contains(&name.as_str()))
             || NAMES
                 .iter()
+                .take(RuleId::Packing as usize)
                 .any(|name| *name != "Packing" && !rows.contains_key(*name))
         {
             return None;

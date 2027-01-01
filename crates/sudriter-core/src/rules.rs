@@ -46,8 +46,12 @@ pub mod tight;
 pub mod tight_cover;
 #[path = "rules/weights_1c.rs"]
 pub mod weights_1c;
+#[path = "rules/punctured_code.rs"]
+pub mod punctured_code;
+#[path = "rules/mixed_distance_packing.rs"]
+pub mod mixed_distance_packing;
 
-const ROOTS: [&dyn Rule; 13] = [
+const ROOTS: [&dyn Rule; 15] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -61,6 +65,8 @@ const ROOTS: [&dyn Rule; 13] = [
     &quotient::Quotient,
     &restricted_rq::RestrictedRQ,
     &packing::Packing,
+    &punctured_code::PuncturedCode,
+    &mixed_distance_packing::MixedDistancePacking,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]

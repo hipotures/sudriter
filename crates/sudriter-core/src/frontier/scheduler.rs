@@ -1,5 +1,6 @@
 use super::{graph::*, *};
 use anyhow::Context;
+mod coding;
 mod reclaim;
 mod seeding;
 use std::{
@@ -1464,6 +1465,7 @@ impl<'a> Scheduler<'a> {
                 let calls = &b.stats.calls[RuleId::Packing as usize];
                 let before = calls.load(Relaxed);
                 let result = pool.install(|| refresh_packing(root, b));
+                let result = result.or_else(|| pool.install(|| coding::refresh(root, b)));
                 let ran = calls.load(Relaxed).saturating_sub(before);
                 if ran != 0 {
                     exchange.observe(start, Instant::now(), 0, ran);

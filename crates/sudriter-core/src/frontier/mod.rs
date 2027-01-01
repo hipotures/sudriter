@@ -10,6 +10,7 @@ pub use fibers::fiber_id;
 pub use orbit::feasible_orbit;
 mod lifting;
 mod scheduler;
+mod rule_slots;
 #[cfg(feature = "replay-fixtures")]
 pub mod testing;
 use crate::*;
@@ -121,8 +122,11 @@ impl Metrics {
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
 struct Totals {
+    #[serde(deserialize_with = "rule_slots::counts")]
     calls: [u64; N],
+    #[serde(deserialize_with = "rule_slots::counts")]
     cuts: [u64; N],
+    #[serde(deserialize_with = "rule_slots::counts")]
     ns: [u64; N],
 }
 impl Totals {
