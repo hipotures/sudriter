@@ -1,5 +1,6 @@
 /target/
 /.local/
+/sudriter-debug-*.json.zst
 /lean/.lake/
 *.sdt.zst
 /.a2/

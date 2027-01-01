@@ -21,6 +21,7 @@ serde.workspace = true
 sha2.workspace = true
 rayon.workspace = true
 clap = {version = "4.6", features = ["derive"]}
+zstd = "0.13"
 
 [[bin]]
 name = "sudriter"

@@ -607,6 +607,7 @@ dependencies = [
  "sudriter-sat",
  "sudriter-search",
  "sudriter-telemetry",
+ "zstd",
 ]
 
 [[package]]

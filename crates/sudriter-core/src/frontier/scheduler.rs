@@ -415,15 +415,20 @@ impl Work {
                 Update::Pressure(prepare(&s, result))
             }
             Self::Trial { axis, xs } => {
+                let ticket = debug_samples::lift(&s, &b, "trial");
                 let w = measured(
                     &b,
                     RuleId::Lift,
                     || projected_model(s.tensor(), s.cap(), axis, &xs, &b),
                     |_| false,
                 );
+                if let Some(t) = ticket {
+                    t.finish(&b, if w.is_some() { "Model" } else { "Open" });
+                }
                 Update::Pressure(w.map_or(RuleOutcome::Open, RuleOutcome::Model))
             }
             Self::Lift(job) => {
+                let ticket = debug_samples::lift(&s, &b, "lift");
                 let chunk = measured(
                     &b,
                     RuleId::Lift,
@@ -440,6 +445,9 @@ impl Work {
                     },
                     |_| false,
                 );
+                if let Some(t) = ticket {
+                    t.finish(&b, if chunk.model.is_some() { "Model" } else { "Open" });
+                }
                 Update::Lift(job, chunk)
             }
         };

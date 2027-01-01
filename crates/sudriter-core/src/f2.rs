@@ -5,6 +5,8 @@ pub use sudriter_cert::{Grid, Step, TensorF2, Term, directions, ones, parity, ra
 pub mod bitops;
 #[path = "coding.rs"]
 mod coding;
+#[path = "debug_samples.rs"]
+pub mod debug_samples;
 #[path = "generate.rs"]
 pub mod generate;
 #[path = "rules.rs"]
@@ -307,6 +309,13 @@ pub fn dispatch(rule: &dyn Rule, state: &mut NodeState, ev: EventMask, b: &Budge
     run_rule(rule, state, b)
 }
 fn run_rule(rule: &dyn Rule, state: &mut NodeState, b: &Budget) -> RuleOutcome {
+    if debug_samples::enabled() {
+        return debug_samples::observe(rule, state, b);
+    }
+    apply_rule(rule, state, b)
+}
+#[inline]
+fn apply_rule(rule: &dyn Rule, state: &mut NodeState, b: &Budget) -> RuleOutcome {
     measured(
         b,
         rule.id(),

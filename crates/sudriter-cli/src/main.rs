@@ -12,6 +12,7 @@ use sudriter_core::*;
 use sudriter_search::{Activity, ConstructiveBackend, Cpu, Decision, Disabled, Race};
 use sudriter_telemetry::{Control, atomic};
 use wide::check_entries;
+mod debug;
 mod live;
 mod metrics;
 mod resume;
@@ -38,6 +39,7 @@ Search options (rank and solve)
   --time-limit SEC  Total search time, including warmup (120 s by default).
   --warmup-secs SEC Defaults to 60 for rank, 0 for solve and resumed searches.
   --frontier-mib N  Limit the retained proof frontier (1024 MiB by default).
+  --debug[=FILE]    Save sampled CPU rule inputs at exit, including Ctrl+C.
 
 Resume an unfinished search (rank or solve only)
   sudriter rank input.json --resume
@@ -136,6 +138,9 @@ struct Options {
     /// Start from checked JSON triples or an indexed F2 scheme in hexadecimal.
     #[arg(long)]
     seed: Option<PathBuf>,
+    /// Sample CPU rule inputs in memory. Write one new .json.zst file at exit.
+    #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
+    debug: Option<Option<PathBuf>>,
     #[arg(long, default_value_t = 0)]
     plateau_secs: u64,
 }
@@ -310,6 +315,12 @@ impl Problem {
         b
     }
     fn stage(&self, phase: &'static str, target: Option<usize>, event: &str) -> Result<()> {
+        if self.opt.debug.is_some()
+            && phase == "BOUNDARY_RACE"
+            && let Some(cap) = target
+        {
+            debug_samples::set_target(&self.pool, cap);
+        }
         let mut l = self.lock();
         l.phase = phase;
         l.target = target;
@@ -670,7 +681,18 @@ fn main() -> Result<()> {
             .cert
             .clone()
             .unwrap_or_else(|| PathBuf::from("boundary.sdt.zst"));
-        for out in std::iter::once(&proof).chain(o.witness.iter()) {
+        let debug_path = o.debug.as_ref().and_then(Option::as_ref);
+        if let Some(path) = debug_path {
+            ensure!(
+                !path.try_exists()?,
+                "debug output already exists: {}",
+                path.display()
+            );
+        }
+        for out in std::iter::once(&proof)
+            .chain(o.witness.iter())
+            .chain(debug_path)
+        {
             let parent = out
                 .parent()
                 .filter(|x| !x.as_os_str().is_empty())
@@ -807,6 +829,7 @@ fn main() -> Result<()> {
         until,
     };
     p.control.tick(&p.lock().summary())?;
+    let debug = debug::Output::start(&p);
     let mut monitor_error = None;
     let mut result = std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -876,9 +899,17 @@ fn main() -> Result<()> {
             },
         };
     }
-    if let (Some(h), Ok(out)) = (&history, &mut result) {
-        self::pool(n, &p.cpus)?.install(|| h.finish(&mut p.lock(), p.opt.time_limit, out))?;
+    let checkpoint = if let (Some(h), Ok(out)) = (&history, &mut result) {
+        self::pool(n, &p.cpus).and_then(|pool| {
+            pool.install(|| h.finish(&mut p.lock(), p.opt.time_limit, out))
+        })
+    } else {
+        Ok(())
+    };
+    if let Some(debug) = debug {
+        debug.finish(&p, &mut result);
     }
+    checkpoint?;
     let stopped = p.control.finish(&p.lock().summary())?;
     p.lock().publish(
         if stopped {

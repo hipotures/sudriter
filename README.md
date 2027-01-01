@@ -102,6 +102,50 @@ for version 5 snapshots.
 * The first run always starts without `--resume`. A `--witness` file is a
   separate output. It does not replace a checkpoint.
 
+## Sampling rule inputs
+
+Add `--debug` to `rank`, `solve` or `bench` to collect a bounded sample of
+CPU rule calls. It also works on a continuation. For example, to sample five
+minutes of a saved search, keep its original thread and memory settings and run
+
+```sh
+sudriter rank input.json --resume --debug --time-limit 300 --threads 16 --frontier-mib 32768
+```
+
+The CLI prints a new `sudriter-debug-<experiment-id>.json.zst` path in the
+current directory. Use `--debug=FILE` for a specific unused path. Omit the
+flag on the next resume to disable sampling. Each archive covers just that
+invocation. It contains actual tensor coefficients and stays local.
+
+Workers retain at most 256 inputs per rule across the proof pool. Each worker
+samples its own share independently, so use the stream's `calls` count to
+weight comparisons across workers. The solver publishes the archive once
+after search, including on timeout and a graceful Ctrl+C. Wait for the
+saved-samples message before closing the terminal. A hard kill loses the
+in-memory samples. Checkpoints and certificates are independent of this file.
+
+Inspect one rule or extract a tensor in the solver's input format with
+
+```sh
+zstd -dc "$ARCHIVE" | jq '.streams[] | select(.rule == "Q4") | .samples[] |
+  [.wall_ns, .tensor.dims, .cap, .outcome, .elapsed_ns]'
+zstd -dc "$ARCHIVE" | jq 'first(.streams[] | select(.rule == "Q4") | .samples[]).tensor' > example.json
+```
+
+Each sample records the tensor in the coordinates seen by the rule, the
+budget's axis order, the current root target and the local cap. `wall_ns`
+is relative to this invocation's search clock. The pair `clock_utc` and
+`clock_ns` anchors that clock to UTC. The outcome is local to the rule.
+`past_deadline` and `cancelled` report conditions on return. An `Open`
+outcome can have several causes, including internal search limits.
+
+Sampling covers narrow tensor rule dispatches (including nested calls) and
+frontier lift tasks. Direct operations outside dispatch, such as a separate
+rank lower-bound probe, restricted revisits and wide tensor checks, can also
+contribute to dashboard counters. The samples omit auxiliary search state
+such as grids, banned directions and lift cursors. The archive is useful
+for exercising rules on real inputs but cannot resume a running computation.
+
 ## Optional CUDA walks
 
 The default build uses CPU walks and needs no GPU toolchain. To enable NVIDIA walks, use a CUDA 12 compatible driver and a GPU with compute capability 7.0 or later. Only the device code needs the pinned Rust nightly. The stable host embeds the resulting PTX.
