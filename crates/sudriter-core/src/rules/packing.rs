@@ -1,6 +1,7 @@
 use super::*;
 use rayon::prelude::*;
 use sudriter_cert::MAX_PAIR_PACKING_MASKS;
+use sudriter_cert::coding::{Census, possible};
 
 /// A contraction of rank d requires at least d active summands. Thus the
 /// binary activation words form a code of minimum distance at least d.
@@ -14,27 +15,32 @@ fn first_room(n: usize) -> usize {
 
 struct Spectrum {
     distance: usize,
-    four: Vec<u32>,
+    counts: Census,
 }
 
 impl Spectrum {
     fn empty() -> Self {
         Self {
             distance: usize::MAX,
-            four: Vec::new(),
+            counts: Census::default(),
         }
     }
 
     fn merge(mut self, other: Self) -> Self {
         self.distance = self.distance.min(other.distance);
+        self.counts.two.extend(other.counts.two);
+        self.counts.three.extend(other.counts.three);
+        self.counts.five += other.counts.five;
         // Keep one overflow sentinel. A truncated spectrum is never evidence.
-        let room = MAX_PAIR_PACKING_MASKS + 1 - self.four.len();
-        self.four.extend(other.four.into_iter().take(room));
+        let room = MAX_PAIR_PACKING_MASKS + 1 - self.counts.four.len();
+        self.counts
+            .four
+            .extend(other.counts.four.into_iter().take(room));
         self
     }
 }
 
-fn spectrum(t: &TensorF2, axis: usize, b: &Budget, pairs: bool) -> Option<Spectrum> {
+fn spectrum(t: &TensorF2, axis: usize, b: &Budget, count_low: bool) -> Option<Spectrum> {
     let n = t.dims[axis];
     let unit: Vec<_> = (0..n).map(|i| t.contraction(axis, 1 << i)).collect();
     let masks = 1usize << n;
@@ -56,12 +62,21 @@ fn spectrum(t: &TensorF2, axis: usize, b: &Budget, pairs: bool) -> Option<Spectr
                 }
             }
             let d = rank(rows.iter().copied());
-            if d < 3 {
+            if d < 2 || (d == 2 && !count_low) {
                 return None;
             }
             result.distance = result.distance.min(d);
-            if pairs && d == 4 && result.four.len() <= MAX_PAIR_PACKING_MASKS {
-                result.four.push((i ^ (i >> 1)) as u32);
+            if count_low {
+                let h = (i ^ (i >> 1)) as u32;
+                match d {
+                    2 => result.counts.two.push(h),
+                    3 => result.counts.three.push(h),
+                    4 if result.counts.four.len() <= MAX_PAIR_PACKING_MASKS => {
+                        result.counts.four.push(h)
+                    }
+                    5 => result.counts.five += 1,
+                    _ => {}
+                }
             }
         }
         Some(result)
@@ -154,9 +169,26 @@ fn pair_excludes(n: usize, r: usize, j: usize) -> bool {
 fn can_exclude(dims: [usize; 3], axis: usize, cap: usize) -> bool {
     let n = dims[axis];
     let d = dims[(axis + 1) % 3].min(dims[(axis + 2) % 3]);
-    n <= 16 && d >= 3 && (first_room(n) + d - 3 > cap || (d >= 4 && pair_excludes(n, cap, 0)))
+    (d >= 2 && (possible(n, cap, true) || possible(n, cap, false)))
+        || n <= 16
+            && d >= 3
+            && (first_room(n) + d - 3 > cap || (d >= 4 && pair_excludes(n, cap, 0)))
 }
 
+fn coding_leaf(t: &TensorF2, a: usize, r: usize, spec: &Spectrum) -> Option<Step> {
+    for (puncture, step) in [
+        (true, Step::PuncturedCode(a as u8)),
+        (false, Step::MixedDistancePacking(a as u8)),
+    ] {
+        if spec.distance >= (if puncture { 4 } else { 2 })
+            && spec.counts.excludes(t, a, r, puncture)
+        {
+            debug_assert!(sudriter_cert::verify(t, r, &step).is_ok());
+            return Some(step);
+        }
+    }
+    None
+}
 impl Rule for Packing {
     fn id(&self) -> RuleId {
         RuleId::Packing
@@ -164,7 +196,7 @@ impl Rule for Packing {
     fn probe(&self, s: &NodeState, e: EventMask) -> Applicability {
         let d = s.tensor.dims;
         app(e.has(EventMask::ROOT)
-            && (0..3).any(|a| d[a] <= 16 && d[(a + 1) % 3].min(d[(a + 2) % 3]) >= 3))
+            && (0..3).any(|a| d[a] <= 16 && d[(a + 1) % 3].min(d[(a + 2) % 3]) >= 2))
     }
     fn probe_with_budget(&self, s: &NodeState, e: EventMask, b: &Budget) -> Applicability {
         app(self.probe(s, e) == Applicability::Run
@@ -190,14 +222,16 @@ impl Rule for Packing {
             let start = if b.frontier { s.cap } else { best.min(s.cap) }.max(n);
             let candidates = start..=s.cap.min(31);
             let pairs = max_d >= 4 && candidates.clone().any(|r| pair_excludes(n, r, 0));
-            if max_d < 3 || (!pairs && m + max_d - 3 <= best.min(s.cap)) {
+            let coding = max_d >= 2
+                && (possible(n, s.cap, false) || (max_d >= 4 && possible(n, s.cap, true)));
+            if !coding && (max_d < 3 || (!pairs && m + max_d - 3 <= best.min(s.cap))) {
                 continue;
             }
-            let Some(spec) = spectrum(&s.tensor, a, &b, pairs) else {
+            let Some(spec) = spectrum(&s.tensor, a, &b, pairs || coding) else {
                 continue;
             };
-            let k = spec.distance - 3;
-            let bound = m + k;
+            let k = spec.distance.saturating_sub(3);
+            let bound = if spec.distance >= 3 { m + k } else { 0 };
             if bound > s.cap {
                 return Excluded(Step::Packing(a as u8, k.min(s.cap) as u8));
             }
@@ -207,7 +241,7 @@ impl Rule for Packing {
             }
             if pairs
                 && spec.distance >= 4
-                && let Some(j) = joint_limit(&s.tensor, a, &spec.four, &b)
+                && let Some(j) = joint_limit(&s.tensor, a, &spec.counts.four, &b)
                 && let Some(r) = candidates
                     .rev()
                     .find(|&r| r >= best && pair_excludes(n, r, j))
@@ -217,6 +251,14 @@ impl Rule for Packing {
                 }
                 best = r + 1;
                 s.packing_hint = Some((best, a, PackingKind::Pairs));
+            }
+            // All three leaf families share the measured Packing dispatch and
+            // the same complete Gray-code scan. Try only the requested cap.
+            if coding
+                && !b.expired()
+                && let Some(step) = coding_leaf(&s.tensor, a, s.cap, &spec)
+            {
+                return Excluded(step);
             }
         }
         Open
@@ -250,17 +292,39 @@ pub fn recheck(t: &TensorF2, lower: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coding_leaves_close_root_and_shallow_quotients() {
+        let t = generate::ss(4).unwrap();
+        let a = t.quotient(0, 2);
+        for (tensor, r, expected) in [
+            (t.clone(), 24, Step::PuncturedCode(2)),
+            (t, 25, Step::PuncturedCode(2)),
+            (a.clone(), 23, Step::MixedDistancePacking(2)),
+            (a.quotient(1, 1), 22, Step::MixedDistancePacking(2)),
+            (a.quotient(1, 2), 22, Step::MixedDistancePacking(2)),
+        ] {
+            let b = Budget::new(500_000, Duration::from_secs(8));
+            let mut s = NodeState::new(tensor.clone(), r);
+            let Excluded(p) = dispatch(&Packing, &mut s, EventMask::ROOT, &b) else {
+                panic!("open {:?} cap {r}", tensor.dims)
+            };
+            assert_eq!(p, expected);
+            let (bytes, _) = sudriter_cert::encode(&tensor, r, &p).unwrap();
+            sudriter_cert::verify_bytes(&tensor, r, &bytes).unwrap();
+            println!("{:?} cap {r} {p:?} {} bytes", tensor.dims, bytes.len());
+        }
+    }
     use super::*;
     #[test]
     fn pair_bound_survives_axis_swaps_and_invertible_basis_changes() {
         let t = generate::ss(4).unwrap();
         let b = Budget::new(500_000, Duration::from_secs(8));
         let spec = spectrum(&t, 2, &b, true).unwrap();
-        let j = joint_limit(&t, 2, &spec.four, &b).unwrap();
+        let j = joint_limit(&t, 2, &spec.counts.four, &b).unwrap();
         println!(
             "SS4 distance {}, rank-four masks {}, joint limit {j}",
             spec.distance,
-            spec.four.len()
+            spec.counts.four.len()
         );
         assert_eq!(spec.distance, 4);
         assert!(pair_excludes(16, 23, j));
@@ -290,14 +354,20 @@ mod tests {
         let b = Budget::new(1_000, Duration::from_secs(1));
         let partial = Spectrum {
             distance: 4,
-            four: vec![1; MAX_PAIR_PACKING_MASKS],
+            counts: Census {
+                four: vec![1; MAX_PAIR_PACKING_MASKS],
+                ..Default::default()
+            },
         };
         let merged = partial.merge(Spectrum {
             distance: 4,
-            four: vec![2, 3],
+            counts: Census {
+                four: vec![2, 3],
+                ..Default::default()
+            },
         });
-        assert_eq!(merged.four.len(), MAX_PAIR_PACKING_MASKS + 1);
-        assert!(joint_limit(&t, 2, &merged.four, &b).is_none());
+        assert_eq!(merged.counts.four.len(), MAX_PAIR_PACKING_MASKS + 1);
+        assert!(joint_limit(&t, 2, &merged.counts.four, &b).is_none());
         b.stop.store(true, Relaxed);
         assert!(spectrum(&t, 2, &b, true).is_none());
         assert!(joint_limit(&t, 2, &[1], &b).is_none());

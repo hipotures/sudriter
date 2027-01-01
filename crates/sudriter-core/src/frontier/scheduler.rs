@@ -2077,7 +2077,7 @@ mod tests {
     #[test]
     fn full_graph_without_dead_edges_parks_after_finite_offline_sweeps() {
         let t = crate::generate::ss(4).unwrap();
-        let mut g = Snapshot::new(t.clone(), 24);
+        let mut g = Snapshot::new(t.clone(), 26);
         g.nodes[0].phase = Phase::Generate {
             axis: 0,
             h: 1,
@@ -2098,7 +2098,7 @@ mod tests {
             assert_eq!(g.metrics.memory_pending, 1);
             assert_eq!(g.metrics.reclaim_streak, sweep);
             assert_eq!(g.metrics.reclaim_stalled, sweep == 3);
-            g.validate(&t, 24, limit).unwrap();
+            g.validate(&t, 26, limit).unwrap();
         }
     }
 
