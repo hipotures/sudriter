@@ -66,6 +66,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         ),
         RuleId::Multiplicity => format!("Needs a in 3…4 and target ≥ 2 · a={a}, target={cap}"),
         RuleId::Packing => format!("No eligible packing axis among {a}, {b}, {c}"),
+        RuleId::SharedProducts => format!(
+            "Direct probe skipped for {a}×{b}×{c} at target {cap}. Rank may check a lower cap separately."
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

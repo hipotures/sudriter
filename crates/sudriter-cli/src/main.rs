@@ -16,6 +16,7 @@ mod live;
 mod metrics;
 mod resume;
 mod seed;
+mod shared_products;
 use live::Live;
 #[derive(Parser)]
 #[command(
@@ -490,6 +491,9 @@ impl Problem {
             }
             let b = self.budget(self.until);
             self.lock().begin_budget(b.stats.clone());
+            if direct.is_none() {
+                self.shared_lower(r, &b);
+            }
             let race = Race {
                 pool: &self.pool,
                 backend,

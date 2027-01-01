@@ -142,6 +142,11 @@ impl<W: Write> Output<W> {
                 self.put(&[32, *a])?;
                 self.list(&w.pack()?)?;
             }
+            Step::SharedProducts(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[33, *a])?;
+                self.list(w.bytes())?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -377,6 +382,13 @@ impl<'a> Input<'a> {
                 ensure!(a < 3, "invalid axis");
                 let len = self.int(crate::integer_cuts::MAX_BYTES as u32)?;
                 Step::IntegerCuts(a, crate::integer_cuts::Witness::unpack(self.take(len as usize)?)?)
+            }
+            33 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::shared_products::MAX_BYTES as u32)?;
+                let proof = std::str::from_utf8(self.take(len as usize)?)?;
+                Step::SharedProducts(a, crate::shared_products::Witness::new(proof.to_owned())?)
             }
             16 => {
                 let a = self.byte()?;

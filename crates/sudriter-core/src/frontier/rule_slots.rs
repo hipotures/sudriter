@@ -1,116 +1,73 @@
-//! Only the JSON manifest contains positional rule arrays. Older manifests
-//! end immediately after Packing. Packed graph blocks contain no rule slots.
+//! Only the JSON manifest contains positional rule arrays. Packed graph
+//! blocks contain no rule slots. Serde's built-in arrays stop at 32.
 use super::{N, rules::RootAction};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeTuple};
 
 const LEGACY: usize = 18;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Slots<T> {
-    Current([T; N]),
-    ThirtyOne([T; 31]),
-    Thirty([T; 30]),
-    TwentyNine([T; 29]),
-    TwentyEight([T; 28]),
-    TwentySeven([T; 27]),
-    TwentySix([T; 26]),
-    TwentyFive([T; 25]),
-    TwentyFour([T; 24]),
-    TwentyThree([T; 23]),
-    TwentyTwo([T; 22]),
-    TwentyOne([T; 21]),
-    Twenty([T; 20]),
-    Legacy([T; LEGACY]),
+struct Slots<T>([T; N]);
+
+impl<T: Serialize> Serialize for Slots<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = s.serialize_tuple(N)?;
+        for value in &self.0 {
+            tuple.serialize_element(value)?;
+        }
+        tuple.end()
+    }
 }
 
-impl<T: Copy + Default> Slots<T> {
-    fn expand(self) -> [T; N] {
-        match self {
-            Self::Current(a) => a,
-            Self::ThirtyOne(old) => {
-                let mut a = [T::default(); N];
-                a[..31].copy_from_slice(&old);
-                a
+impl<'de, T: Deserialize<'de> + Default + Copy> Deserialize<'de> for Slots<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor<T>(bool, std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de> + Default + Copy> de::Visitor<'de> for Visitor<T> {
+            type Value = Slots<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "a supported rule inventory of at most {N} slots")
             }
-            Self::Thirty(old) => {
-                let mut a = [T::default(); N];
-                a[..30].copy_from_slice(&old);
-                a
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut slots = [T::default(); N];
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    let Some(value) = seq.next_element()? else {
+                        // Only the JSON manifest can be shorter. No 19-rule format existed.
+                        if self.0 && (i == LEGACY || (20..N).contains(&i)) {
+                            return Ok(Slots(slots));
+                        }
+                        return Err(de::Error::invalid_length(i, &self));
+                    };
+                    *slot = value;
+                }
+                if self.0 && seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(N + 1, &self));
+                }
+                Ok(Slots(slots))
             }
-            Self::TwentyNine(old) => {
-                let mut a = [T::default(); N];
-                a[..29].copy_from_slice(&old);
-                a
-            }
-            Self::TwentyEight(old) => {
-                let mut a = [T::default(); N];
-                a[..28].copy_from_slice(&old);
-                a
-            }
-            Self::TwentySeven(old) => {
-                let mut a = [T::default(); N];
-                a[..27].copy_from_slice(&old);
-                a
-            }
-            Self::TwentySix(old) => {
-                let mut a = [T::default(); N];
-                a[..26].copy_from_slice(&old);
-                a
-            }
-            Self::TwentyFive(old) => {
-                let mut a = [T::default(); N];
-                a[..25].copy_from_slice(&old);
-                a
-            }
-            Self::TwentyFour(old) => {
-                let mut a = [T::default(); N];
-                a[..24].copy_from_slice(&old);
-                a
-            }
-            Self::TwentyThree(old) => {
-                let mut a = [T::default(); N];
-                a[..23].copy_from_slice(&old);
-                a
-            }
-            Self::TwentyTwo(old) => {
-                let mut a = [T::default(); N];
-                a[..22].copy_from_slice(&old);
-                a
-            }
-            Self::TwentyOne(old) => {
-                let mut a = [T::default(); N];
-                a[..21].copy_from_slice(&old);
-                a
-            }
-            Self::Twenty(old) => {
-                let mut a = [T::default(); N];
-                a[..20].copy_from_slice(&old);
-                a
-            }
-            Self::Legacy(old) => {
-                let mut a = [T::default(); N];
-                a[..LEGACY].copy_from_slice(&old);
-                a
-            }
+        }
+        let visitor = Visitor(d.is_human_readable(), std::marker::PhantomData);
+        if d.is_human_readable() {
+            d.deserialize_seq(visitor)
+        } else {
+            d.deserialize_tuple(N, visitor)
         }
     }
 }
 
+pub(super) fn save_counts<S: Serializer>(counts: &[u64; N], s: S) -> Result<S::Ok, S::Error> {
+    Slots(*counts).serialize(s)
+}
+
 pub(super) fn counts<'de, D: Deserializer<'de>>(d: D) -> Result<[u64; N], D::Error> {
-    if !d.is_human_readable() {
-        return Deserialize::deserialize(d);
-    }
-    Slots::deserialize(d).map(Slots::expand)
+    Slots::deserialize(d).map(|a| a.0)
 }
 
 type Pass = ([usize; 3], [Option<RootAction>; N]);
+pub(super) fn save_pass<S: Serializer>(pass: &Option<Pass>, s: S) -> Result<S::Ok, S::Error> {
+    pass.map(|(dims, slots)| (dims, Slots(slots))).serialize(s)
+}
+
 pub(super) fn pass<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Pass>, D::Error> {
-    if !d.is_human_readable() {
-        return Deserialize::deserialize(d);
-    }
     let saved = Option::<([usize; 3], Slots<Option<RootAction>>)>::deserialize(d)?;
-    Ok(saved.map(|(dims, slots)| (dims, slots.expand())))
+    Ok(saved.map(|(dims, slots)| (dims, slots.0)))
 }
 
 #[cfg(test)]

@@ -76,8 +76,10 @@ pub mod disjoint_support;
 pub mod weight_distribution;
 #[path = "rules/integer_cuts.rs"]
 pub mod integer_cuts;
+#[path = "rules/shared_products.rs"]
+pub mod shared_products;
 
-const ROOTS: [&dyn Rule; 27] = [
+const ROOTS: [&dyn Rule; 28] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -105,6 +107,7 @@ const ROOTS: [&dyn Rule; 27] = [
     &disjoint_support::DisjointSupport,
     &weight_distribution::WeightDistribution,
     &integer_cuts::IntegerCuts,
+    &shared_products::SharedProducts,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -127,7 +130,7 @@ impl RootPass {
         Self {
             dims,
             cap,
-            actions: Default::default(),
+            actions: std::array::from_fn(|_| Default::default()),
         }
     }
     fn record(&self, id: RuleId, action: RootAction) {

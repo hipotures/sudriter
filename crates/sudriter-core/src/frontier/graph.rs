@@ -441,7 +441,7 @@ pub struct Snapshot {
     pub(super) sequence: u64,
     pub(super) turn: u64,
     pub(super) totals: Totals,
-    #[serde(default, deserialize_with = "rule_slots::pass")]
+    #[serde(default, serialize_with = "rule_slots::save_pass", deserialize_with = "rule_slots::pass")]
     pub(super) root_pass: Option<([usize; 3], [Option<rules::RootAction>; N])>,
 }
 

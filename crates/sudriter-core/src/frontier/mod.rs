@@ -120,14 +120,19 @@ impl Metrics {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Totals {
-    #[serde(deserialize_with = "rule_slots::counts")]
+    #[serde(serialize_with = "rule_slots::save_counts", deserialize_with = "rule_slots::counts")]
     calls: [u64; N],
-    #[serde(deserialize_with = "rule_slots::counts")]
+    #[serde(serialize_with = "rule_slots::save_counts", deserialize_with = "rule_slots::counts")]
     cuts: [u64; N],
-    #[serde(deserialize_with = "rule_slots::counts")]
+    #[serde(serialize_with = "rule_slots::save_counts", deserialize_with = "rule_slots::counts")]
     ns: [u64; N],
+}
+impl Default for Totals {
+    fn default() -> Self {
+        Self { calls: [0; N], cuts: [0; N], ns: [0; N] }
+    }
 }
 impl Totals {
     fn include(&mut self, c: &Counters) {

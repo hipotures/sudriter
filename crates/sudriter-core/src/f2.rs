@@ -55,8 +55,9 @@ pub enum RuleId {
     DisjointSupport,
     WeightDistribution,
     IntegerCuts,
+    SharedProducts,
 }
-pub const N: usize = 32;
+pub const N: usize = 33;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -90,6 +91,7 @@ pub const NAMES: [&str; N] = [
     "DisjointSupport",
     "WeightDistribution",
     "IntegerCuts",
+    "SharedProducts",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);
@@ -128,7 +130,6 @@ pub trait Rule: Sync {
     }
     fn apply(&self, state: &mut NodeState, budget: Budget) -> RuleOutcome;
 }
-#[derive(Default)]
 pub struct Counters {
     pub timeline: std::sync::OnceLock<RuleTimeline>,
     pub reduction_open: std::sync::OnceLock<Instant>,
@@ -144,6 +145,25 @@ pub struct Counters {
     pub planned: AtomicU64,
     pub cell_rules: [AtomicU64; N],
     pub masks: [AtomicU64; 3],
+}
+impl Default for Counters {
+    fn default() -> Self {
+        Self {
+            timeline: Default::default(),
+            reduction_open: Default::default(),
+            root_pass: Default::default(),
+            root_lower: AtomicU64::new(0),
+            calls: [const { AtomicU64::new(0) }; N],
+            wins: [const { AtomicU64::new(0) }; N],
+            ns: [const { AtomicU64::new(0) }; N],
+            visited: AtomicU64::new(0),
+            cells: AtomicU64::new(0),
+            excluded: AtomicU64::new(0),
+            planned: AtomicU64::new(0),
+            cell_rules: [const { AtomicU64::new(0) }; N],
+            masks: Default::default(),
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Budget {

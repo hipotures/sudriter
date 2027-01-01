@@ -86,6 +86,8 @@ struct Checkpoint {
     visualis: bool,
     model: Vec<wide::Term>,
     lower: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_bound: Option<shared_products::Bound>,
     totals: Totals,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frontier: Option<frontier::Snapshot>,
@@ -163,6 +165,10 @@ impl<'de> de::Visitor<'de> for Preview<'_> {
                 if key == "model" {
                     if bytes > self.model_bytes + BUFFER as u64 {
                         return Err(de::Error::custom("oversized checkpoint model"));
+                    }
+                } else if key == "shared_bound" {
+                    if bytes > shared_products::JSON_LIMIT + BUFFER as u64 {
+                        return Err(de::Error::custom("oversized shared products proof"));
                     }
                 } else {
                     metadata += bytes;
@@ -272,6 +278,9 @@ fn check_bounds(t: &wide::Tensor, meta: &Value, saved: &Checkpoint) -> Result<()
     validate_witness(t, meta, &saved.model).context("invalid checkpoint decomposition")?;
     let lower = saved.lower;
     ensure!(lower <= saved.model.len(), "inconsistent checkpoint bounds");
+    if let Some(bound) = &saved.shared_bound {
+        return bound.replay(t, lower);
+    }
     // Rebuild each possible source of a root lower bound independently.
     if lower > t.ranks().into_iter().max().unwrap() {
         let checked = if let Some(t) = t.narrow() {
@@ -530,6 +539,7 @@ impl History {
             return Ok(());
         };
         live.lower = live.lower.max(parent.lower);
+        live.shared_bound = parent.shared_bound.clone();
         live.upper = Some(parent.model.len());
         let a = Activity::with_walk_salt(u64::from_str_radix(&live.id[..16], 16)?);
         // Accumulate only work counters. Rates and GPU activation are local.
@@ -600,6 +610,7 @@ impl History {
                 visualis: live.view.is_some(),
                 model,
                 lower: live.current_lower(),
+                shared_bound: live.shared_bound.clone().filter(|w| w.lower == live.current_lower()),
                 totals,
                 frontier: a.frontier.take_snapshot(),
             };
@@ -685,6 +696,7 @@ mod tests {
             session: json!({"id":"session"}),
             visualis: false,
             model: vec![[u128::MAX; 3]; 1024],
+            shared_bound: None,
             lower: 0,
             totals: Totals {
                 budget_s: 1,
