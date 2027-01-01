@@ -4,6 +4,8 @@ pub use field::*;
 mod tensor;
 pub use tensor::*;
 pub mod classes;
+mod pair_packing;
+pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;
 pub mod wide;
 pub use proof::*;

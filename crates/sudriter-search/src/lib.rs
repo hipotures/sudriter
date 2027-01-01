@@ -573,21 +573,29 @@ mod tests {
 
     #[test]
     fn one_lane_continues_from_a_partial_model_after_open() -> Result<()> {
+        // Every nonzero slice in the three-dimensional support has rank
+        // two. Even the best basis of slices therefore needs six terms,
+        // so the bounded pressure pass cannot preempt the partial walk.
+        const MODEL: [Term; 4] = [[1; 3], [2; 3], [4; 3], [7; 3]];
         struct Partial(AtomicU64);
         impl ConstructiveBackend for Partial {
             fn search(&self, req: Request<'_>) -> Result<Option<Vec<Term>>> {
+                let partial = [MODEL[0], MODEL[1], MODEL[2], [7, 1, 7], [7, 6, 7]];
                 match self.0.fetch_add(1, Relaxed) {
                     0 => Ok(None), // yield the short first slice to the proof pass
-                    1 => Ok(Some(vec![[1, 1, 1], [1, 6, 1]])),
+                    1 => Ok(Some(partial.to_vec())),
                     _ => {
-                        assert_eq!(req.seed.unwrap().len(), 2);
-                        Ok(Some(vec![[1, 7, 1]]))
+                        assert_eq!(req.seed, Some(partial.as_slice()));
+                        Ok(Some(MODEL.to_vec()))
                     }
                 }
             }
         }
         let mut t = TensorF2::zero([12; 3]);
-        t.add([1, 7, 1]);
+        for term in MODEL {
+            t.add(term);
+        }
+        assert!(t.terms().len() > MODEL.len() + 1);
         let backend = Partial(AtomicU64::new(0));
         let race = Race {
             pool: &rayon::ThreadPoolBuilder::new().num_threads(1).build()?,
@@ -596,11 +604,43 @@ mod tests {
             budget: Budget::new(1024, Duration::from_secs(3)),
             activity: &Activity::default(),
         };
-        let RuleOutcome::Model(w) = race.run(&t, 1, Some(&t.terms()))? else {
+        frontier::testing::limit_to_root(&race.activity.frontier, &t, MODEL.len());
+        let RuleOutcome::Model(w) = race.run(&t, MODEL.len(), Some(&t.terms()))? else {
             panic!("a partial model ended the one-lane search");
         };
         assert!(check_entries(&t, &w));
+        assert!(race.activity.frontier.metrics().limited > 0);
         assert_eq!(backend.0.load(Relaxed), 3);
+        assert_eq!(race.activity.best_model(), Some(w));
+        Ok(())
+    }
+
+    #[test]
+    fn wide_cover_solves_a_one_lane_boundary_before_fallback() -> Result<()> {
+        struct YieldOnce(AtomicU64);
+        impl ConstructiveBackend for YieldOnce {
+            fn search(&self, _: Request<'_>) -> Result<Option<Vec<Term>>> {
+                assert_eq!(self.0.fetch_add(1, Relaxed), 0);
+                Ok(None)
+            }
+        }
+        let mut t = TensorF2::zero([12; 3]);
+        t.add([1, 7, 1]);
+        let backend = YieldOnce(AtomicU64::new(0));
+        let race = Race {
+            pool: &rayon::ThreadPoolBuilder::new().num_threads(1).build()?,
+            backend: &backend,
+            workers: 0,
+            budget: Budget::new(1024, Duration::from_secs(3)),
+            activity: &Activity::default(),
+        };
+        let RuleOutcome::Model(w) = race.run(&t, 1, Some(&t.terms()))? else {
+            panic!("wide cover did not lift a witness");
+        };
+        assert_eq!(w.len(), 1);
+        assert!(check_entries(&t, &w));
+        assert_eq!(backend.0.load(Relaxed), 1);
+        assert!(race.activity.frontier.metrics().max_depth >= 1);
         assert_eq!(race.activity.best_model(), Some(w));
         Ok(())
     }

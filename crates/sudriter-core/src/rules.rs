@@ -157,7 +157,7 @@ pub fn solve(s: &mut NodeState, b: &Budget) -> RuleOutcome {
             pass.record(rule.id(), RootAction::CoveredByQ4);
             continue;
         }
-        if rule.probe(s, EventMask::ROOT) == Applicability::Skip {
+        if rule.probe_with_budget(s, EventMask::ROOT, b) == Applicability::Skip {
             pass.record(rule.id(), RootAction::Filtered);
             continue;
         }
@@ -236,6 +236,98 @@ impl RootPass {
     }
 }
 
+/// A packed restriction keeps the banned axis unchanged. Its partner can
+/// be shorter if the quotient proof starts with a checked projection.
+pub(crate) fn can_revisit(t: &TensorF2, cap: usize, axis: usize) -> bool {
+    let Some(&n) = t.dims.get(axis) else {
+        return false;
+    };
+    cap > 0
+        && cap < t.bits.len()
+        && (2..16).contains(&n)
+        && t.dims.iter().enumerate().any(|(i, &m)| {
+            let partner = m.min(16 - n);
+            i != axis && n * partner > cap && (n - 1) * partner > cap - 1
+        })
+}
+
+type Premise<'a> = (u8, u32, &'a Step);
+
+/// The class checker works on axes 0 and 1. Each unordered pair is
+/// reachable by one involution. A swap commutes with the quotient when
+/// the direction retains its bits and the axis index follows the swap.
+fn revisit_pairs(node: &NodeState, budget: &Budget, bans: &[Premise<'_>]) -> RuleOutcome {
+    for swap in [2, 0, 1] {
+        if budget.expired() {
+            break;
+        }
+        let mut order = [0, 1, 2];
+        order.swap(swap, 2);
+        let [a, b, c] = order.map(|i| node.tensor.dims[i]);
+        if a + b > 16 || a * b <= node.cap {
+            continue;
+        }
+        let mut deny = [vec![], vec![]];
+        for &(axis, x, _) in bans {
+            let dest = order[axis as usize];
+            if dest < 2 {
+                deny[dest].push(x);
+            }
+        }
+        if deny.iter().all(Vec::is_empty) {
+            continue;
+        }
+        // Fewer than half the directions removed leaves a spanning set
+        // on each factor. Its outer products still span the whole ambient
+        // space, so the five-generator trace cannot handle a larger gap.
+        if node.cap > c + 5 && deny[0].len() < 1 << (a - 1) && deny[1].len() < 1 << (b - 1) {
+            continue;
+        }
+        let rotated;
+        let local = if swap == 2 {
+            node
+        } else {
+            rotated = NodeState::new(node.tensor.permute(order), node.cap);
+            &rotated
+        };
+        let wrap = |p| {
+            if swap == 2 {
+                p
+            } else {
+                Step::Swap(swap as u8, Box::new(p))
+            }
+        };
+        let result = measured(
+            budget,
+            RuleId::RestrictedRQ,
+            || {
+                labels_2a::decide_in(local, budget, &deny, RuleId::RestrictedRQ, || {
+                    bans.iter()
+                        .filter_map(|&(axis, x, p)| {
+                            let dest = order[axis as usize];
+                            (dest < 2).then(|| (dest as u8, x, wrap(p.clone())))
+                        })
+                        .collect()
+                })
+            },
+            |p| matches!(p, Excluded(_)),
+        );
+        match result {
+            Excluded(p) => return Excluded(wrap(p)),
+            Model(mut terms) => {
+                for term in &mut terms {
+                    term.swap(swap, 2);
+                }
+                if terms.len() <= node.cap && node.tensor.verified(&terms) {
+                    return Model(terms);
+                }
+            }
+            Open => {}
+        }
+    }
+    Open
+}
+
 /// Replay the exclusion-dependent part of the local fixpoint. Each ban
 /// carries a complete proof in this node's own quotient coordinates.
 pub(crate) fn revisit(
@@ -246,16 +338,135 @@ pub(crate) fn revisit(
 ) -> RuleOutcome {
     if !events.has(EventMask::EXCLUSION_ADDED)
         || bans.is_empty()
-        || !fits(node)
         || node.cap == 0
         || budget.expired()
     {
         return Open;
     }
-    measured(
-        budget,
-        RuleId::RestrictedRQ,
-        || labels_2a::decide(node, budget, bans, RuleId::RestrictedRQ),
-        |p| matches!(p, Excluded(_)),
-    )
+    let raw: Vec<_> = bans
+        .iter()
+        .filter_map(|(a, x, p)| {
+            node.tensor
+                .dims
+                .get(*a as usize)
+                .filter(|&&n| n > 1 && valid(*x, n))
+                .map(|_| (*a, *x, p))
+        })
+        .collect();
+    let result = revisit_pairs(node, budget, &raw);
+    if !matches!(result, Open) || budget.expired() {
+        return result;
+    }
+    // P_j Q_i = Q_i P_j for distinct modes. Hoist only the *identical*
+    // leading map from each collected premise. A ban on an unprojected
+    // quotient alone would imply nothing about a projected quotient.
+    let mut groups = std::collections::BTreeMap::<(u8, &[u32]), Vec<Premise<'_>>>::new();
+    for &(axis, x, p) in &raw {
+        if let Step::Project(j, map, child) = p
+            && *j != axis
+            && node.tensor.dims[axis as usize] + map.len() <= 16
+        {
+            groups.entry((*j, map)).or_default().push((axis, x, child));
+        }
+    }
+    for ((j, map), group) in groups {
+        if budget.expired() {
+            return Open;
+        }
+        let Some(&n) = node.tensor.dims.get(j as usize) else {
+            continue;
+        };
+        if map.is_empty()
+            || map.len() >= n
+            || map.iter().any(|&v| !valid(v, n))
+            || rank(map.iter().copied()) != map.len()
+        {
+            continue;
+        }
+        let t = node.tensor.map(j as usize, map);
+        if node.cap >= t.bits.len() {
+            continue;
+        }
+        let projected = NodeState::new(t, node.cap);
+        // Projection only gives the implication needed for a lower bound.
+        // A projected SAT model must never become a parent witness.
+        if let Excluded(p) = revisit_pairs(&projected, budget, &group) {
+            return Excluded(Step::Project(j, map.to_vec(), Box::new(p)));
+        }
+    }
+    Open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replay(node: &NodeState, bans: &[(u8, u32, Step)]) -> Step {
+        let budget = Budget::new(100_000, Duration::from_secs(5));
+        for (axis, x, proof) in bans {
+            let q = node.tensor.quotient(*axis as usize, *x);
+            sudriter_cert::verify(&q, node.cap - 1, proof).unwrap();
+        }
+        assert!(matches!(
+            revisit(node, &budget, EventMask::ROOT, bans),
+            Open
+        ));
+        let Excluded(p) = revisit(node, &budget, EventMask::EXCLUSION_ADDED, bans) else {
+            panic!("missing restriction proof")
+        };
+        let (bytes, _) = sudriter_cert::encode(&node.tensor, node.cap, &p).unwrap();
+        sudriter_cert::verify_bytes(&node.tensor, node.cap, &bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn each_mode_replays_exclusions_in_the_original_basis() {
+        let mut t = TensorF2::zero([2; 3]);
+        for term in [[1, 1, 2], [1, 2, 1], [2, 1, 1]] {
+            t.add(term);
+        }
+        let node = NodeState::new(t, 2);
+        for a in 0..3 {
+            assert!(can_revisit(&node.tensor, 2, a));
+            let proof = Step::Flat(u8::from(a == 0));
+            let bans = [(a as u8, 2, proof.clone()), (a as u8, 3, proof)];
+            assert_eq!(replay(&node, &bans).name(), "RQ");
+        }
+    }
+
+    #[test]
+    fn a_wide_revisit_hoists_only_a_commuting_projection() {
+        // No pair fits the original packed table. Projecting the second
+        // mode leaves the third-mode quotient direction unchanged.
+        let mut t = TensorF2::zero([9; 3]);
+        for term in [[1, 1, 1], [2, 2, 1], [4, 4, 2]] {
+            t.add(term);
+        }
+        let node = NodeState::new(t, 2);
+        assert!(!fits(&node));
+        assert!(can_revisit(&node.tensor, 2, 2));
+        let premise = Step::Project(1, vec![1, 2, 4], Box::new(Step::Flat(0)));
+        let mut p = replay(&node, &[(2, 2, premise)]);
+        let Step::Project(1, _, outer) = &mut p else {
+            panic!("missing projection")
+        };
+        let Step::Swap(0, inner) = outer.as_mut() else {
+            panic!("missing parent swap")
+        };
+        let Step::Restricted(xs, _) = inner.as_mut() else {
+            panic!("missing restrictions")
+        };
+        assert_eq!((xs[0].0, xs[0].1), (0, 2));
+        // Without the inverse swap the first axis has rank one, so
+        // Flat(0) cannot certify the quotient at cap one.
+        assert!(matches!(xs[0].2, Step::Swap(0, _)));
+        xs[0].2 = Step::Flat(0);
+        assert!(sudriter_cert::verify(&node.tensor, node.cap, &p).is_err());
+        let same = Step::Project(2, vec![1], Box::new(Step::Flat(0)));
+        let budget = Budget::new(100_000, Duration::from_secs(5));
+        assert!(matches!(
+            revisit(&node, &budget, EventMask::EXCLUSION_ADDED, &[(2, 2, same)]),
+            Open
+        ));
+    }
 }

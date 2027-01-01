@@ -87,6 +87,15 @@ pub enum RuleOutcome {
 pub trait Rule: Sync {
     fn id(&self) -> RuleId;
     fn probe(&self, state: &NodeState, events: EventMask) -> Applicability;
+    /// Scheduling may defer an applicable rule without deriving a bound.
+    fn probe_with_budget(
+        &self,
+        state: &NodeState,
+        events: EventMask,
+        _budget: &Budget,
+    ) -> Applicability {
+        self.probe(state, events)
+    }
     fn apply(&self, state: &mut NodeState, budget: Budget) -> RuleOutcome;
 }
 #[derive(Default)]
@@ -113,6 +122,8 @@ pub struct Budget {
     pub nodes: usize,
     pub stop: Arc<AtomicBool>,
     pub(crate) branch_stop: Option<Arc<AtomicBool>>,
+    /// This pass competes with other quotient nodes for worker time.
+    pub(crate) frontier: bool,
     pub until: Instant,
     pub stats: Arc<Counters>,
     pub optimized: bool,
@@ -127,6 +138,7 @@ impl Budget {
             nodes,
             stop: Arc::default(),
             branch_stop: None,
+            frontier: false,
             until: Instant::now() + limit,
             stats: Arc::default(),
             optimized: true,
@@ -162,7 +174,7 @@ pub struct NodeState {
     classes: OnceCell<ClassLease>,
     // (proposed lower bound, axis) for this tensor's uniform capacity dual.
     capacity_hint: Option<(usize, usize)>,
-    packing_hint: Option<(usize, usize, u8)>,
+    packing_hint: Option<(usize, usize, rules::packing::PackingKind)>,
     pub(crate) grid: Option<Grid>,
     pub(crate) lifted: Option<(u32, Vec<Term>)>,
 }
@@ -239,7 +251,7 @@ impl NodeState {
     }
 }
 pub fn dispatch(rule: &dyn Rule, state: &mut NodeState, ev: EventMask, b: &Budget) -> RuleOutcome {
-    if b.expired() || rule.probe(state, ev) == Applicability::Skip {
+    if b.expired() || rule.probe_with_budget(state, ev, b) == Applicability::Skip {
         return RuleOutcome::Open;
     }
     run_rule(rule, state, b)

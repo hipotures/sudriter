@@ -151,6 +151,12 @@ impl ModeIndex {
     fn remove(&mut self, key: u128, t: u32) {
         let i = self.find(key);
         debug_assert!(self.slots[i].head != NIL, "index out of sync");
+        // Most factors change from one singleton to another. No list
+        // links survive the removal in this case.
+        if self.slots[i].len == 1 {
+            self.delete_slot(i);
+            return;
+        }
         let (p, n) = (self.prev[t as usize], self.next[t as usize]);
         if p == NIL {
             self.slots[i].head = n;
@@ -161,9 +167,6 @@ impl ModeIndex {
             self.prev[n as usize] = p;
         }
         self.slots[i].len -= 1;
-        if self.slots[i].len == 0 {
-            self.delete_slot(i);
-        }
     }
 
     /// Backward-shift deletion for linear probing.
@@ -177,12 +180,7 @@ impl ModeIndex {
             }
             let k = mix(self.slots[j].key) as usize & self.mask;
             // the entry at j may move to i only if its home k is not cyclically in (i, j]
-            let in_range = if i <= j {
-                i < k && k <= j
-            } else {
-                i < k || k <= j
-            };
-            if !in_range {
+            if (i.wrapping_sub(k) & self.mask) < (j.wrapping_sub(k) & self.mask) {
                 self.slots[i] = self.slots[j];
                 self.slots[j].head = NIL;
                 i = j;
@@ -441,19 +439,29 @@ impl Walker {
         let r = self.terms.len();
         let x = self.rng.below(r) as u32;
         let d = self.rng.below(3);
-        let key = self.terms[x as usize][d];
-        let sl = *self.idx[d].get(key).expect("index out of sync");
-        let len = sl.len as usize;
-        if len < 2 {
+        let index = &self.idx[d];
+        // Most unsuccessful probes hit a singleton. Its two local links
+        // suffice, without hashing a 128-bit factor or loading a slot.
+        if index.prev[x as usize] & index.next[x as usize] == NIL {
             return false;
         }
-        // uniform partner among the other holders of the factor
-        let j = self.rng.below(len - 1);
-        let y = self.idx[d]
-            .iter(sl.head)
-            .filter(|&u| u != x)
-            .nth(j)
-            .expect("index out of sync");
+        let key = self.terms[x as usize][d];
+        let sl = index.get(key).expect("index out of sync");
+        let j = self.rng.below(sl.len as usize - 1);
+        // Keep the same uniform draw and list order even for a unique partner.
+        let y = if sl.len == 2 {
+            if sl.head == x {
+                index.next[x as usize]
+            } else {
+                sl.head
+            }
+        } else {
+            index
+                .iter(sl.head)
+                .filter(|&u| u != x)
+                .nth(j)
+                .expect("index out of sync")
+        };
         let (e, f) = if self.rng.coin() {
             ((d + 1) % 3, (d + 2) % 3)
         } else {
@@ -464,13 +472,31 @@ impl Walker {
         // A reduced scheme can only acquire a new merge through a
         // changed factor. The index insertion tells us if another term
         // holds it. Zero factors are always placed on the work list.
-        if self.set_factor(x, e, tx[e] ^ ty[e]) {
-            self.work.push(x);
-        }
-        if self.set_factor(y, f, ty[f] ^ tx[f]) {
-            self.work.push(y);
+        let check_x = self.set_factor(x, e, tx[e] ^ ty[e]);
+        let check_y = self.set_factor(y, f, ty[f] ^ tx[f]);
+        // Each changed term heads its new factor list. A new merge must
+        // share that factor and one unchanged factor. If either can merge,
+        // keep the original work order for the entire reduction cascade.
+        if (check_x && self.can_reduce(x, e, d, f)) || (check_y && self.can_reduce(y, f, d, e)) {
+            if check_x {
+                self.work.push(x);
+            }
+            if check_y {
+                self.work.push(y);
+            }
         }
         true
+    }
+
+    #[inline]
+    fn can_reduce(&self, x: u32, changed: usize, a: usize, b: usize) -> bool {
+        let term = &self.terms[x as usize];
+        let index = &self.idx[changed];
+        term[changed] == 0
+            || index.iter(index.next[x as usize]).any(|i| {
+                let other = &self.terms[i as usize];
+                term[a] == other[a] || term[b] == other[b]
+            })
     }
 
     /// Plus transition on two random terms differing in all modes. Returns false if none found quickly.
@@ -963,7 +989,11 @@ impl Walker {
             }
             if flipped {
                 self.stats.flips += 1;
-                let drops = self.drain_reductions();
+                let drops = if self.work.is_empty() {
+                    0
+                } else {
+                    self.drain_reductions()
+                };
                 if drops > 0 {
                     self.stats.reductions += drops;
                     self.since_reduction = 0;
@@ -1038,6 +1068,53 @@ impl Walker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flip_filter_preserves_order_and_reductions() {
+        fn reference(w: &mut Walker) -> bool {
+            let x = w.rng.below(w.rank()) as u32;
+            let d = w.rng.below(3);
+            let tx = w.terms[x as usize];
+            let slot = w.idx[d].get(tx[d]).unwrap();
+            if slot.len < 2 {
+                return false;
+            }
+            let j = w.rng.below(slot.len as usize - 1);
+            let y = w.idx[d].iter(slot.head).filter(|&i| i != x).nth(j).unwrap();
+            let ty = w.terms[y as usize];
+            let e = (d + if w.rng.coin() { 1 } else { 2 }) % 3;
+            let f = 3 - d - e;
+            if w.set_factor(x, e, tx[e] ^ ty[e]) {
+                w.work.push(x);
+            }
+            if w.set_factor(y, f, ty[f] ^ tx[f]) {
+                w.work.push(y);
+            }
+            true
+        }
+
+        for offset in [0, 122] {
+            let bit = |i| 1u128 << (offset + i);
+            let terms: Vec<Term> = (0..36)
+                .map(|k| [bit(k / 6), bit(k % 6), bit((k / 6 + k) % 6)])
+                .collect();
+            let mut fast = Walker::from_terms(&terms, 123);
+            let mut slow = Walker::from_terms(&terms, 123);
+            for step in 0..2048 {
+                if fast.rank() < 2 {
+                    break;
+                }
+                assert_eq!(fast.probe_flip(), reference(&mut slow));
+                assert_eq!(fast.drain_reductions(), slow.drain_reductions());
+                if step % 127 == 0 {
+                    assert_eq!(fast.plus(), slow.plus());
+                }
+                assert_eq!(fast.terms, slow.terms);
+                assert_eq!(fast.rng.clone().next_u64(), slow.rng.clone().next_u64());
+                fast.check_invariants().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn a_final_plus_can_reduce_the_rank_without_a_flip() {

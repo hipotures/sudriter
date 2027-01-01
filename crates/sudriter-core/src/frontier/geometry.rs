@@ -2,8 +2,65 @@
 use crate::*;
 use std::cmp::Reverse;
 
-// SDT v2 accepts at most 1024 children of a single Cover.
-const MAX_AXIS: usize = 11;
+// This only bounds the stack-resident Walsh transform. Larger axes use
+// the orthogonal complement of the blocked directions below.
+const WALSH_BITS: usize = 11;
+
+// Within a block of 2^(p+1) consecutive integers, p the low set bit of h,
+// all higher bits are constant and toggling p toggles parity. Precisely one
+// half-block is active. The cursor is u64 so 2^32 is a valid end marker.
+fn active_half(block: u64, half: u64, h: u32) -> u64 {
+    if parity(block as u32, h) == 1 {
+        block
+    } else {
+        block + half
+    }
+}
+
+/// First x >= next in the affine cover, in the checker's numeric order.
+/// Skip inactive runs in constant time even when h has only its top bit set.
+pub(super) fn next_direction(n: usize, h: u32, next: u64) -> Option<u32> {
+    let end = 1u64 << n;
+    if next >= end || h == 0 {
+        return None;
+    }
+    let half = 1u64 << h.trailing_zeros();
+    let block = next & !(2 * half - 1);
+    let start = active_half(block, half, h);
+    if next < start + half {
+        return Some(next.max(start) as u32);
+    }
+    let block = block + 2 * half;
+    (block < end).then(|| active_half(block, half, h) as u32)
+}
+
+/// Exact number of required child directions strictly below a saved cursor.
+pub(super) fn prefix_count(h: u32, next: u64) -> u64 {
+    debug_assert_ne!(h, 0);
+    let half = 1u64 << h.trailing_zeros();
+    let block = next & !(2 * half - 1);
+    block / 2 + next.saturating_sub(active_half(block, half, h)).min(half)
+}
+
+// A cover with any witnessed child cannot refute its parent. Valid h for
+// a potential refutation therefore belong to the nullspace of the blocked
+// rows. If contraction by every basis vector vanishes, linearity rules out
+// every h in that nullspace. Also try prefix sums to favor larger ranks.
+fn wide_masks(n: usize, blocked: &[u32]) -> impl Iterator<Item = u32> {
+    let mut pivots = [0; 32];
+    for &x in blocked {
+        sudriter_cert::insert(&mut pivots, x);
+    }
+    let mut sum = 0;
+    (0..n).filter(move |&i| pivots[i] == 0).flat_map(move |i| {
+        let mut h = 1u32 << i;
+        for j in (0..i).rev() {
+            h |= parity(pivots[j], h) << j;
+        }
+        sum ^= h;
+        std::iter::once(h).chain((h != sum).then_some(sum))
+    })
+}
 
 // With f(x) = -1 for excluded directions and a large positive penalty for
 // blocked ones, (Wf(0) - Wf(h))/2 equals the cost adjustment over h.x = 1.
@@ -32,32 +89,89 @@ fn adjustments(cost: &mut [i32], excluded: &[u32], blocked: &[u32]) {
     }
 }
 
-/// Prefer the fewest open children even when another contraction has
-/// higher rank. A quotient with a verified model can never close by UNSAT.
+/// A quotient has rank at most the product of its two shortest axes.
+/// At similar cover costs, avoid trivial children. Balance the short
+/// axes only within two cuts of the five-generator range. Outside that
+/// window the extra directions can exhaust the graph before the first
+/// children have a chance to close.
+/// These estimates are used only for ordering. Actual support ranks may
+/// decrease further after taking a quotient.
+fn shape_order(
+    mut dims: [usize; 3],
+    axis: usize,
+    cap: usize,
+    balance: bool,
+) -> (bool, bool, usize, Reverse<usize>) {
+    let wide = dims[axis] > WALSH_BITS;
+    dims[axis] -= 1;
+    dims.sort_unstable();
+    let [a, b, c] = dims;
+    let trivial = cap > a * b;
+    // On wide axes retain the cheapest available branching factor.
+    if balance && !wide {
+        (wide, trivial, cap.saturating_sub(c + 1), Reverse(a * b))
+    } else {
+        (wide, trivial, 0, Reverse(0))
+    }
+}
+
+/// Within a class prefer the fewest open directions and then higher
+/// contraction rank. Keep proven exclusions ahead of shape heuristics.
 pub(super) fn choose_cover(
     t: &TensorF2,
+    cap: usize,
     excluded: &[Vec<u32>; 3],
     blocked: &[Vec<u32>; 3],
 ) -> Option<(usize, u32)> {
-    let mut best = (usize::MAX, Reverse(0), 0, 0);
-    let mut costs = [0i32; 1 << MAX_AXIS];
+    let mut dims = t.dims;
+    dims.sort_unstable();
+    let [a, b, c] = dims;
+    let gap = cap.saturating_sub(c);
+    let uncut = excluded.iter().all(Vec::is_empty);
+    let balance = uncut && (6..=7).contains(&gap) && b <= a + 1;
+    let avoid_trivial = uncut && b <= a + 2;
+    let mut best = (
+        (true, true, usize::MAX, Reverse(0)),
+        usize::MAX,
+        Reverse(0),
+        0,
+        0,
+    );
+    let mut costs = [0i32; 1 << WALSH_BITS];
     for (a, n) in t.dims.into_iter().enumerate() {
-        if !(2..=MAX_AXIS).contains(&n) {
+        if n < 2 {
             continue;
         }
-        let size = 1usize << n;
-        let width = size / 2;
+        let shape = shape_order(t.dims, a, if avoid_trivial { cap } else { 0 }, balance);
+        let width = 1usize << (n - 1);
         let least = width.saturating_sub(excluded[a].len());
         let height = t.dims[usize::from(a == 0)];
         let max_rank = height.min(t.dims[if a == 2 { 1 } else { 2 }]);
-        if (least, Reverse(max_rank), a) >= (best.0, best.1, best.2) {
+        if (shape, least, Reverse(max_rank), a) >= (best.0, best.1, best.2, best.3) {
             continue;
         }
+        if n > WALSH_BITS {
+            // Only the priority estimate depends on exclusions. Completion
+            // always requires distinct, proved edges for the whole cover.
+            for h in wide_masks(n, &blocked[a]) {
+                let cuts = excluded[a].iter().filter(|&&x| parity(h, x) == 1).count();
+                let open = width.saturating_sub(cuts);
+                if (shape, open, Reverse(max_rank), a, h as usize) >= best {
+                    continue;
+                }
+                let r = rank(t.contraction(a, h));
+                if r > 0 {
+                    best = best.min((shape, open, Reverse(r), a, h as usize));
+                }
+            }
+            continue;
+        }
+        let size = 2 * width;
         adjustments(&mut costs[..size], &excluded[a], &blocked[a]);
 
         // Walk all contractions in Gray order. Build the unit slices once,
         // then update a single matrix on the stack without allocating.
-        let mut units = [[0u32; 32]; MAX_AXIS];
+        let mut units = [[0u32; 32]; WALSH_BITS];
         for (i, row) in t.bits.chunks_exact(t.dims[1]).enumerate() {
             match a {
                 0 => units[i][..height].copy_from_slice(row),
@@ -83,16 +197,16 @@ pub(super) fn choose_cover(
                 *v ^= x;
             }
             let open = (width as i32 + (costs[0] - costs[h]) / 2) as usize;
-            if open > width || (open, Reverse(max_rank), a, h) >= best {
+            if open > width || (shape, open, Reverse(max_rank), a, h) >= best {
                 continue;
             }
             let r = rank(rows[..height].iter().copied());
             if r != 0 {
-                best = best.min((open, Reverse(r), a, h));
+                best = best.min((shape, open, Reverse(r), a, h));
             }
         }
     }
-    (best.3 != 0).then_some((best.2, best.3 as u32))
+    (best.4 != 0).then_some((best.3, best.4 as u32))
 }
 
 // Each swap exchanges its argument with axis 2, as in the checker.
@@ -232,6 +346,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn affine_cursor_matches_checker_and_skips_empty_high_bit_runs() {
+        for n in 2..=8 {
+            for h in 1..1u32 << n {
+                let expected = directions(n, h);
+                for next in 1..=1u64 << n {
+                    let pos = expected.partition_point(|&x| u64::from(x) < next);
+                    assert_eq!(prefix_count(h, next), pos as u64);
+                    assert_eq!(next_direction(n, h, next), expected.get(pos).copied());
+                }
+            }
+        }
+        let high = 1u32 << 31;
+        let end = 1u64 << 32;
+        assert_eq!(next_direction(32, high, 1), Some(high));
+        assert_eq!(prefix_count(high, high as u64), 0);
+        assert_eq!(next_direction(32, high, end - 1), Some(u32::MAX));
+        assert_eq!(next_direction(32, high, end), None);
+        assert_eq!(prefix_count(high, end), end / 2);
+        assert_eq!(next_direction(32, high | 1, end - 1), None);
+        assert_eq!(prefix_count(high | 1, end), end / 2);
+    }
+
+    #[test]
+    fn wide_cover_exists_for_identity_and_off_diagonal_slices() {
+        // The narrow-axis cutoff previously skipped every axis of this tensor.
+        let mut t = TensorF2::zero([12; 3]);
+        for i in 0..12 {
+            t.add([1, 1 << i, 1 << i]);
+            if i > 0 {
+                t.add([1 << i, 1, 1 << i]);
+            }
+        }
+        let none = Default::default();
+        let (axis, h) = choose_cover(&t, 0, &none, &none).unwrap();
+        assert_ne!(rank(t.contraction(axis, h)), 0);
+        let x = next_direction(12, h, 1).unwrap();
+        assert_eq!(parity(x, h), 1);
+        let (q, transport) = child(&t, axis, x);
+        let raw = t.quotient(axis, x);
+        let mut model = transport.project(raw.terms());
+        assert!(q.verified(&model));
+        transport.restore(&mut model);
+        assert!(raw.verified(&model));
+    }
+
+    #[test]
+    fn wide_cover_finds_a_nonunit_mask_orthogonal_to_blocked_directions() {
+        for n in [16, 32] {
+            let high = 1u32 << (n - 1);
+            let mut t = TensorF2::zero([10, 10, n]);
+            t.add([1, 1, high]);
+            let mut blocked: [Vec<u32>; 3] =
+                t.dims.map(|size| (0..size).map(|i| 1u32 << i).collect());
+            blocked[2].retain(|&x| x != high && x != 1);
+            blocked[2].push(high | 1);
+            let none = Default::default();
+            assert_eq!(choose_cover(&t, 0, &none, &blocked), Some((2, high | 1)));
+            blocked[2].push(high);
+            assert_eq!(choose_cover(&t, 0, &none, &blocked), None);
+        }
+    }
+
+    #[test]
     fn exclusions_precede_contraction_rank_and_blocked_directions_do_not_count_as_cuts() {
         let mut t = TensorF2::zero([3; 3]);
         for i in 0..3 {
@@ -239,15 +416,45 @@ mod tests {
         }
         let none = Default::default();
         let mut bans = [vec![1, 3, 5, 5], vec![], vec![]];
-        assert_eq!(choose_cover(&t, &none, &none), Some((0, 7)));
+        assert_eq!(choose_cover(&t, 0, &none, &none), Some((0, 7)));
         // h=1 leaves only x=7, whereas the maximum rank h=7 leaves
         // three open directions. Duplicate exclusions only count once.
-        assert_eq!(choose_cover(&t, &bans, &none), Some((0, 1)));
+        assert_eq!(choose_cover(&t, 0, &bans, &none), Some((0, 1)));
         bans[0].push(7);
-        assert_eq!(choose_cover(&t, &bans, &none), Some((0, 1)));
+        assert_eq!(choose_cover(&t, 0, &bans, &none), Some((0, 1)));
         let blocked = std::array::from_fn(|_| vec![1, 2, 4]);
-        assert_eq!(choose_cover(&t, &none, &blocked), None);
-        assert_eq!(choose_cover(&TensorF2::zero([3; 3]), &none, &none), None);
+        assert_eq!(choose_cover(&t, 0, &none, &blocked), None);
+        assert_eq!(choose_cover(&TensorF2::zero([3; 3]), 0, &none, &none), None);
+    }
+
+    #[test]
+    fn large_gap_balances_short_axes_and_respects_cuts_and_witnesses() {
+        let mut t = TensorF2::zero([6, 7, 9]);
+        for i in 0..9 {
+            t.add([1 << (i % 6), 1 << (i % 7), 1 << i]);
+        }
+        let none = Default::default();
+        // A cut on the middle axis keeps 6 * 6 coordinates, one more
+        // than cutting the short axis. Cutting the long axis keeps the gap.
+        let (axis, h) = choose_cover(&t, 16, &none, &none).unwrap();
+        assert_eq!(axis, 1);
+        assert!(rank(t.contraction(axis, h)) > 0);
+        let bans = [vec![1], vec![], vec![]];
+        assert_eq!(choose_cover(&t, 16, &bans, &none).unwrap().0, 0);
+        let blocked = [vec![], (0..7).map(|i| 1 << i).collect(), vec![]];
+        assert_eq!(choose_cover(&t, 16, &none, &blocked).unwrap().0, 0);
+    }
+
+    #[test]
+    fn avoid_a_cover_with_a_coordinate_model_for_every_child() {
+        let mut t = TensorF2::zero([3, 5, 7]);
+        for i in 0..7 {
+            t.add([1 << (i % 3), 1 << (i % 5), 1 << i]);
+        }
+        let none = Default::default();
+        // At child cap 10 every 2 by 5 by 7 tensor fits trivially.
+        assert_eq!(choose_cover(&t, 11, &none, &none).unwrap().0, 1);
+        assert_eq!(choose_cover(&t, 10, &none, &none).unwrap().0, 0);
     }
 
     #[test]
@@ -283,7 +490,7 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    choose_cover(&t, &bans, &blocked),
+                    choose_cover(&t, 0, &bans, &blocked),
                     expected.map(|(_, _, a, h)| (a, h))
                 );
                 for (a, n) in dims.into_iter().enumerate() {

@@ -149,7 +149,7 @@ impl Classes {
     }
     pub fn build(&mut self, t: &TensorF2, deny: &[Vec<u32>; 2]) {
         let [a, b, _] = t.dims;
-        assert!(a + b <= 16 && a * b <= 64);
+        assert!(crate::valid_classes(t));
         let mut space = Basis::default();
         for s in t.slices() {
             space.add(s as u64);

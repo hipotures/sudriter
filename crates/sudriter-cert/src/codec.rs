@@ -102,6 +102,7 @@ impl<W: Write> Output<W> {
         match p {
             Step::Flat(a) => self.put(&[1, *a])?,
             Step::Packing(a, k) => self.put(&[17, *a, *k])?,
+            Step::PairPacking(a) => self.put(&[18, *a])?,
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -291,6 +292,7 @@ impl<'a> Input<'a> {
         Ok(match key {
             1 => Step::Flat(self.byte()?),
             17 => Step::Packing(self.byte()?, self.byte()?),
+            18 => Step::PairPacking(self.byte()?),
             16 => {
                 let a = self.byte()?;
                 let n = self.byte()?;
@@ -454,6 +456,24 @@ pub fn verify_input(t: &wide::Tensor, r: usize, bytes: &[u8]) -> Result<(Step, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packing_opcodes_are_distinct_and_require_complete_payloads() -> Result<()> {
+        let mut w = Output {
+            out: Vec::new(),
+            size: 0,
+            objects: Objects::default(),
+        };
+        w.node(&Step::Packing(1, 2), 0)?;
+        w.node(&Step::PairPacking(0), 0)?;
+        assert_eq!(w.out, [17, 1, 2, 18, 0]);
+        let mut input = Input {
+            bytes: &[18],
+            objects: Objects::default(),
+        };
+        assert_eq!(input.node(0).unwrap_err().to_string(), "truncated proof");
+        Ok(())
+    }
 
     #[test]
     fn sparse_nested_grids_charge_each_slot_once_before_allocation() -> Result<()> {

@@ -2,22 +2,104 @@ use super::*;
 use rayon::prelude::*;
 pub struct MixedGrid;
 impl MixedGrid {
-    pub fn eligible([a, b, c]: [usize; 3], cap: Option<usize>) -> bool {
-        (2..=9).contains(&a)
-            && (2..=9).contains(&b)
-            && a + b <= 16
-            && cap.is_none_or(|r| (2..=c + 7).contains(&r))
+    pub fn eligible(dims: [usize; 3], cap: Option<usize>) -> bool {
+        Self::shape_filter(dims, cap.unwrap_or(2)).is_none()
     }
-}
-impl Rule for MixedGrid {
-    fn id(&self) -> RuleId {
-        RuleId::MixedGrid
+
+    pub fn shape_filter([a, b, c]: [usize; 3], cap: usize) -> Option<&'static str> {
+        if !(2..=9).contains(&a) || !(2..=9).contains(&b) {
+            return Some("Grid verification needs both input dimensions in 2…9");
+        }
+        if a + b > 16 && !(2..=c + 1).contains(&cap) {
+            return Some("Large grids use output flattenings and need target in 2…c+1");
+        }
+        if !(2..=c + 7).contains(&cap) {
+            return Some("Needs target in 2…c+7");
+        }
+        None
     }
-    fn probe(&self, s: &NodeState, e: EventMask) -> Applicability {
-        app(e.has(EventMask::ROOT) && Self::eligible(s.tensor.dims, Some(s.cap)))
+
+    // Called only after the eligibility probe. Each cell spends two terms
+    // and removes one coordinate from each of the two short axes.
+    fn within_slice(s: &NodeState, nodes: usize) -> bool {
+        let [a, b, _] = s.tensor.dims;
+        let cap = s.cap - 2;
+        if cap >= (a - 1) * (b - 1) {
+            // Every cell has a coordinate decomposition within the cap.
+            // An empty set of cell exclusions cannot feed Cross or Tight.
+            return false;
+        }
+        let (m, n) = (1usize << (a - 1), 1usize << (b - 1));
+        let cells = m * n;
+        if cells > nodes {
+            return false;
+        }
+        let output = s.ranks()[2];
+        if cap < output {
+            // A large grid uses one mask pair and one rank test per cell.
+            // Smaller grids can continue with the local leaf allowance.
+            return true;
+        }
+        if a + b > 16 {
+            return false;
+        }
+        let deficit = cap - output;
+        if deficit > 5 {
+            // Projection can only increase the label deficit. The finite
+            // leaf partition supports at most five additional generators.
+            return false;
+        }
+        // Estimate one pass from the nonzero factor pairs in a class table
+        // and the labels at the minimum projected deficit. A skipped grid
+        // contributes no evidence to the proof.
+        let products = (m - 1) * (n - 1);
+        cells * (products + (1usize << deficit)) <= nodes
     }
-    fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
-        let t = &s.tensor;
+
+    // A direction already at or below the cell cap after one quotient
+    // leaves its entire row or column open to the output flattening test.
+    // Pick a hyperplane avoiding these directions whenever possible.
+    fn flat_plan(t: &TensorF2, cap: usize, b: &Budget) -> Option<[u32; 2]> {
+        let mut masks = [0; 2];
+        for (axis, mask) in masks.iter_mut().enumerate() {
+            let mut basis = [0; 32];
+            let end = 1u32 << t.dims[axis];
+            for x in 1..end {
+                if b.expired() {
+                    return None;
+                }
+                if rank(t.quotient(axis, x).bits) <= cap {
+                    sudriter_cert::insert(&mut basis, x);
+                }
+            }
+            *mask = (1..end)
+                .filter(|&h| basis[..t.dims[axis]].iter().all(|&x| parity(h, x) == 0))
+                .max_by_key(|&h| rank(t.contraction(axis, h)))?;
+        }
+        Some(masks)
+    }
+
+    // Evaluate the remaining quotient directly. Its pivot column becomes
+    // zero, so retaining it leaves the output flattening rank unchanged.
+    fn flat_excludes(row: &TensorF2, y: u32, cap: usize) -> bool {
+        let pivot = y.trailing_zeros() as usize;
+        let mut basis = [0; 32];
+        let mut size = 0;
+        for v in row.bits.chunks_exact(row.dims[1]) {
+            for (j, &x) in v.iter().enumerate() {
+                let z = if y & (1 << j) == 0 { x } else { x ^ v[pivot] };
+                if sudriter_cert::insert(&mut basis, z) {
+                    size += 1;
+                    if size > cap {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn full_plans(t: &TensorF2, optimized: bool) -> [[u32; 2]; 3] {
         let high = |a: usize| {
             (1..1 << t.dims[a])
                 .max_by_key(|&h| rank(t.contraction(a, h)))
@@ -47,10 +129,35 @@ impl Rule for MixedGrid {
                     .map(|&(_, k)| [h, k])
             })
             .unwrap_or(default);
-        let plans = if b.optimized {
+        if optimized {
             [first, default, strong]
         } else {
             [default, default, strong]
+        }
+    }
+}
+impl Rule for MixedGrid {
+    fn id(&self) -> RuleId {
+        RuleId::MixedGrid
+    }
+    fn probe(&self, s: &NodeState, e: EventMask) -> Applicability {
+        app(e.has(EventMask::ROOT) && Self::eligible(s.tensor.dims, Some(s.cap)))
+    }
+    fn probe_with_budget(&self, s: &NodeState, e: EventMask, b: &Budget) -> Applicability {
+        let [a, d, _] = s.tensor.dims;
+        app(self.probe(s, e) == Applicability::Run
+            && ((!b.frontier && a + d <= 16) || Self::within_slice(s, b.nodes)))
+    }
+    fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
+        let t = &s.tensor;
+        let flat_only = t.dims[0] + t.dims[1] > 16;
+        let plans = if flat_only {
+            let Some(masks) = Self::flat_plan(t, s.cap - 2, &b) else {
+                return Open;
+            };
+            [masks; 3]
+        } else {
+            Self::full_plans(t, b.optimized)
         };
         for (index, masks) in plans.into_iter().enumerate() {
             if plans[..index].contains(&masks) {
@@ -64,7 +171,14 @@ impl Rule for MixedGrid {
                 removals: vec![],
                 conflict: 0,
             };
-            for limit in [4096, b.nodes] {
+            // Share a descendant's search allowance across cells. The
+            // original input retains its full per-cell proof budget.
+            let per_cell = if b.frontier {
+                b.nodes / (m * n)
+            } else {
+                b.nodes
+            };
+            for limit in [4096.min(per_cell), per_cell] {
                 if b.expired() {
                     return Open;
                 }
@@ -87,7 +201,11 @@ impl Rule for MixedGrid {
                         if b.expired() {
                             return;
                         }
-                        if cell.is_none() {
+                        if flat_only {
+                            if Self::flat_excludes(&rows[i / n], vs[1][i % n], cap) {
+                                *cell = Some(Step::Flat(2));
+                            }
+                        } else if cell.is_none() {
                             let mut child =
                                 NodeState::new(rows[i / n].quotient(1, vs[1][i % n]), cap);
                             if let Excluded(step) = leaf(&mut child, &b.limited(limit)) {
@@ -113,7 +231,17 @@ impl Rule for MixedGrid {
                 }
                 grid = s.grid.take().unwrap();
                 grid.removals.clear();
-                if limit >= b.nodes {
+                // When a high-gap descendant cannot close even one cell
+                // with the full allowance, leave alternate plans to a
+                // larger retry. This is scheduling only, never evidence.
+                if b.frontier
+                    && limit >= per_cell
+                    && cap > s.tensor.dims[2]
+                    && grid.cells.iter().all(Option::is_none)
+                {
+                    return Open;
+                }
+                if flat_only || limit >= per_cell {
                     break;
                 }
             }
@@ -194,5 +322,137 @@ impl Graph {
             }
         }
         Some(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> TensorF2 {
+        let mut t = TensorF2::zero([4, 5, 6]);
+        for i in 0..6 {
+            t.add([1 << (i % 4), 1 << (i % 5), 1 << i]);
+        }
+        t
+    }
+
+    #[test]
+    fn only_frontier_grids_compete_for_a_local_slice() {
+        let mut s = NodeState::new(sample(), 12);
+        let mut b = Budget::new(14_000, std::time::Duration::from_secs(3));
+        assert_eq!(
+            MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
+            Applicability::Run
+        );
+        b.frontier = true;
+        // 128 cells, 105 factor pairs and 16 label combinations per cell.
+        assert_eq!(
+            MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
+            Applicability::Skip
+        );
+        assert!(matches!(
+            dispatch(&MixedGrid, &mut s, EventMask::ROOT, &b),
+            Open
+        ));
+        assert!(s.grid.is_none());
+        assert_eq!(b.stats.calls[RuleId::MixedGrid as usize].load(Relaxed), 0);
+        assert_eq!(b.stats.cells.load(Relaxed), 0);
+
+        // The same slice accommodates a tighter cap with one label.
+        s.reset(sample(), 8);
+        assert_eq!(
+            MixedGrid.probe_with_budget(&s, EventMask::CAP, &b),
+            Applicability::Run
+        );
+        s.reset(sample(), 12);
+        b.nodes = 128 * (105 + 16);
+        assert_eq!(
+            MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
+            Applicability::Run
+        );
+    }
+
+    #[test]
+    fn coordinate_models_make_a_frontier_grid_unproductive() {
+        // Use a shape whose cap is still inside the grid probe window.
+        let mut t = sample();
+        t.dims[2] += 1;
+        let s = NodeState::new(t, 14);
+        assert_eq!(MixedGrid.probe(&s, EventMask::ROOT), Applicability::Run);
+        assert!(!MixedGrid::within_slice(&s, usize::MAX));
+    }
+
+    #[test]
+    fn direct_cell_rank_matches_the_checkers_quotient() {
+        let t = sample();
+        for x in 1..1 << t.dims[0] {
+            let row = t.quotient(0, x);
+            for y in 1..1 << t.dims[1] {
+                let expected = row.quotient(1, y).support(2).len();
+                for cap in 0..=t.dims[2] {
+                    assert_eq!(MixedGrid::flat_excludes(&row, y, cap), expected > cap);
+                }
+            }
+        }
+    }
+
+    fn alternating_sum() -> TensorF2 {
+        // Alternating 3×3 matrices plus six scalar blocks. Every output
+        // basis slice has rank at most two, so the span cut cannot close.
+        let mut t = TensorF2::zero([9, 9, 9]);
+        for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
+            t.add([1 << i, 1 << j, 1 << k]);
+            t.add([1 << j, 1 << i, 1 << k]);
+        }
+        for i in 3..9 {
+            t.add([1 << i; 3]);
+        }
+        assert_eq!(t.ranks(), t.dims);
+        assert_eq!(sudriter_cert::low_span(&t, 10), Some(9));
+        t
+    }
+
+    fn check_flat_proof(t: TensorF2, cap: usize, cells: usize, frontier: bool) {
+        let mut s = NodeState::new(t, cap);
+        let mut b = Budget::new(cells, std::time::Duration::from_secs(30));
+        b.frontier = frontier;
+        assert_eq!(
+            MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b.limited(cells - 1)),
+            Applicability::Skip
+        );
+        let Excluded(p) = dispatch(&MixedGrid, &mut s, EventMask::ROOT, &b) else {
+            panic!("expected a grid contradiction");
+        };
+        assert!(matches!(&p, Step::Grid(g) if g.cells.len() == cells));
+        assert_eq!(b.stats.cells.load(Relaxed), cells as u64);
+        let (bytes, _) = sudriter_cert::encode(&s.tensor, s.cap, &p).unwrap();
+        sudriter_cert::verify_bytes(&s.tensor, s.cap, &bytes).unwrap();
+    }
+
+    #[test]
+    fn largest_grid_closes_a_case_with_full_low_rank_span() {
+        check_flat_proof(alternating_sum(), 10, 65_536, false);
+    }
+
+    #[test]
+    fn projected_grid_fits_a_tight_frontier_slice() {
+        let t = alternating_sum().quotient(0, 1 << 8);
+        check_flat_proof(t, 9, 32_768, true);
+    }
+
+    #[test]
+    fn full_live_direction_span_does_not_close_a_model() {
+        let mut t = TensorF2::zero([9, 9, 9]);
+        for i in 0..9 {
+            t.add([1 << i; 3]);
+        }
+        let mut s = NodeState::new(t, 10);
+        let b = Budget::new(70_000, std::time::Duration::from_secs(5));
+        assert!(matches!(
+            dispatch(&MixedGrid, &mut s, EventMask::ROOT, &b),
+            Open
+        ));
+        assert_eq!(b.stats.cells.load(Relaxed), 0);
     }
 }

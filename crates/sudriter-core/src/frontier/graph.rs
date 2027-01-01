@@ -22,6 +22,9 @@ pub(super) enum Recipe {
 
 // SDT v2 budgets count expanded occurrences, even for shared DAG nodes.
 const HEADER: usize = 4 + 1 + 32;
+// Search can stream larger covers. A serialized Cover opcode must still
+// fit the SDT v2 decoder, including when nested in a cached premise.
+const MAX_COVER_CHILDREN: usize = 1024;
 pub(super) fn varint(x: usize) -> usize {
     (usize::BITS - x.leading_zeros()).max(1).div_ceil(7) as usize
 }
@@ -137,7 +140,7 @@ pub(super) enum Origin {
 pub(super) enum Phase {
     Fresh,
     Revisit,
-    Generate { axis: usize, h: u32, next: u32 },
+    Generate { axis: usize, h: u32, next: u64 },
     Waiting,
     Refuted(Recipe),
     Witness(Vec<Term>, Origin),
@@ -169,7 +172,24 @@ impl Node {
         matches!(self.phase, Phase::Refuted(_))
     }
     pub fn edge(&self, a: usize, x: u32) -> Option<Edge> {
-        self.edges.iter().find(|e| e.axis == a && e.x == x).copied()
+        self.edges
+            .binary_search_by_key(&(a, x), |e| (e.axis, e.x))
+            .ok()
+            .map(|i| self.edges[i])
+    }
+
+    pub fn insert_edge(&mut self, edge: Edge) {
+        let key = (edge.axis, edge.x);
+        // Consecutive directions in the same cover normally append.
+        if self.edges.last().is_none_or(|e| (e.axis, e.x) < key) {
+            self.edges.push(edge);
+        } else {
+            let i = self
+                .edges
+                .binary_search_by_key(&key, |e| (e.axis, e.x))
+                .expect_err("duplicate quotient direction");
+            self.edges.insert(i, edge);
+        }
     }
     fn legacy_bytes(&self) -> usize {
         1024 + self.tensor.bits.len() * 4
@@ -275,6 +295,11 @@ impl Snapshot {
     }
 
     pub(super) fn upgrade(&mut self, limit: usize) -> Result<()> {
+        // Earlier checkpoints used insertion order. Edges are referenced
+        // by their values, so reordering preserves jobs and transports.
+        for node in &mut self.nodes {
+            node.edges.sort_unstable_by_key(|e| (e.axis, e.x));
+        }
         if self.version == 1 {
             let bytes = self
                 .nodes
@@ -305,6 +330,21 @@ impl Snapshot {
             xs.sort_unstable()
         }
         (excluded, blocked)
+    }
+
+    /// Runtime insertion and restore validation both require unique keys.
+    /// Counting just the recorded, refuted members proves coverage without
+    /// constructing the full hyperplane or iterating over absent directions.
+    pub(super) fn cover_refuted(&self, id: Id, a: usize, h: u32) -> bool {
+        let node = &self.nodes[id];
+        let width = 1usize << (node.tensor.dims[a] - 1);
+        node.edges.len() >= width
+            && node
+                .edges
+                .iter()
+                .filter(|e| e.axis == a && parity(e.x, h) == 1 && self.nodes[e.to].refuted())
+                .count()
+                == width
     }
 
     // Measure the entire expanded recipe before allocating any cover tree.
@@ -340,6 +380,7 @@ impl Snapshot {
     ) -> Result<Cost> {
         let node = &self.nodes[id];
         let width = 1usize << (node.tensor.dims[a] - 1);
+        ensure!(width <= MAX_COVER_CHILDREN, "cover exceeds SDT child limit");
         let mut total = Cost::root(2 + varint(h as usize) + varint(width));
         for x in directions(node.tensor.dims[a], h) {
             let e = node.edge(a, x).context("incomplete cover")?;
@@ -398,6 +439,10 @@ impl Snapshot {
     }
     fn expand_cover(&self, id: Id, a: usize, h: u32) -> Result<Step> {
         let node = &self.nodes[id];
+        ensure!(
+            1usize << (node.tensor.dims[a] - 1) <= MAX_COVER_CHILDREN,
+            "cover exceeds SDT child limit"
+        );
         let children = directions(node.tensor.dims[a], h)
             .into_iter()
             .map(|x| {
@@ -410,7 +455,8 @@ impl Snapshot {
     }
 
     /// The cap decreases strictly on every edge, precluding cycles.
-    pub(super) fn validate(&self, t: &TensorF2, cap: usize, limit: usize) -> Result<()> {
+    /// Return the verified refutation count, independent of stored telemetry.
+    pub(super) fn validate(&self, t: &TensorF2, cap: usize, limit: usize) -> Result<u64> {
         ensure!(
             self.matches(t, cap) && !self.nodes[0].closed(),
             "invalid frontier root"
@@ -448,6 +494,7 @@ impl Snapshot {
         let mut incoming = vec![false; self.nodes.len()];
         incoming[0] = true;
         let (mut closed, mut bytes, mut depth, mut exclusions) = (0u64, 0usize, 0, 0);
+        let mut refuted = 0u64;
         for node in &self.nodes {
             node.tensor.validate()?;
             ensure!(
@@ -463,12 +510,13 @@ impl Snapshot {
             });
             depth = depth.max(cap - node.cap);
             closed += u64::from(node.closed());
+            refuted += u64::from(node.refuted());
             let mut seen = HashSet::new();
             for e in &node.edges {
                 let child = self.nodes.get(e.to).context("invalid child id")?;
                 ensure!(
                     e.axis < 3
-                        && (2..=11).contains(&node.tensor.dims[e.axis])
+                        && node.tensor.dims[e.axis] >= 2
                         && valid(e.x, node.tensor.dims[e.axis])
                         && seen.insert((e.axis, e.x))
                         && node.cap.checked_sub(1) == Some(child.cap),
@@ -495,31 +543,41 @@ impl Snapshot {
                 Phase::Refuted(Recipe::Cover(a, h)) | Phase::Generate { axis: a, h, .. } => {
                     ensure!(
                         *a < 3
-                            && (2..=11).contains(&node.tensor.dims[*a])
+                            && node.tensor.dims[*a] >= 2
                             && node.cap > 0
                             && valid(*h, node.tensor.dims[*a])
                             && rank(node.tensor.contraction(*a, *h)) > 0,
                         "invalid mandatory cover"
                     );
+                    let end = 1u64 << node.tensor.dims[*a];
                     let next = if let Phase::Generate { next, .. } = node.phase {
                         next
                     } else {
-                        1 << node.tensor.dims[*a]
+                        ensure!(
+                            end / 2 <= MAX_COVER_CHILDREN as u64,
+                            "cover exceeds SDT child limit"
+                        );
+                        end
                     };
-                    ensure!(
-                        (1..=1 << node.tensor.dims[*a]).contains(&next),
-                        "bad cover cursor"
-                    );
-                    for x in directions(node.tensor.dims[*a], *h)
-                        .into_iter()
-                        .take_while(|&x| x < next)
+                    ensure!((1..=end).contains(&next), "bad cover cursor");
+                    // Sum distinct validated directions on this exact axis.
+                    // A fabricated cursor near 2^32 costs only O(saved edges).
+                    let mut present = 0u64;
+                    for edge in node
+                        .edges
+                        .iter()
+                        .filter(|e| e.axis == *a && u64::from(e.x) < next && parity(e.x, *h) == 1)
                     {
-                        let edge = node.edge(*a, x).context("missing cover edge")?;
+                        present += 1;
                         ensure!(
                             !node.refuted() || self.nodes[edge.to].refuted(),
                             "unproved cover edge"
                         );
                     }
+                    ensure!(
+                        present == geometry::prefix_count(*h, next),
+                        "missing cover edge"
+                    );
                 }
                 _ => (),
             }
@@ -531,7 +589,7 @@ impl Snapshot {
                 .get(parent)
                 .context("invalid deferred lift parent")?;
             ensure!(
-                n.edge(edge.axis, edge.x) == Some(edge)
+                n.edges.contains(&edge)
                     && matches!(self.nodes[edge.to].phase, Phase::Witness(..))
                     && pending.insert((parent, edge.axis, edge.x, LiftSlot::Primary)),
                 "invalid or duplicate deferred lift"
@@ -569,13 +627,66 @@ impl Snapshot {
                 && self.metrics.exclusions == exclusions,
             "inconsistent frontier counters or orphaned nodes"
         );
-        Ok(())
+        Ok(refuted)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_checks_wide_prefixes_from_recorded_edges_only() {
+        let high = 1u32 << 31;
+        let mut t = TensorF2::zero([2, 3, 32]);
+        t.add([1, 1, high]);
+        let mut g = Snapshot::new(t.clone(), 2);
+        let generate = |next| Phase::Generate {
+            axis: 2,
+            h: high,
+            next,
+        };
+        g.nodes[0].phase = generate(high as u64);
+        assert!(g.validate(&t, 2, 1 << 20).is_ok());
+        // Checkpoint order can predate sorted edges.
+        for x in [high + 1, high] {
+            let to = g.nodes.len();
+            g.nodes.push(Node::new(geometry::child(&t, 2, x).0, 1));
+            g.nodes[0].edges.push(Edge { axis: 2, x, to });
+        }
+        g.metrics.open = 3;
+        g.metrics.max_depth = 1;
+        g.metrics.bytes = g.nodes.iter().map(|n| n.bytes() as u64).sum();
+        g.nodes[0].phase = generate(high as u64 + 2);
+        let state = FrontierState::default();
+        state.restore(g, &t, 2).unwrap();
+        let mut g = state.take_snapshot().unwrap();
+        assert_eq!(g.nodes[0].edge(2, high).unwrap().to, 2);
+        assert_eq!(g.nodes[0].edge(2, high + 1).unwrap().to, 1);
+        assert!(!g.cover_refuted(0, 2, high));
+        assert!(!g.cover_fits(0, 2, high));
+        for next in [high as u64 + 3, 1u64 << 32, (1u64 << 32) + 1] {
+            g.nodes[0].phase = generate(next);
+            assert!(g.validate(&t, 2, 1 << 20).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_complete_set_of_refuted_children_closes_the_selected_axis() {
+        let mut g = shared_leaf(0);
+        assert!(g.cover_refuted(0, 0, 1));
+        assert!(!g.cover_refuted(0, 0, 2));
+        assert!(!g.cover_refuted(0, 1, 1));
+        g.nodes[1].phase = Phase::Waiting;
+        assert!(!g.cover_refuted(0, 0, 1));
+        let root = &mut g.nodes[0];
+        root.insert_edge(Edge {
+            axis: 0,
+            x: 2,
+            to: 1,
+        });
+        assert_eq!(root.edge(0, 2), Some(root.edges[1]));
+    }
 
     // Both directions have the same concise quotient. Their projection
     // masks differ and include multi-byte SDT integers.
@@ -654,12 +765,19 @@ mod tests {
         assert!(valid(&g));
         let mut legacy = g.clone();
         legacy.version = 1;
+        // Legacy files omit these counters. Even fabricated modern values
+        // cannot override the verified phases or create a memory wait.
+        legacy.metrics.refuted = u64::MAX;
+        legacy.metrics.memory_pending = u64::MAX;
         legacy.metrics.bytes = legacy.nodes.iter().map(|n| n.legacy_bytes() as u64).sum();
         assert!(valid(&legacy));
         let state = FrontierState::default();
         state.restore(legacy, &t, 1).unwrap();
         let upgraded = state.take_snapshot().unwrap();
         assert_eq!(upgraded.version, 2);
+        assert_eq!(upgraded.metrics.witnesses, 1);
+        assert_eq!(upgraded.metrics.refuted, 0);
+        assert_eq!(upgraded.metrics.memory_pending, 0);
         assert!(valid(&upgraded));
         let migrated = scheduler::Scheduler::new(upgraded, 1 << 20, None);
         assert_eq!(migrated.graph.lifts[0].slot, Some(LiftSlot::Primary));

@@ -43,10 +43,15 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                     "lift_hits" => "Parent models",
                     _ => name,
                 });
-            } else if id == "proof_frontier" {
+            } else if matches!(id, "proof_frontier" | "proof_frontier_v2") {
                 d["label"] = json!(match name {
                     "max_depth" => "Max depth",
                     "cache_hits" => "Cache hits",
+                    "witnesses" => "With model",
+                    "refuted" => "Refuted",
+                    "memory_pending" => "Waiting for memory",
+                    "proof_limits" => "Proof limits",
+                    "limited" if id == "proof_frontier_v2" => "Memory denials",
                     "limited" => "Memory skips",
                     _ => name,
                 });
@@ -207,14 +212,14 @@ fn bounds() -> Value {
     w
 }
 fn timeline() -> Value {
-    json!({"id":"timeline","title":"Root pass · reducer calls and exclusions by elapsed time",
+    json!({"id":"timeline","title":"Root work · starts and local cuts, including nested calls",
     "kind":"chart","datasets":["rule_calls","rule_cuts"],"option":{
     "xAxis":{"type":"value","name":"s","min":0},
     "yAxis":{"type":"category","axisLabel":{"interval":0}},
     "series":[
        {"type":"scatter","name":"Started","symbol":"circle","symbolSize":14,"datasetIndex":0,
         "encode":{"x":"wall","y":"rule","tooltip":["rule","wall","count","span_us"]}},
-       {"type":"scatter","name":"Excluded","symbol":"diamond","symbolSize":10,"datasetIndex":1,
+       {"type":"scatter","name":"Local cut","symbol":"diamond","symbolSize":10,"datasetIndex":1,
         "encode":{"x":"wall","y":"rule","tooltip":["rule","wall","count","span_us"]}}
     ]}})
 }
@@ -236,12 +241,15 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  json!({"id":"result","kind":"kpi","title":"Result","datasets":["outcome"],"field":"result","reduce":"last"}),
  bounds(),
  timeline(),
- json!({"id":"tree","kind":"table","title":"Proof frontier · current target","datasets":["proof_frontier"]}),
- json!({"id":"child_rules","kind":"table","title":"Frontier rules including root revisits · current target","datasets":["descendant_rules"]}),
- json!({"id":"bridge","kind":"table","title":"CPU ↔ GPU · current target","datasets":["exchange"]}),
- json!({"id":"root_decisions","kind":"table","title":"Current target · which root rules ran and why others were skipped","datasets":["root_pass"]}),
+ json!({"id":"tree","kind":"table","title":"Current frontier · closed nodes include models and refutations","datasets":["proof_frontier_v2"],
+ "description":"Closed equals nodes with a verified model plus refuted nodes. Exclusions count parent directions ruled out by child refutations. One shared child can rule out several directions. Memory denials accumulate across runs. Waiting for memory counts distinct open nodes currently postponed."}),
+ json!({"id":"child_rules","kind":"table","title":"Current frontier · child nodes, root revisits and nested calls","datasets":["descendant_rules"],
+ "description":"Includes work restored for this target. Prunes count local cuts. Successful lifts appear as parent models in the CPU ↔ GPU table."}),
+ json!({"id":"bridge","kind":"table","title":"Current target · CPU ↔ GPU and parent models from Lift","datasets":["exchange"]}),
+ json!({"id":"root_decisions","kind":"table","title":"Initial root pass only · direct rule probes for this target","datasets":["root_pass"],
+ "description":"Skipped applies only to the initial root. A rule can still run on a smaller quotient, inside another rule or when a child refutation reaches the parent. Resume may show the saved root decisions."}),
  chart("frontier","Current grid by winning rule","progress","wall","Cells","",&fields),
- chart("cost","Root passes · inclusive rule time and yield","rule_cost","rule","Share %","Cuts/s",&["share","yield_sec"]),
+ chart("cost","Root work · inclusive rule time and local cuts per second","rule_cost","rule","Share %","Cuts/s",&["share","yield_sec"]),
  chart("walk","Flip rate and cumulative lifts","walks","wall","M flips/s","Lifts",&["cpu","cuda","lifts"]),
  chart("hist","Best residual rank per lift","histogram","residual_rank","Lifts","",&["hits"]),
  chart("sizes","Certificate transport","progress","wall","kB","",&["raw","zstd"]),
@@ -249,7 +257,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  json!({"id":"score","kind":"table","title":"Certificate and formalization","datasets":["proof"]}),
  json!({"id":"jobs","kind":"table","title":"Constructive targets","datasets":["targets"]}),
  json!({"id":"counts","kind":"table","title":"Exact flip counts","datasets":["flip_counts"]}),
- json!({"id":"breakdown","kind":"table","title":"Rule totals · all root passes","datasets":["rule_totals"]})
+ json!({"id":"breakdown","kind":"table","title":"All root passes · totals including nested calls","datasets":["rule_totals"]})
  ]);
     let mut run = json!({"cadence_s":cadence});
     if seconds > 0 {
@@ -258,13 +266,13 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
     let description = concat!(
         "The shortest verified decomposition gives an upper bound. The lower bound is the number of terms proved necessary. ",
         "Gap is their difference. EXACT means both agree. SAT and UNSAT decide the requested target. A timeout leaves it unresolved. ",
-        "When the root pass leaves a target open, the CPU can explore quotient nodes. ",
-        "The proof frontier, descendant rules and CPU ↔ GPU tables include restored work for the current target. ",
-        "Exclusions count directions ruled out by child proofs. A lift attempt tries to recover a parent decomposition. ",
+        "Root decisions describe direct probes on the initial tensor. A skipped probe can run later on a quotient or in a nested call. ",
+        "Frontier counters include child work, root revisits and lifts for the current target, including restored work. ",
+        "Closed nodes include models and refutations. Exclusions count parent directions ruled out by child refutations. ",
         "Timeline markers group root pass events by rule in 100 ms intervals. The time is the first event and the span covers the first to last event in microseconds. ",
         "Engine identifies the flip backend. Flips shows the count and average per second for this run. Σ Flips includes all previous runs in this chain. ",
         "K, M, B and T denote thousands, millions, billions and trillions. ",
-        "Rule totals add calls, exclusions and inclusive time across root passes and runs. Shares use the sum of measured rule times. ",
+        "Root totals include nested calls and local cuts across targets and runs. Shares use the sum of inclusive rule times. ",
         "Lean coverage counts rule files with checked theorems."
     );
     let mut definition = json!({"run":run,"description":description,
@@ -277,6 +285,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  dataset("root_pass","snapshot","rule action shape target reason"),
  dataset("descendant_rules","snapshot","rule ran_count prunes time_ms"),
  dataset("proof_frontier","snapshot","expanded open closed max_depth cache_hits exclusions restored memory limited"),
+ dataset("proof_frontier_v2","snapshot","expanded open closed witnesses refuted max_depth cache_hits exclusions restored memory limited memory_pending proof_limits"),
  dataset("exchange","snapshot","dispatched candidates lifted gpu_lifts lift_hits"),
  dataset("decision","snapshot","gap verdict stage"),
  dataset("walks","append","wall cpu cuda lifts"),
@@ -288,7 +297,7 @@ pub fn definition_for(cadence: u64, seconds: u64, grid: bool) -> Value {
  {"title":"Search","panels":[
  {"title":"Rank bounds","columns":3,"widgets":KPI.iter().map(|x|x.0).collect::<Vec<_>>()},
  {"title":"Convergence","columns":1,"widgets":["bounds"]},
- {"title":"CPU reductions","columns":1,"widgets":["tree","timeline","child_rules","root_decisions"]},
+ {"title":"CPU reductions","columns":1,"widgets":["tree","child_rules","root_decisions","timeline"]},
  {"title":"Mixed projections","columns":1,"widgets":["frontier"]},
  {"title":"Rule efficiency","columns":2,"widgets":["cost","breakdown"]},
  {"title":"Construction and lifting","columns":2,"widgets":["walk","hist","counts","jobs","bridge"]},

@@ -18,6 +18,7 @@ pub struct Grid {
 pub enum Step {
     Flat(u8),
     Packing(u8, u8),
+    PairPacking(u8),
     Contract(u8, u32),
     Dual(u8, Vec<(u32, u16)>),
     SubspaceDual(u8, Vec<u128>),
@@ -56,7 +57,7 @@ impl Step {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Flat(_) => "Concision",
-            Self::Packing(..) => "Packing",
+            Self::Packing(..) | Self::PairPacking(_) => "Packing",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -123,8 +124,10 @@ pub fn low_span(t: &TensorF2, cap: usize) -> Option<usize> {
     Some(k)
 }
 pub fn valid_classes(t: &TensorF2) -> bool {
-    let [a, b, _] = t.dims;
-    a + b <= 16 && a * b <= 64
+    valid_class_shape(t.dims)
+}
+pub fn valid_class_shape([a, b, _]: [usize; 3]) -> bool {
+    a.saturating_add(b) <= 16 && a * b <= 64
 }
 pub fn verify(t: &TensorF2, r: usize, p: &Step) -> Result<()> {
     t.validate()?;
@@ -140,6 +143,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
     };
     match p {
         Step::Flat(a) => ensure!(t.support(axis(a)?).len() > r, "flattening"),
+        Step::PairPacking(a) => crate::pair_packing::verify(t, axis(a)?, r)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

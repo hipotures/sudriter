@@ -270,10 +270,10 @@ impl Live {
             "FAILED" => "Run failed".to_string(),
             "WARMUP" => format!("{} searching for a shorter decomposition", self.engine),
             "BOUNDARY_RACE" if self.engine == "—" => "Measuring CPU reductions".to_string(),
-            "BOUNDARY_RACE" if tree.idle && tree.limited > 0 => {
+            "BOUNDARY_RACE" if tree.idle && tree.memory_pending > 0 => {
                 format!(
-                    "CPU frontier at memory limit · {} searching for {target}",
-                    self.engine
+                    "{} nodes waiting for memory · {} searching for {target}",
+                    tree.memory_pending, self.engine
                 )
             }
             "BOUNDARY_RACE"
@@ -425,15 +425,23 @@ impl Live {
             let rows = if m.cut { &mut cuts } else { &mut calls };
             rows.push(json!({"wall":m.first_ns as f64/1e9,"rule":NAMES[m.rule],"count":m.count,"span_us":(m.last_ns-m.first_ns)/1000}));
         }
+        // Visualis continuation links require unchanged declarations for old
+        // dataset IDs. Emit the same observation to both table versions.
+        let front = json!({"expanded":tree.expanded,"open":tree.open,"closed":tree.closed,
+            "max_depth":tree.max_depth,"cache_hits":tree.cache_hits,"exclusions":tree.exclusions,
+            "restored":tree.restored,"memory":tree.bytes as f64 / 1_048_576.0,"limited":tree.limited});
+        let mut detailed = front.clone();
+        detailed["witnesses"] = json!(tree.witnesses);
+        detailed["refuted"] = json!(tree.refuted);
+        detailed["memory_pending"] = json!(tree.memory_pending);
+        detailed["proof_limits"] = json!(tree.proof_limits);
         v.sample(
             status,
             json!({"history":history,"progress":[row],"rule_totals":totals,"targets":targets,
             "outcome":[{"result":self.result_line(best,lower,tree)}],"rule_calls":calls,"rule_cuts":cuts,"rule_cost":costs,"milestones":milestones,
             "root_pass":metrics::root_pass(c),
             "descendant_rules":descendants,
-            "proof_frontier":[{"expanded":tree.expanded,"open":tree.open,"closed":tree.closed,
-                "max_depth":tree.max_depth,"cache_hits":tree.cache_hits,"exclusions":tree.exclusions,
-                "restored":tree.restored,"memory":tree.bytes as f64 / 1_048_576.0,"limited":tree.limited}],
+            "proof_frontier":[front],"proof_frontier_v2":[detailed],
             "exchange":[{"dispatched":tree.dispatched,"candidates":tree.candidates,"lifted":tree.lifted,
                 "gpu_lifts":tree.gpu_lifts,"lift_hits":tree.lift_hits}],
             "flip_summary":[flips],"flip_counts":run.rows(cumulative),

@@ -20,16 +20,28 @@ pub(super) fn decide(
     bans: &[(u8, u32, Step)],
     rule: RuleId,
 ) -> RuleOutcome {
-    let t = &s.tensor;
-    if !fits(s) {
-        return Open;
-    }
     let mut deny = [vec![], vec![]];
     for &(a, x, _) in bans {
         deny[a as usize].push(x)
     }
-    s.classes(b.optimized, &deny, |c| {
-        let r = if bans.is_empty() {
+    decide_in(s, b, &deny, rule, || bans.to_vec())
+}
+
+// Keep potentially large quotient proofs borrowed while trying other axes.
+// Materialize the proof tree only once a complete partition closes.
+pub(super) fn decide_in(
+    s: &NodeState,
+    b: &Budget,
+    deny: &[Vec<u32>; 2],
+    rule: RuleId,
+    evidence: impl FnOnce() -> Vec<(u8, u32, Step)>,
+) -> RuleOutcome {
+    let t = &s.tensor;
+    if !fits(s) {
+        return Open;
+    }
+    s.classes(b.optimized, deny, |c| {
+        let r = if deny.iter().all(Vec::is_empty) {
             s.cap
         } else {
             s.cap.min(c.ambient())
@@ -65,7 +77,7 @@ pub(super) fn decide(
         }
         Excluded(match rule {
             RuleId::Q4 => Step::Four(trace),
-            RuleId::RestrictedRQ => Step::Restricted(bans.to_vec(), trace),
+            RuleId::RestrictedRQ => Step::Restricted(evidence(), trace),
             _ => Step::Labels(trace),
         })
     })

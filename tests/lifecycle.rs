@@ -189,7 +189,18 @@ fn validate(root: &Path, id: &str, heartbeat: &Value, phase: &str, from: Option<
         if phase == "SAT" { "SAT" } else { "UNKNOWN" }
     );
     let metrics = &heartbeat["frontier"];
+    let detail = &data["proof_frontier_v2"][0];
+    for (field, value) in data["proof_frontier"][0].as_object().unwrap() {
+        assert_eq!(&detail[field.as_str()], value, "{field}");
+    }
+    let count = |field: &str| metrics[field].as_u64().unwrap();
+    assert_eq!(count("closed"), count("witnesses") + count("refuted"));
+    assert!(count("memory_pending") <= count("open"));
     for (dataset, fields) in [
+        (
+            "proof_frontier_v2",
+            &["witnesses", "refuted", "memory_pending", "proof_limits"][..],
+        ),
         (
             "proof_frontier",
             &[

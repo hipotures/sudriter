@@ -17,20 +17,171 @@ fn key(t: &TensorF2, cap: usize) -> u64 {
 }
 
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+enum Tier {
+    Revisit,
+    RootSample,
+    Explore,
+}
+
+#[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 struct Priority {
-    normal: bool,
+    tier: Tier,
     gap: usize,
-    volume: usize,
     density: Reverse<usize>,
+    shape: usize,
     age: u64,
     id: Id,
+}
+
+// On each factor a proper subspace contains at most half the vectors.
+// Below this deletion threshold the remaining simple products span the
+// entire ambient space. A projection on another axis preserves that fact.
+// No rotation can then fit the five-generator trace at a higher cap.
+fn restriction_can_fit(dims: [usize; 3], cap: usize, excluded: &[Vec<u32>; 3]) -> bool {
+    cap <= dims.into_iter().max().unwrap() + 5
+        || dims
+            .into_iter()
+            .zip(excluded)
+            .any(|(n, xs)| xs.len() >= 1usize << (n - 1))
+}
+
+// A checkpoint can predate a stronger packing bound. Refresh only the
+// original tensor, independently of the saved graph and probe decisions.
+// Inconclusive or uncheckable hints leave all pending work untouched.
+fn refresh_packing(root: &Node, b: &Budget) -> Option<(Step, Recipe)> {
+    let mut state = NodeState::new(root.tensor.clone(), root.cap);
+    match dispatch(&rules::packing::Packing, &mut state, EventMask::ROOT, b) {
+        RuleOutcome::Excluded(p) => {
+            sudriter_cert::verify(&root.tensor, root.cap, &p).ok()?;
+            let recipe = Recipe::local(&root.tensor, root.cap, &p)?;
+            Some((p, recipe))
+        }
+        RuleOutcome::Open => {
+            if !b.expired()
+                && let Some(lower) = state.checked_root_lower()
+            {
+                b.stats.root_lower.fetch_max(lower as u64, Relaxed);
+            }
+            None
+        }
+        RuleOutcome::Model(_) => None,
+    }
+}
+
+// Try a low-cost basis of matrix slices in each mode. A basis H of
+// contraction masks gives T = sum_i (H^-1 e_i) ⊗ (H_i T). Factor each
+// matrix by eliminating a pivot column at a time. This gives only models.
+// The coordinator checks every coefficient before accepting one.
+fn slice_model(t: &TensorF2, cap: usize, b: &Budget) -> Option<Vec<Term>> {
+    for (axis, n) in t.dims.into_iter().enumerate() {
+        if b.expired() {
+            return None;
+        }
+        // At most 1023 masks per mode, even at dimension 32. On larger
+        // modes keep all units and pair sums, without an exponential table.
+        let masks = if n <= 10 {
+            (1..1u32 << n).take(b.nodes).collect::<Vec<_>>()
+        } else {
+            (0..n)
+                .flat_map(|i| (0..=i).map(move |j| (1u32 << i) | (1u32 << j)))
+                .take(b.nodes)
+                .collect()
+        };
+        let mut costs = Vec::with_capacity(masks.len());
+        for (i, h) in masks.into_iter().enumerate() {
+            if i.is_multiple_of(32) && b.expired() {
+                return None;
+            }
+            costs.push((rank(t.contraction(axis, h)), h));
+        }
+        costs.sort_unstable();
+        let mut pivots = [0; 32];
+        let mut basis = Vec::with_capacity(n);
+        let mut size = 0;
+        for (cost, h) in costs {
+            if sudriter_cert::insert(&mut pivots, h) {
+                size += cost;
+                basis.push(h);
+                if size > cap || basis.len() == n {
+                    break;
+                }
+            }
+        }
+        if size > cap || basis.len() < n {
+            continue;
+        }
+        let inverse = generate::inverse(&basis)?;
+        let mut terms = Vec::with_capacity(size);
+        for (i, h) in basis.into_iter().enumerate() {
+            let x = sudriter_cert::image(&inverse, 1 << i);
+            let mut rows = t.contraction(axis, h);
+            while let Some(&v) = rows.iter().find(|&&v| v != 0) {
+                let bit = v & v.wrapping_neg();
+                let mut term = [0; 3];
+                term[axis] = x;
+                term[if axis == 2 { 1 } else { 2 }] = v;
+                for (j, row) in rows.iter_mut().enumerate() {
+                    if *row & bit != 0 {
+                        *row ^= v;
+                        term[usize::from(axis == 0)] |= 1 << j;
+                    }
+                }
+                terms.push(term);
+            }
+        }
+        return Some(terms);
+    }
+    None
+}
+
+#[cfg(test)]
+mod overflow_tests;
+
+// When the graph cannot admit a child, try to construct a parent model
+// without retaining that child. No negative decision is possible here.
+// A failed trial must leave the exact generator cursor unchanged.
+fn projected_model(
+    t: &TensorF2,
+    cap: usize,
+    axis: usize,
+    xs: &[u32],
+    b: &Budget,
+) -> Option<Vec<Term>> {
+    let child_cap = cap.checked_sub(1)?;
+    if axis >= 3 || t.dims[axis] < 2 || xs.is_empty() || b.nodes == 0 {
+        return None;
+    }
+    let per_child = b.limited((b.nodes / xs.len()).max(1));
+    for &x in xs.iter().take(b.nodes) {
+        if b.expired() {
+            return None;
+        }
+        if !valid(x, t.dims[axis]) {
+            continue;
+        }
+        let (q, transport) = geometry::child(t, axis, x);
+        let Some(mut w) = slice_model(&q, child_cap, &per_child) else {
+            continue;
+        };
+        transport.restore(&mut w);
+        if let Some(model) = lifting::lift_chunk(t, axis, x, &w, cap, 0, &per_child).model {
+            return Some(model);
+        }
+    }
+    None
 }
 
 #[derive(Default)]
 struct Links {
     parents: Vec<(Id, Edge)>,
     live: usize,
+    // Both hints are derived from the graph and rebuilt on resume.
+    cuts: usize,
+    cursor: Option<(usize, u32, u64)>,
     queued: Option<Priority>,
+    // One node can leave multiple stale (cost, id) retry entries.
+    // Count it once until it wakes, closes or loses its last live parent.
+    memory_wait: bool,
     running: bool,
     retry: bool,
     restored_closed: bool,
@@ -47,9 +198,15 @@ pub(super) struct Scheduler<'a> {
     // Nodes unable to grow keep their cursor in the graph. Retry only when
     // enough space has been released, or after a resume with a larger limit.
     deferred: BTreeSet<(usize, Id)>,
+    // At most one bounded scan of the existing DAG per invocation.
+    sweep: Option<std::ops::Range<Id>>,
+    trials: Option<std::ops::Range<Id>>,
     // At most one overflow alternative per edge. Stop accepting additional
     // device models while these slots are in use, including by in-flight jobs.
     overflow: usize,
+    // Sample the top of a high-slack search before diving into it. This
+    // is an ordering hint only and never limits the final cover width.
+    root_sample: usize,
     seed: Option<&'a [Term]>,
 }
 
@@ -61,10 +218,18 @@ enum Work {
         blocked: [Vec<u32>; 3],
         bans: Vec<(u8, u32, Step)>,
     },
+    Pressure {
+        leaf: bool,
+    },
+    Trial {
+        axis: usize,
+        xs: Vec<u32>,
+    },
     Lift(LiftJob),
 }
 enum Update {
     Local(u64, RuleOutcome, Option<(usize, u32)>, bool),
+    Pressure(RuleOutcome),
     Lift(LiftJob, lifting::Chunk),
 }
 struct Completion {
@@ -90,11 +255,32 @@ impl Work {
                     rules::revisit(&s, &b, EventMask::EXCLUSION_ADDED, &bans)
                 };
                 let cover = if matches!(result, RuleOutcome::Open) && s.cap() > 0 {
-                    geometry::choose_cover(s.tensor(), &excluded, &blocked)
+                    geometry::choose_cover(s.tensor(), s.cap(), &excluded, &blocked)
                 } else {
                     None
                 };
                 Update::Local(revision, result, cover, b.expired())
+            }
+            Self::Pressure { leaf } => {
+                let result = if let Some(w) = slice_model(s.tensor(), s.cap(), &b) {
+                    RuleOutcome::Model(w)
+                } else if leaf && s.cap() <= s.tensor().dims.into_iter().max().unwrap() + 7 {
+                    // Retry the finite rules with a larger allowance only
+                    // on leaves. Never unfold a saved subtree in this pass.
+                    rules::solve(&mut s, &b)
+                } else {
+                    RuleOutcome::Open
+                };
+                Update::Pressure(result)
+            }
+            Self::Trial { axis, xs } => {
+                let w = measured(
+                    &b,
+                    RuleId::Lift,
+                    || projected_model(s.tensor(), s.cap(), axis, &xs, &b),
+                    |_| false,
+                );
+                Update::Pressure(w.map_or(RuleOutcome::Open, RuleOutcome::Model))
             }
             Self::Lift(job) => {
                 let chunk = measured(
@@ -120,7 +306,7 @@ impl Work {
         exchange.observe(
             start,
             Instant::now(),
-            u64::from(matches!(update, Update::Local(..))),
+            u64::from(!matches!(update, Update::Lift(..))),
             calls,
         );
         Completion {
@@ -133,7 +319,20 @@ impl Work {
 
 impl<'a> Scheduler<'a> {
     pub(super) fn new(graph: Snapshot, limit: usize, seed: Option<&'a [Term]>) -> Self {
+        let root = &graph.nodes[0];
+        let root_sample = if root.cap > root.tensor.dims.into_iter().max().unwrap() + 5 {
+            // A normalized child packs its two shortest axes. Use at most
+            // an eighth of the budget for this initial breadth preference.
+            let max_charge = 1024
+                + root.tensor.bits.len() * 4
+                + root.cap * size_of::<Term>()
+                + Node::edge_bytes(root.cap - 1);
+            (limit / 8 / max_charge).clamp(1, 128)
+        } else {
+            0
+        };
         let mut s = Self {
+            root_sample,
             overflow: graph
                 .lifts
                 .iter()
@@ -143,11 +342,14 @@ impl<'a> Scheduler<'a> {
             limit,
             seed,
             deferred: Default::default(),
+            sweep: None,
+            trials: None,
             links: vec![],
             index: HashMap::new(),
             ready: BTreeSet::new(),
             fifo: BTreeSet::new(),
         };
+        s.graph.metrics.memory_pending = 0;
         for (id, node) in s.graph.nodes.iter_mut().enumerate() {
             // Waiting is local to one invocation. A resumed leaf may have
             // missed its entire pass, and a parent must re-evaluate its cuts.
@@ -170,6 +372,7 @@ impl<'a> Scheduler<'a> {
         for (parent, node) in s.graph.nodes.iter().enumerate() {
             for &edge in &node.edges {
                 s.links[edge.to].parents.push((parent, edge));
+                s.links[parent].cuts += usize::from(s.graph.nodes[edge.to].refuted());
             }
         }
         s.attach(0);
@@ -206,11 +409,33 @@ impl<'a> Scheduler<'a> {
         }
     }
     fn remove(&mut self, id: Id) {
+        if std::mem::take(&mut self.links[id].memory_wait) {
+            self.graph.metrics.memory_pending -= 1;
+        }
         if let Some(p) = self.links[id].queued.take() {
             self.graph.nodes[id].queued_at = None;
             self.fifo.remove(&(p.age, id));
             self.ready.remove(&p);
         }
+    }
+    // Each edge spends a term and projects away one dimension. Additional
+    // support loss makes a quotient easier to model. Above the finite-rule
+    // range, favor generators which retained the most support. Always run
+    // a fresh child and any new exclusions at the unmodified gap.
+    fn queue_gap(root: &Node, node: &Node) -> usize {
+        let dims = node.tensor.dims;
+        let gap = node.cap.saturating_sub(dims.into_iter().max().unwrap());
+        if gap <= 5 || !matches!(node.phase, Phase::Generate { .. }) {
+            return gap;
+        }
+        let depth = root.cap.saturating_sub(node.cap);
+        let loss = root
+            .tensor
+            .dims
+            .iter()
+            .sum::<usize>()
+            .saturating_sub(dims.iter().sum::<usize>() + depth);
+        gap.saturating_add(loss)
     }
     fn schedule(&mut self, id: Id) {
         self.remove(id);
@@ -223,16 +448,26 @@ impl<'a> Scheduler<'a> {
             return;
         }
         let d = node.tensor.dims;
-        let cuts = node
-            .edges
-            .iter()
-            .filter(|e| self.graph.nodes[e.to].refuted())
-            .count();
+        let cuts = self.links[id].cuts;
+        let tier = if matches!(node.phase, Phase::Revisit) {
+            Tier::Revisit
+        } else if self.root_sample > 0
+            && ((id == 0 && node.edges.len() < self.root_sample)
+                || (matches!(node.phase, Phase::Fresh) && node.cap + 1 == self.graph.nodes[0].cap))
+        {
+            Tier::RootSample
+        } else {
+            Tier::Explore
+        };
+        let volume = d.iter().product::<usize>();
         let p = Priority {
-            normal: !matches!(node.phase, Phase::Revisit),
-            gap: node.cap.saturating_sub(*d.iter().max().unwrap()),
-            volume: d.iter().product(),
+            tier,
+            gap: Self::queue_gap(&self.graph.nodes[0], node),
             density: Reverse(1024 * cuts / node.edges.len().max(1)),
+            // If quotienting lowered the flattening too, the gap did not
+            // change. Run the smaller child before the parent generates
+            // hundreds more siblings which a witness may then cancel.
+            shape: volume,
             age: node.queued_at.unwrap_or(self.graph.sequence),
             id,
         };
@@ -255,6 +490,8 @@ impl<'a> Scheduler<'a> {
 
     fn postpone(&mut self, id: Id, bytes: usize) {
         self.remove(id);
+        self.links[id].memory_wait = true;
+        self.graph.metrics.memory_pending += 1;
         self.deferred.insert((bytes, id));
     }
     fn release(&mut self, bytes: usize) {
@@ -266,6 +503,11 @@ impl<'a> Scheduler<'a> {
             self.deferred.pop_first();
             self.schedule(id);
         }
+    }
+
+    // Keep room for local proof recipes across all optional allocations.
+    fn proof_reserve(&self) -> usize {
+        (self.limit / 32).min(1 << 20)
     }
 
     /// The hash is only a bucket selector. Full bits must agree, including
@@ -285,9 +527,10 @@ impl<'a> Scheduler<'a> {
                 })
             })
             .copied();
+        let reserve = self.proof_reserve();
         let to = if let Some(id) = found {
-            if !self.room(edge_bytes) {
-                self.postpone(parent, edge_bytes);
+            if !self.room(edge_bytes + reserve) {
+                self.postpone(parent, edge_bytes + reserve);
                 return None;
             }
             self.graph.metrics.cache_hits += 1;
@@ -295,8 +538,6 @@ impl<'a> Scheduler<'a> {
         } else {
             let child = Node::new(tensor, cap);
             let charge = child.bytes() + edge_bytes;
-            // Keep some additional space for local proof recipes.
-            let reserve = (self.limit / 32).min(1 << 20);
             if !self.room(charge + reserve) {
                 self.postpone(parent, charge + reserve);
                 return None;
@@ -316,7 +557,7 @@ impl<'a> Scheduler<'a> {
         };
         let e = Edge { axis, x, to };
         self.graph.metrics.bytes += edge_bytes as u64;
-        self.graph.nodes[parent].edges.push(e);
+        self.graph.nodes[parent].insert_edge(e);
         self.links[to].parents.push((parent, e));
         self.attach(to);
         if self.graph.nodes[to].closed() {
@@ -338,9 +579,10 @@ impl<'a> Scheduler<'a> {
         }
         let (_, transform) = geometry::child(&self.graph.nodes[parent].tensor, edge.axis, edge.x);
         transform.restore(&mut terms);
+        let reserve = self.proof_reserve();
         let slot = match kind {
             LiftSlot::Primary => Some(LiftSlot::Primary),
-            LiftSlot::Alternate if self.room(LiftJob::charge(terms.len())) => None,
+            LiftSlot::Alternate if self.room(LiftJob::charge(terms.len()) + reserve) => None,
             LiftSlot::Alternate => {
                 self.overflow += 1;
                 Some(LiftSlot::Alternate)
@@ -365,6 +607,7 @@ impl<'a> Scheduler<'a> {
     }
     fn propagate(&mut self, parent: Id, e: Edge) {
         if self.graph.nodes[e.to].refuted() {
+            self.links[parent].cuts += 1;
             self.graph.metrics.exclusions += 1
         }
         if self.graph.nodes[parent].closed() {
@@ -392,8 +635,7 @@ impl<'a> Scheduler<'a> {
             return;
         }
         self.graph.metrics.bytes += delta as u64;
-        self.graph.metrics.closed += 1;
-        self.graph.metrics.open -= 1;
+        self.graph.metrics.close(self.graph.nodes[id].refuted());
         if id == 0 {
             self.remove(id);
             // The common stop token cancels the entire graph in constant time.
@@ -444,50 +686,143 @@ impl<'a> Scheduler<'a> {
 
     /// Generate just one missing edge. Previously closed edges are reused
     /// even if a different hyperplane has become cheaper.
-    fn generate(&mut self, id: Id, axis: usize, h: u32, mut next: u32, exchange: &dyn Exchange) {
+    fn generate(&mut self, id: Id, axis: usize, h: u32, mut next: u64, exchange: &dyn Exchange) {
         let n = self.graph.nodes[id].tensor.dims[axis];
-        while next < 1 << n {
-            if parity(next, h) == 1 && self.graph.nodes[id].edge(axis, next).is_none() {
-                let Some(e) = self.connect(id, axis, next) else {
-                    return;
-                };
-                if !self.graph.nodes[e.to].closed()
-                    && (self.graph.metrics.expanded < 16
-                        || self.graph.metrics.expanded.is_multiple_of(16))
-                {
-                    self.send(e.to, exchange)
+        // Inspect at most a small chunk of already-admitted edges per turn.
+        // Each stored cursor covers a prefix of immutable graph edges.
+        for _ in 0..64 {
+            let Some(x) = geometry::next_direction(n, h, next) else {
+                if self.graph.cover_refuted(id, axis, h) {
+                    if self.graph.cover_fits(id, axis, h) {
+                        self.settle(id, Phase::Refuted(Recipe::Cover(axis, h)));
+                        return;
+                    }
+                    // Search can reach wider covers than the SDT v2 opcode
+                    // can express. Such a cover cannot be used as evidence.
+                    self.graph.metrics.proof_limits += 1;
                 }
-                // Cache hits on a solved child have already queued a revisit.
-                if matches!(self.graph.nodes[id].phase, Phase::Generate { .. }) {
-                    self.graph.nodes[id].phase = Phase::Generate {
-                        axis,
-                        h,
-                        next: next + 1,
-                    };
-                    self.schedule(id);
-                }
-                return;
-            }
-            next += 1;
-        }
-        let node = &self.graph.nodes[id];
-        if directions(n, h).iter().all(|&x| {
-            node.edge(axis, x)
-                .is_some_and(|e| self.graph.nodes[e.to].refuted())
-        }) {
-            if id == 0 && !self.graph.cover_fits(id, axis, h) {
-                self.graph.metrics.proof_limits += 1;
                 self.graph.nodes[id].phase = Phase::Waiting;
                 return;
+            };
+            next = u64::from(x) + 1;
+            if self.graph.nodes[id].edge(axis, x).is_some() {
+                continue;
             }
-            self.settle(id, Phase::Refuted(Recipe::Cover(axis, h)));
-        } else {
-            self.graph.nodes[id].phase = Phase::Waiting;
+            let Some(e) = self.connect(id, axis, x) else {
+                // Allocation failed. The saved cursor still includes x.
+                return;
+            };
+            let child = &self.graph.nodes[e.to];
+            if matches!(child.phase, Phase::Fresh)
+                && !self.links[e.to].running
+                && child.cap >= child.tensor.bits.len()
+            {
+                // This entire cover is already blocked by a coordinate
+                // model. Return it before spawning more siblings, with the
+                // same parent notification and lifting as a worker model.
+                let terms = child.tensor.terms();
+                if child.tensor.verified(&terms) {
+                    self.settle(e.to, Phase::Witness(terms, Origin::Local));
+                }
+            } else if !child.closed()
+                && (self.graph.metrics.expanded < 16
+                    || self.graph.metrics.expanded.is_multiple_of(16))
+            {
+                self.send(e.to, exchange)
+            }
+            break;
+        }
+        self.links[id].cursor = Some((axis, h, next));
+        // A cache hit on a solved child already queued a revisit.
+        if matches!(self.graph.nodes[id].phase, Phase::Generate { .. }) {
+            self.graph.nodes[id].phase = Phase::Generate { axis, h, next };
+            self.schedule(id);
         }
     }
 
+    fn idle(&self) -> bool {
+        self.ready.is_empty()
+            && self.graph.lifts.is_empty()
+            && self.trials.as_ref().is_none_or(|ids| ids.is_empty())
+            && (self.deferred.is_empty() || self.sweep.as_ref().is_some_and(|ids| ids.is_empty()))
+    }
+
+    // Only while the bridge would otherwise be parked. Allow one finite
+    // batch per live, memory-blocked generator, after regular lifts and
+    // the initial sweep are exhausted. Never alter the admitted prefix.
+    fn trial(&mut self) -> Option<(Id, Work)> {
+        let ids = self.trials.get_or_insert(0..self.graph.nodes.len());
+        for id in ids.by_ref().take(128) {
+            let link = &self.links[id];
+            if !link.memory_wait || link.live == 0 || link.running || link.queued.is_some() {
+                continue;
+            }
+            let node = &self.graph.nodes[id];
+            let Phase::Generate { axis, h, next } = node.phase else {
+                continue;
+            };
+            let mut cursor = next;
+            let mut xs = Vec::new();
+            for _ in 0..128 {
+                let Some(x) = geometry::next_direction(node.tensor.dims[axis], h, cursor) else {
+                    break;
+                };
+                if node.edge(axis, x).is_none() {
+                    xs.push(x);
+                }
+                cursor = u64::from(x) + 1;
+            }
+            if !xs.is_empty() {
+                return Some((id, Work::Trial { axis, xs }));
+            }
+        }
+        None
+    }
+
+    fn pressure(&mut self) -> Option<(Id, Work)> {
+        if self.deferred.is_empty() {
+            return None;
+        }
+        // Freeze the upper bound. Even if charged lift jobs release space,
+        // newly admitted nodes cannot extend or restart this pass. Cap the
+        // coordinator work between cancellation and device-queue checks.
+        let ids = self.sweep.get_or_insert(0..self.graph.nodes.len());
+        for id in ids.by_ref().take(128) {
+            let link = &self.links[id];
+            let node = &self.graph.nodes[id];
+            if link.live == 0 || link.running || link.queued.is_some() || node.closed() {
+                continue;
+            }
+            // Like Lift, this reads only the immutable tensor and cap. Do
+            // not claim the generator or suppress a concurrent parent wake.
+            let leaf = id != 0 && node.edges.is_empty();
+            return Some((id, Work::Pressure { leaf }));
+        }
+        None
+    }
+
+    // A pressure pass can rescan 65,536 cells while a lift advances a
+    // single Gray chunk. Give each sweep a share of the FIFO rotation,
+    // with more frequent admissions as the lift backlog shrinks. Power
+    // of two periods guarantee a turn even when the backlog fluctuates.
+    fn sweep_period(backlog: usize) -> u64 {
+        backlog.div_ceil(32).clamp(4, 256).next_power_of_two() as u64
+    }
+
     fn work(&mut self, turn: u64, exchange: &dyn Exchange) -> Result<Option<(Id, Work)>> {
-        if turn.is_multiple_of(4) || self.ready.is_empty() {
+        // A saturated graph may retain millions of Gray chunks. Share
+        // admissions with FIFO lifts only once ordinary work is drained.
+        if self.ready.is_empty()
+            && (self.graph.lifts.is_empty()
+                || turn.is_multiple_of(Self::sweep_period(self.graph.lifts.len())))
+            && let Some(work) = self.pressure()
+        {
+            return Ok(Some(work));
+        }
+        // Continue every fiber in FIFO order. While competing with active
+        // high-slack reductions, reserve fewer turns for long Gray walks.
+        let lift_period = if self.root_sample > 0 { 8 } else { 4 };
+        if turn.is_multiple_of(lift_period) || self.ready.is_empty() {
             while let Some(job) = self.graph.lifts.pop_front() {
                 if self.links[job.parent].live > 0 && !self.graph.nodes[job.parent].closed() {
                     return Ok(Some((job.parent, Work::Lift(job))));
@@ -495,10 +830,13 @@ impl<'a> Scheduler<'a> {
                 self.release_lift(&job);
             }
         }
+        if self.ready.is_empty() && self.trials.is_some() {
+            return Ok(self.trial());
+        }
         let Some(p) = self.ready.first().copied() else {
             return Ok(None);
         };
-        let id = if p.normal && turn % 16 == 15 {
+        let id = if turn % 16 == 15 {
             self.fifo.first().unwrap().1
         } else {
             p.id
@@ -520,15 +858,25 @@ impl<'a> Scheduler<'a> {
             exchange.exclude(excluded.clone())
         }
         let mut bans = Vec::new();
-        if !fresh && sudriter_cert::valid_classes(&node.tensor) && node.cap < node.tensor.bits.len()
+        if !fresh
+            && self.links[id].cuts != 0
+            && restriction_can_fit(node.tensor.dims, node.cap, &excluded)
         {
+            let eligible: [bool; 3] = std::array::from_fn(|axis| {
+                !excluded[axis].is_empty() && rules::can_revisit(&node.tensor, node.cap, axis)
+            });
             let mut fuel = ProofBudget::default();
+            // The checker accepts at most 65535 exclusions per Restricted
+            // node. A subset remains sound. Keep the full geometric masks.
             for &e in &node.edges {
-                if e.axis < 2 && self.graph.nodes[e.to].refuted() {
-                    let Ok(p) = self.graph.premise(id, e, 0, &mut fuel) else {
+                if eligible[e.axis] && self.graph.nodes[e.to].refuted() {
+                    let Ok(p) = self.graph.premise(id, e, 2, &mut fuel) else {
                         break;
                     };
                     bans.push((e.axis as u8, e.x, p));
+                    if bans.len() == u16::MAX as usize {
+                        break;
+                    }
                 }
             }
         }
@@ -571,6 +919,29 @@ impl<'a> Scheduler<'a> {
         self.graph.totals.include(&c.stats);
         let skip = self.links[id].live == 0 || self.graph.nodes[id].closed();
         match c.update {
+            Update::Pressure(outcome) => {
+                if skip {
+                    return Ok(());
+                }
+                self.graph.metrics.expanded += 1;
+                let node = &self.graph.nodes[id];
+                match outcome {
+                    RuleOutcome::Open => (),
+                    RuleOutcome::Model(w) => self.candidate(id, w, Origin::Local)?,
+                    RuleOutcome::Excluded(p) => {
+                        let Some(Recipe::Local(bytes)) = Recipe::local(&node.tensor, node.cap, &p)
+                        else {
+                            self.graph.metrics.proof_limits += 1;
+                            return Ok(());
+                        };
+                        // A failed optional result must not postpone a new
+                        // revisit or replace an existing generator cursor.
+                        if self.room(bytes.len()) {
+                            self.settle(id, Phase::Refuted(Recipe::Local(bytes)));
+                        }
+                    }
+                }
+            }
             Update::Lift(mut job, chunk) => {
                 let origin = job.origin;
                 if chunk.residual != usize::MAX {
@@ -620,11 +991,14 @@ impl<'a> Scheduler<'a> {
                                 // A new child result can also wake this node.
                                 return Ok(());
                             }
+                            let cursor = self.links[id].cursor;
                             self.graph.nodes[id].phase =
-                                cover.map_or(Phase::Waiting, |(axis, h)| Phase::Generate {
-                                    axis,
-                                    h,
-                                    next: 1,
+                                cover.map_or(Phase::Waiting, |(axis, h)| {
+                                    let next = match cursor {
+                                        Some((a, mask, offset)) if (axis, h) == (a, mask) => offset,
+                                        _ => 1,
+                                    };
+                                    Phase::Generate { axis, h, next }
                                 });
                         }
                         self.schedule(id)
@@ -673,8 +1047,9 @@ impl<'a> Scheduler<'a> {
             self.graph.metrics.expanded += 1;
             self.graph.root_pass = b.stats.root_pass.get().map(rules::RootPass::saved);
             if !matches!(result, RuleOutcome::Open) {
-                self.graph.metrics.closed = 1;
-                self.graph.metrics.open = 0;
+                self.graph
+                    .metrics
+                    .close(matches!(result, RuleOutcome::Excluded(_)));
                 return exchange.decide(result);
             }
             if b.expired() {
@@ -695,11 +1070,31 @@ impl<'a> Scheduler<'a> {
                 |r| r.iter().any(|&v| v > root.cap),
             );
             if let Some(axis) = ranks.iter().position(|&n| n > root.cap) {
-                return exchange.decide(RuleOutcome::Excluded(Step::Flat(axis as u8)));
+                let proof = Step::Flat(axis as u8);
+                let recipe = Recipe::local(&root.tensor, root.cap, &proof)
+                    .context("cannot record root flattening proof")?;
+                exchange.decide(RuleOutcome::Excluded(proof))?;
+                self.settle(0, Phase::Refuted(recipe));
+                return Ok(());
             }
             b.stats
                 .root_lower
                 .fetch_max(*ranks.iter().max().unwrap() as u64, Relaxed);
+            if !b.expired() {
+                let start = Instant::now();
+                let calls = &b.stats.calls[RuleId::Packing as usize];
+                let before = calls.load(Relaxed);
+                let result = pool.install(|| refresh_packing(root, b));
+                let ran = calls.load(Relaxed).saturating_sub(before);
+                if ran != 0 {
+                    exchange.observe(start, Instant::now(), 0, ran);
+                }
+                if let Some((proof, recipe)) = result {
+                    exchange.decide(RuleOutcome::Excluded(proof))?;
+                    self.settle(0, Phase::Refuted(recipe));
+                    return Ok(());
+                }
+            }
         }
         if exchange.enabled() {
             exchange.exclude(self.graph.masks(0).0);
@@ -745,18 +1140,31 @@ impl<'a> Scheduler<'a> {
                         let mut local = b.clone();
                         local.stats = Arc::default();
                         local.branch_stop = Some(self.links[id].cancel.clone());
+                        local.frontier = id != 0;
                         let gap = node
                             .cap
                             .saturating_sub(*node.tensor.dims.iter().max().unwrap());
                         // A bounded pass lets other leaves advance even if
                         // a nested exact search consumes its entire slice.
                         let scale = if gap <= 5 { 4 } else { 1 };
-                        local.nodes = if matches!(work, Work::Lift(_)) {
-                            local.nodes.clamp(1, 16384)
-                        } else {
-                            local.nodes.min(8192 * scale)
+                        local.nodes = match work {
+                            Work::Lift(_) => local.nodes.clamp(1, 16384),
+                            Work::Pressure { .. } | Work::Trial { .. } => {
+                                // Full per-cell allowances only for grids
+                                // with at most 64 cells. Otherwise preserve
+                                // the shared frontier budget across cells.
+                                let [a, b, _] = node.tensor.dims;
+                                local.frontier = a + b > 8;
+                                local.nodes.min(65536)
+                            }
+                            Work::Explore { .. } => local.nodes.min(8192 * scale),
                         };
-                        let millis = if self.links[id].retry { 128 } else { 32 };
+                        let millis =
+                            if self.links[id].retry || matches!(work, Work::Pressure { .. }) {
+                                128
+                            } else {
+                                32
+                            };
                         let slice = Duration::from_millis(millis * scale as u64);
                         let sender = tx.clone();
                         active += 1;
@@ -780,8 +1188,7 @@ impl<'a> Scheduler<'a> {
                     }
                     _ => (),
                 }
-                self.graph.metrics.idle =
-                    active == 0 && self.ready.is_empty() && self.graph.lifts.is_empty();
+                self.graph.metrics.idle = active == 0 && self.idle();
                 if last_update.elapsed() >= Duration::from_millis(100) {
                     state.publish(&self.graph);
                     last_update = Instant::now();
@@ -790,7 +1197,14 @@ impl<'a> Scheduler<'a> {
                     if expired {
                         break;
                     }
-                    if self.ready.is_empty() && self.graph.lifts.is_empty() {
+                    if self.idle() {
+                        if exchange.enabled()
+                            && self.graph.metrics.memory_pending > 0
+                            && self.trials.is_none()
+                        {
+                            self.trials = Some(0..self.graph.nodes.len());
+                            continue;
+                        }
                         let _ = b.stats.reduction_open.set(Instant::now());
                         if !exchange.enabled() {
                             break;
@@ -849,6 +1263,358 @@ mod tests {
             next: 1,
         };
         s
+    }
+
+    #[test]
+    fn lost_support_only_delays_high_gap_generators() {
+        let root = Node::new(TensorF2::zero([8, 8, 9]), 20);
+        let mut child = Node::new(TensorF2::zero([4, 6, 8]), 15);
+        assert_eq!(Scheduler::queue_gap(&root, &child), 7);
+        child.phase = Phase::Generate {
+            axis: 0,
+            h: 1,
+            next: 1,
+        };
+        assert_eq!(Scheduler::queue_gap(&root, &child), 9);
+        child.tensor = TensorF2::zero([6, 6, 8]);
+        assert_eq!(Scheduler::queue_gap(&root, &child), 7);
+        child.tensor = TensorF2::zero([4, 6, 8]);
+        child.phase = Phase::Revisit;
+        assert_eq!(Scheduler::queue_gap(&root, &child), 7);
+        child.phase = Phase::Generate {
+            axis: 0,
+            h: 1,
+            next: 1,
+        };
+        child.tensor = TensorF2::zero([3, 5, 8]);
+        child.cap = 13;
+        assert_eq!(Scheduler::queue_gap(&root, &child), 5);
+    }
+
+    #[test]
+    fn slice_models_restore_a_noncoordinate_basis_in_each_mode() {
+        let b = Budget::new(3, Duration::from_secs(5));
+        for axis in 0..3 {
+            // Only the two-dimensional mode can fit a basis in three
+            // masks. Its coordinate slices have total rank three.
+            let mut dims = [4; 3];
+            dims[axis] = 2;
+            let mut t = TensorF2::zero(dims);
+            let mut first = [1; 3];
+            first[axis] = 3;
+            t.add(first);
+            t.add([2; 3]);
+            let w = slice_model(&t, 2, &b).unwrap();
+            assert_eq!(w.len(), 2);
+            assert!(t.verified(&w));
+            assert!(slice_model(&t, 1, &b).is_none());
+        }
+        let mut t = TensorF2::zero([32; 3]);
+        t.add([1 << 31; 3]);
+        let b = Budget::new(1024, Duration::from_secs(5));
+        assert!(t.verified(&slice_model(&t, 1, &b).unwrap()));
+    }
+
+    #[test]
+    fn saturated_sweep_is_finite_and_preserves_a_deferred_cursor() {
+        let t = diagonal();
+        let mut s = engine(&t, 3);
+        assert!(s.pressure().is_none());
+        let e = s.connect(0, 0, 1).unwrap();
+        s.graph.nodes[0].phase = Phase::Generate {
+            axis: 0,
+            h: 15,
+            next: 2,
+        };
+        s.graph.nodes[e.to].phase = Phase::Generate {
+            axis: 0,
+            h: 7,
+            next: 1,
+        };
+        s.limit = s.graph.metrics.bytes as usize;
+        assert!(s.connect(0, 0, 2).is_none());
+        assert!(s.connect(e.to, 0, 1).is_none());
+        let deferred = s.deferred.clone();
+        for expected in [0, e.to] {
+            assert!(!s.idle());
+            let (id, work) = s.work(1, &Offline).unwrap().unwrap();
+            assert_eq!(id, expected);
+            assert!(matches!(work, Work::Pressure { .. }));
+            let n = &s.graph.nodes[id];
+            let done = work.perform(
+                id,
+                NodeState::new(n.tensor.clone(), n.cap),
+                Budget::new(1024, Duration::from_secs(5)),
+                &Offline,
+            );
+            // The child has a flat proof but cannot store it at this cap.
+            s.finish(done, &Offline, false).unwrap();
+        }
+        assert!(s.idle());
+        assert!(s.work(1, &Offline).unwrap().is_none());
+        assert_eq!(s.deferred, deferred);
+        assert_eq!(s.graph.nodes[0].edges, [e]);
+        assert!(matches!(
+            s.graph.nodes[0].phase,
+            Phase::Generate { next: 2, .. }
+        ));
+        assert!(matches!(
+            s.graph.nodes[e.to].phase,
+            Phase::Generate { next: 1, .. }
+        ));
+        s.graph.validate(&t, 3, s.limit).unwrap();
+    }
+
+    #[test]
+    fn saturated_sweep_promotes_models_and_proofs_without_losing_parent_wakes() {
+        let t = diagonal();
+        for cap in [3, 4] {
+            let mut s = engine(&t, cap);
+            let e = s.connect(0, 0, 1).unwrap();
+            s.graph.nodes[e.to].phase = Phase::Generate {
+                axis: 0,
+                h: 7,
+                next: 1,
+            };
+            // Room for a local proof but not another edge.
+            s.limit = s.graph.metrics.bytes as usize + if cap == 3 { 128 } else { 0 };
+            assert!(s.connect(0, 0, 2).is_none());
+            assert!(s.connect(e.to, 0, 1).is_none());
+            assert!(matches!(
+                s.work(1, &Offline).unwrap(),
+                Some((0, Work::Pressure { .. }))
+            ));
+            let (id, work) = s.work(2, &Offline).unwrap().unwrap();
+            assert_eq!(id, e.to);
+            let n = &s.graph.nodes[id];
+            let done = work.perform(
+                id,
+                NodeState::new(n.tensor.clone(), n.cap),
+                Budget::new(1024, Duration::from_secs(5)),
+                &Offline,
+            );
+            s.finish(done, &Offline, false).unwrap();
+            assert!(s.graph.nodes[id].closed());
+            assert_eq!(s.graph.nodes[id].refuted(), cap == 3);
+            assert_eq!(s.graph.lifts.len(), usize::from(cap == 4));
+            s.finish(
+                Completion {
+                    id: 0,
+                    update: Update::Pressure(RuleOutcome::Open),
+                    stats: Arc::default(),
+                },
+                &Offline,
+                false,
+            )
+            .unwrap();
+            assert!(matches!(s.graph.nodes[0].phase, Phase::Revisit));
+            assert!(s.links[0].queued.is_some());
+            s.graph.validate(&t, cap, s.limit).unwrap();
+        }
+    }
+
+    #[test]
+    fn large_lift_queues_keep_both_sweeps_and_lifts_eligible() {
+        for backlog in [1, 128, 256, 4096, 65536, usize::MAX] {
+            let period = Scheduler::sweep_period(backlog);
+            assert!((4..=256).contains(&period));
+            assert_eq!(256 % period, 0);
+        }
+        assert!(Scheduler::sweep_period(4096) > Scheduler::sweep_period(128));
+    }
+
+    #[test]
+    fn pressure_shares_with_lifts_and_skips_closed_nodes() {
+        let t = diagonal();
+        let mut s = engine(&t, 4);
+        let e = s.connect(0, 0, 1).unwrap();
+        let w = s.graph.nodes[e.to].tensor.terms();
+        s.candidate(e.to, w, Origin::Device).unwrap();
+        s.limit = s.graph.metrics.bytes as usize;
+        assert!(s.connect(0, 0, 2).is_none());
+        assert!(matches!(
+            s.work(4, &Offline).unwrap(),
+            Some((0, Work::Pressure { .. }))
+        ));
+        assert!(matches!(
+            s.work(5, &Offline).unwrap(),
+            Some((0, Work::Lift(_)))
+        ));
+        assert!(s.work(6, &Offline).unwrap().is_none());
+        assert!(s.idle());
+    }
+
+    #[test]
+    fn resumed_packing_refresh_checks_the_original_root_and_preserves_pending_lifts() {
+        let mut t = TensorF2::zero([2, 4, 4]);
+        t.bits = vec![1, 2, 4, 8, 2, 3, 8, 12];
+        for cap in [5, 6] {
+            let mut s = Scheduler::new(Snapshot::new(t.clone(), cap), 1 << 20, None);
+            s.graph.nodes[0].phase = Phase::Revisit;
+            let e = s.connect(0, 0, 1).unwrap();
+            let witness = s.graph.nodes[e.to].tensor.terms();
+            s.candidate(e.to, witness, Origin::Device).unwrap();
+            s.graph.validate(&t, cap, s.limit).unwrap();
+            let b = Budget::new(1_000, Duration::from_secs(5));
+            let result = refresh_packing(&s.graph.nodes[0], &b);
+            assert_eq!(b.stats.calls[RuleId::Packing as usize].load(Relaxed), 1);
+            if cap == 5 {
+                let (proof, _) = result.expect("checked root refutation");
+                sudriter_cert::verify(&t, cap, &proof).unwrap();
+            } else {
+                assert!(result.is_none());
+                assert_eq!(b.stats.root_lower.load(Relaxed), 6);
+            }
+            assert_eq!(s.graph.lifts.len(), 1);
+            assert_eq!(s.graph.lifts[0].edge, e);
+            assert!(s.graph.nodes[e.to].closed());
+            s.graph.validate(&t, cap, s.limit).unwrap();
+        }
+    }
+
+    #[test]
+    fn sparse_exclusions_at_large_gap_skip_only_unusable_restriction_evidence() {
+        let mut excluded = [vec![], vec![], (1..32).collect()];
+        assert!(restriction_can_fit([7, 9, 6], 14, &excluded));
+        assert!(!restriction_can_fit([7, 9, 6], 15, &excluded));
+        excluded[2].push(32);
+        assert!(restriction_can_fit([7, 9, 6], 15, &excluded));
+    }
+
+    #[test]
+    fn memory_wait_counts_live_nodes_instead_of_retry_records() {
+        let t = diagonal();
+        let mut s = engine(&t, 3);
+        let child = s.connect(0, 0, 1).unwrap().to;
+        s.postpone(child, 100);
+        s.postpone(child, 200);
+        assert_eq!(s.graph.metrics.memory_pending, 1);
+        s.schedule(child);
+        assert_eq!(s.graph.metrics.memory_pending, 0);
+        s.postpone(child, 200);
+        s.cancel(child);
+        assert_eq!(s.graph.metrics.memory_pending, 0);
+    }
+
+    #[test]
+    fn coordinate_child_wakes_parent_and_keeps_its_lift() {
+        let t = diagonal();
+        let mut s = engine(&t, 10);
+        s.generate(0, 0, 15, 1, &Offline);
+        assert!(matches!(s.graph.nodes[0].phase, Phase::Revisit));
+        assert_eq!(s.graph.nodes[0].edges.len(), 1);
+        assert_eq!(s.graph.metrics.exclusions, 0);
+        assert_eq!(s.graph.metrics.witnesses, 1);
+        assert_eq!(s.graph.metrics.refuted, 0);
+        assert_eq!(s.graph.masks(0).1[0], [1]);
+        s.graph.validate(&t, 10, s.limit).unwrap();
+        assert!(matches!(
+            s.work(4, &Offline).unwrap(),
+            Some((0, Work::Explore { .. }))
+        ));
+        assert!(matches!(
+            s.work(8, &Offline).unwrap(),
+            Some((0, Work::Lift(_)))
+        ));
+    }
+
+    #[test]
+    fn equal_gap_does_not_let_a_generator_flood_the_queue() {
+        let t = diagonal();
+        let mut s = engine(&t, 10);
+        let id = s.connect(0, 0, 1).unwrap().to;
+        s.graph.nodes[0].phase = Phase::Generate {
+            axis: 0,
+            h: 1,
+            next: 2,
+        };
+        s.schedule(0);
+        let parent = &s.graph.nodes[0];
+        let child = &s.graph.nodes[id];
+        assert_eq!(
+            parent.cap - parent.tensor.dims[2],
+            child.cap - child.tensor.dims[2]
+        );
+        assert_eq!(s.ready.first().unwrap().id, id);
+    }
+
+    #[test]
+    fn root_sampling_does_not_starve_older_jobs() {
+        let t = diagonal();
+        let mut s = engine(&t, 10);
+        let id = s.connect(0, 0, 1).unwrap().to;
+        s.graph.nodes[id].phase = Phase::Generate {
+            axis: 0,
+            h: 7,
+            next: 1,
+        };
+        s.schedule(id);
+        s.schedule(0);
+        assert_eq!(s.ready.first().unwrap().id, 0);
+        assert_eq!(s.fifo.first().unwrap().1, id);
+        assert!(s.work(15, &Offline).unwrap().is_none());
+        assert_eq!(s.graph.nodes[id].edges.len(), 1);
+        assert_eq!(s.graph.nodes[0].edges.len(), 1);
+    }
+
+    #[test]
+    fn third_axis_premise_reaches_revisit_in_original_coordinates() {
+        let t = diagonal();
+        let mut s = engine(&t, 3);
+        let e = s.connect(0, 2, 1).unwrap();
+        let q = &s.graph.nodes[e.to];
+        let proof = Recipe::local(&q.tensor, q.cap, &Step::Flat(0)).unwrap();
+        s.settle(e.to, Phase::Refuted(proof));
+        assert_eq!(s.links[0].cuts, 1);
+        assert_eq!(s.graph.metrics.witnesses, 0);
+        assert_eq!(s.graph.metrics.refuted, 1);
+        let Some((
+            0,
+            Work::Explore {
+                fresh: false,
+                excluded,
+                bans,
+                ..
+            },
+        )) = s.work(1, &Offline).unwrap()
+        else {
+            panic!("missing parent revisit")
+        };
+        assert_eq!(excluded[2], [1]);
+        assert_eq!(bans.len(), 1);
+        assert_eq!((bans[0].0, bans[0].1), (2, 1));
+        sudriter_cert::verify(&t.quotient(2, 1), 2, &bans[0].2).unwrap();
+    }
+
+    #[test]
+    fn wide_generation_continues_after_checkpoint() {
+        for n in [12, 16, 32] {
+            let mut t = TensorF2::zero([n; 3]);
+            for i in 0..n {
+                t.add([1 << i; 3]);
+            }
+            let mut s = engine(&t, n);
+            let h = 1u32 << (n - 1);
+            s.graph.nodes[0].phase = Phase::Generate {
+                axis: 2,
+                h,
+                next: 1,
+            };
+            s.generate(0, 2, h, 1, &Offline);
+            assert_eq!(s.graph.nodes[0].edges.len(), 1);
+            assert_eq!(s.graph.nodes[0].edges[0].x, h);
+            let state = FrontierState::default();
+            state.restore(s.graph, &t, n).unwrap();
+            let mut s = Scheduler::new(state.take_snapshot().unwrap(), 1 << 20, None);
+            let Phase::Generate { axis, h, next } = s.graph.nodes[0].phase else {
+                panic!("missing saved generator")
+            };
+            assert_eq!(next, u64::from(h) + 1);
+            s.generate(0, axis, h, next, &Offline);
+            assert_eq!(s.graph.nodes[0].edges.len(), 2);
+            assert_eq!(s.graph.nodes[0].edges[1].x, h + 1);
+            s.graph.validate(&t, n, 1 << 20).unwrap();
+        }
     }
 
     #[test]

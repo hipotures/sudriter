@@ -116,55 +116,62 @@ impl Window {
     }
 }
 pub(super) fn search(gpu: &Cuda, req: WideRequest<'_>) -> Result<Vec<wide::Term>> {
-    gpu.ctx.bind_to_thread()?;
-    let stream = gpu.ctx.new_stream()?;
-    let before = gpu
-        .ctx
-        .new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-    let after = gpu
-        .ctx
-        .new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
-    let mut best = req.seed.to_vec();
-    let mut last = Instant::now();
-    let mut rng = Rng::new(req.activity.walk_salt ^ req.activity.gpu_batches.load(Relaxed));
-    while best.len() > req.target && best.len() > 1 && !req.expired(last) {
-        let window = Window::select(&best, &mut rng);
-        let n = window.terms.len();
-        if n == best.len() {
-            req.activity.full.fetch_add(1, Relaxed);
-        } else {
-            req.activity.residuals.fetch_add(1, Relaxed);
-        }
-        let mut pop = Population::new(&stream, vec![window.terms.clone()], &mut rng, WARPS)?;
-        if req.expired(last) {
-            break;
-        }
-        let begin = Instant::now();
-        before.record(&stream)?;
-        pop.launch(&stream, gpu, 256, rng.next_u64() as u32, n - 1)?;
-        after.record(&stream)?;
-        let ms = before.elapsed_ms(&after)?;
-        let end = Instant::now();
-        stream.memcpy_dtoh(&pop.state, &mut pop.records)?;
-        let flips = record(req.activity, &pop.records, ms);
-        req.activity.mark_gpu(begin, end, flips);
-        let (index, row) = pop
-            .records
-            .as_chunks::<RECORD>()
-            .0
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, r)| r[1])
-            .unwrap();
-        if (row[1] as usize) < n {
-            let terms = pop.read_best(&stream, index)?;
-            let candidate = window.restore(&best, &terms)?;
-            req.publish(&candidate)?;
-            best = candidate;
-            last = Instant::now();
-        }
-    }
-    Ok(best)
+    verify::run(
+        req.seed.to_vec(),
+        |model| req.publish(model),
+        |best, checks| {
+            gpu.ctx.bind_to_thread()?;
+            let stream = gpu.ctx.new_stream()?;
+            let mut harvest = Harvest::new(gpu, WARPS)?;
+            let mut last = Instant::now();
+            let mut rng = Rng::new(req.activity.walk_salt ^ req.activity.gpu_batches.load(Relaxed));
+            while best.len() > req.target && best.len() > 1 && !req.expired(last) {
+                let previous = best.len();
+                checks.collect(best)?;
+                if best.len() <= req.target || best.len() < 2 {
+                    break;
+                }
+                if best.len() < previous {
+                    last = Instant::now();
+                }
+                let window = Window::select(best, &mut rng);
+                let n = window.terms.len();
+                if n == best.len() {
+                    req.activity.full.fetch_add(1, Relaxed);
+                } else {
+                    req.activity.residuals.fetch_add(1, Relaxed);
+                }
+                let mut pop =
+                    Population::new(&stream, vec![window.terms.clone()], &mut rng, WARPS)?;
+                if req.expired(last) {
+                    break;
+                }
+                harvest.run(
+                    &stream,
+                    gpu,
+                    &mut pop,
+                    &mut rng,
+                    256,
+                    n - 1,
+                    false,
+                    req.activity,
+                )?;
+                let (index, row) = pop
+                    .records
+                    .as_chunks::<RECORD>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, r)| r[1])
+                    .unwrap();
+                if (row[1] as usize) < n {
+                    let terms = pop.read_best(&stream, index)?;
+                    checks.submit(window.restore(best, &terms)?)?;
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 #[test]

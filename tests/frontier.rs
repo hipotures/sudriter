@@ -143,6 +143,11 @@ fn diagnostics(tensor: TensorF2, name: &str, cap: &str, check_overlap: bool) {
     let out = run(&fixture(&tensor), "solve", name, 15, &["--cap", cap]);
     let front = &out["frontier"];
     println!("{name} frontier={front}");
+    assert_eq!(
+        count(front, "closed"),
+        count(front, "witnesses") + count(front, "refuted")
+    );
+    assert!(count(front, "memory_pending") <= count(front, "open"));
     let rows = out["descendant_metrics"].as_array().unwrap();
     println!("rule\tran_count\tprunes\ttime_ms");
     for name in NAMES {
@@ -294,6 +299,8 @@ fn gate_4_timeout_and_resume() {
         "max_depth",
         "cache_hits",
         "closed",
+        "witnesses",
+        "refuted",
         "exclusions",
         "dispatched",
         "candidates",

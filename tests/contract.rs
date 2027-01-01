@@ -399,6 +399,31 @@ fn indexed_seed_supplies_only_a_verified_upper_bound() {
 }
 
 #[test]
+fn ss4_pair_bound_is_certified_but_does_not_decide_the_next_cap() {
+    let dir = sandbox();
+    let t = sudriter_core::generate::ss(4).unwrap();
+    fs::write(dir.join("ss.json"), serde_json::to_vec(&t).unwrap()).unwrap();
+    let cert = "lower.sdt.zst";
+    let out = success(&mut segment(
+        &dir,
+        &["solve", "ss.json", "--cap", "23", "--cert", cert],
+    ));
+    assert_eq!(out["verdict"], "UNSAT");
+    assert_eq!(out["rule"], "Packing");
+    let bytes = fs::read(dir.join(cert)).unwrap();
+    let (proof, _) = sudriter_cert::verify_bytes(&t, 23, &bytes).unwrap();
+    assert_eq!(proof, sudriter_cert::Step::PairPacking(2));
+    assert!(sudriter_cert::verify(&t, 24, &proof).is_err());
+    let mut verify = Command::new(env!("CARGO_BIN_EXE_sudriter"));
+    verify
+        .current_dir(&dir)
+        .env_remove("A2_RUN_ID")
+        .env("VISUALIS_SPOOL", dir.join("spool"))
+        .args(["verify", "ss.json", "--cap", "23", "--cert", cert]);
+    assert_eq!(success(&mut verify)["verdict"], "OK");
+}
+
+#[test]
 fn large_root_reports_real_skips_and_rechecks_packing_on_resume() {
     let dir = sandbox();
     let mut input = sudriter_core::TensorF2::zero([10, 10, 16]);
@@ -417,7 +442,7 @@ fn large_root_reports_real_skips_and_rechecks_packing_on_resume() {
         }
         let out = success(&mut segment(&dir, &args));
         assert_eq!(out["verdict"], "UNKNOWN");
-        assert_eq!(out["lower"], 24);
+        assert_eq!(out["lower"], 25);
         let rows = out["root_pass"].as_array().unwrap();
         let called = rows
             .iter()

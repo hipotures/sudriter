@@ -23,6 +23,16 @@ pub struct Metrics {
     pub expanded: u64,
     pub open: u64,
     pub closed: u64,
+    /// Counts distinct nodes, including closed nodes reused on several edges.
+    /// Recomputed from verified phases for every checkpoint version.
+    #[serde(default)]
+    pub witnesses: u64,
+    #[serde(default)]
+    pub refuted: u64,
+    /// Open nodes currently postponed for lack of space. The wait queue is
+    /// rebuilt for each invocation, independently of cumulative `limited`.
+    #[serde(default)]
+    pub memory_pending: u64,
     pub max_depth: u64,
     pub cache_hits: u64,
     pub exclusions: u64,
@@ -38,6 +48,17 @@ pub struct Metrics {
     pub reopened: u64,
     pub bytes: u64,
     pub limited: u64,
+}
+impl Metrics {
+    fn close(&mut self, refuted: bool) {
+        self.open -= 1;
+        self.closed += 1;
+        if refuted {
+            self.refuted += 1;
+        } else {
+            self.witnesses += 1;
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
 struct Totals {
@@ -126,9 +147,12 @@ impl FrontierState {
     }
     pub fn restore(&self, mut saved: Snapshot, t: &TensorF2, cap: usize) -> Result<()> {
         let limit = self.limit.load(Relaxed);
-        saved.validate(t, cap, limit)?;
+        let refuted = saved.validate(t, cap, limit)?;
         saved.upgrade(limit)?;
         let m = &mut saved.metrics;
+        m.refuted = refuted;
+        m.witnesses = m.closed - refuted;
+        m.memory_pending = 0;
         m.restored = m.open + m.closed;
         m.restored_closed = m.closed;
         m.restored_exclusions = m.exclusions;
@@ -154,6 +178,10 @@ impl FrontierState {
         ensure!(snapshot.matches(t, cap), "frontier target mismatch");
         let mut engine = scheduler::Scheduler::new(snapshot, self.limit.load(Relaxed), seed);
         engine.run(self, b, pool, exchange)?;
+        if engine.graph.nodes[0].closed() {
+            // Root closure cancels the entire graph without walking it.
+            engine.graph.metrics.memory_pending = 0;
+        }
         self.publish(&engine.graph);
         if !engine.graph.nodes[0].closed() && engine.graph.metrics.open > 0 {
             *self.saved.lock().unwrap() = Some(engine.graph);

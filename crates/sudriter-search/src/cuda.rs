@@ -5,7 +5,10 @@ use crate::bridge::{DeviceTask, TaskKind};
 use crate::rng::Rng;
 use anyhow::{Context, Result, ensure};
 use cudarc::{
-    driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys},
+    driver::{
+        CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice,
+        PushKernelArg, result, sys,
+    },
     nvrtc::Ptx,
 };
 use std::{
@@ -17,6 +20,8 @@ use std::{
 };
 use sudriter_core::Term;
 mod large;
+mod persistence;
+mod verify;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/walk.ptx"));
 const WARPS: usize = 4096;
@@ -25,6 +30,22 @@ const SLACK: usize = 4;
 const RECORD: usize = 4;
 const GROUPS: usize = 4;
 const ELITES: usize = 24;
+
+const LOCAL_TERMS: usize = 32 - SLACK;
+const CYCLE: usize = 16;
+
+// A single-slot walk is most useful when the window covers most of the
+// scheme. Keep the first quarter of each cycle for unrestricted exploration
+// even then. The bridge can claim its regular slots in either region.
+fn local_start(rank: usize) -> usize {
+    if rank <= LOCAL_TERMS || rank > 2 * LOCAL_TERMS {
+        CYCLE
+    } else if 3 * rank <= 4 * LOCAL_TERMS {
+        CYCLE / 4
+    } else {
+        CYCLE / 2
+    }
+}
 
 pub struct Cuda {
     ctx: Arc<CudaContext>,
@@ -89,6 +110,7 @@ struct Population {
     current: CudaSlice<u32>,
     best: CudaSlice<u32>,
     state: CudaSlice<u32>,
+    history: CudaSlice<u32>,
     records: Vec<u32>,
     staging: Vec<u32>,
     width: usize,
@@ -156,10 +178,12 @@ impl Population {
         let current = stream.clone_htod(&rows)?;
         let best = stream.clone_dtod(&current)?;
         let state = stream.clone_htod(&records)?;
+        let history = persistence::allocate(stream, warps)?;
         Ok(Self {
             current,
             best,
             state,
+            history,
             records,
             staging: rows,
             width,
@@ -182,6 +206,7 @@ impl Population {
                 && starts.iter().all(|v| v.len() <= self.width),
             "incompatible CUDA restart"
         );
+        persistence::reset(stream, &mut self.history, range.clone())?;
         let words = range.start * self.width * 3..range.end * self.width * 3;
         let state = range.start * RECORD..range.end * RECORD;
         initialize(
@@ -214,6 +239,18 @@ impl Population {
         nonce: u32,
         target: usize,
     ) -> Result<()> {
+        self.launch_part(stream, gpu, steps, nonce, target, 0)
+    }
+
+    fn launch_part(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        gpu: &Cuda,
+        steps: u32,
+        nonce: u32,
+        target: usize,
+        accumulate: u32,
+    ) -> Result<()> {
         let kernel = match self.width {
             32 => &gpu.kernels[0],
             64 => &gpu.kernels[1],
@@ -233,9 +270,12 @@ impl Population {
             .arg(&mut self.state)
             .arg(&steps)
             .arg(&nonce)
-            .arg(&target);
-        // SAFETY: the three pointers are disjoint, initialized u32 slices of
-        // lengths warps * width * 3, warps * width * 3 and warps * RECORD.
+            .arg(&target)
+            .arg(&mut self.history)
+            .arg(&accumulate);
+        // SAFETY: the four pointers are disjoint, initialized u32 slices.
+        // Each warp owns two width * 3 term rows, one RECORD and the
+        // device history allocated by persistence::allocate.
         // Each block has exactly four whole warps. The Rust kernel has the
         // same parameter order, row stride and scalar widths. The enclosing
         // stream orders every subsequent access, including deallocation.
@@ -374,35 +414,76 @@ impl Population {
     }
 }
 
-fn consider(
-    req: &Request<'_>,
-    best: &mut Vec<Term>,
-    last: &mut Instant,
-    model: Vec<Term>,
-) -> Result<()> {
-    if model.len() < best.len() {
-        ensure!(
-            check_entries(req.input, &model),
-            "invalid CUDA parent decomposition"
-        );
-        *best = model;
-        *last = Instant::now();
-        req.activity.publish(best);
-    }
-    Ok(())
+// The second launch consumes the first one's resident walk state and
+// accumulates flips. Per-warp minima never increase within a pair. This
+// makes a single final snapshot sufficient even if the first launch won.
+struct Harvest {
+    records: PinnedHostSlice<u32>,
+    start: CudaEvent,
+    end: CudaEvent,
 }
+impl Harvest {
+    fn new(gpu: &Cuda, warps: usize) -> Result<Self> {
+        // SAFETY: the buffer is always fully overwritten by a same-sized
+        // device transfer before the first host read. Use cached pages for
+        // the subsequent CPU scan of all the per-warp minima.
+        let records = unsafe { gpu.ctx.alloc_pinned_with_flags::<u32>(warps * RECORD, 0)? };
+        let event = || {
+            gpu.ctx
+                .new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))
+        };
+        Ok(Self {
+            records,
+            start: event()?,
+            end: event()?,
+        })
+    }
 
-fn record(act: &Activity, records: &[u32], ms: f32) -> u64 {
-    let flips: u64 = records
-        .as_chunks::<RECORD>()
-        .0
-        .iter()
-        .map(|row| row[3] as u64)
-        .sum();
-    act.gpu_flips.fetch_add(flips, Relaxed);
-    act.gpu_ns.fetch_add((ms as f64 * 1e6) as u64, Relaxed);
-    act.gpu_batches.fetch_add(1, Relaxed);
-    flips
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        gpu: &Cuda,
+        pop: &mut Population,
+        rng: &mut Rng,
+        steps: u32,
+        target: usize,
+        paired: bool,
+        activity: &Activity,
+    ) -> Result<f32> {
+        ensure!(
+            self.records.len() == pop.records.len(),
+            "wrong readback size"
+        );
+        let begin = Instant::now();
+        self.start.record(stream)?;
+        pop.launch(stream, gpu, steps, rng.next_u64() as u32, target)?;
+        if paired {
+            pop.launch_part(stream, gpu, steps, rng.next_u64() as u32, target, 1)?;
+        }
+        self.end.record(stream)?;
+        stream.memcpy_dtoh(&pop.state, &mut self.records)?;
+        // This is the only fence for the group. Both timing events precede
+        // the copy on the same stream. No separate event waits are needed.
+        pop.records.copy_from_slice(self.records.as_slice()?);
+        let end = Instant::now();
+        // SAFETY: both live events belong to this stream's current context,
+        // have timing enabled, and completed before the pinned read above.
+        let ms = unsafe { result::event::elapsed(self.start.cu_event(), self.end.cu_event())? };
+        let launches = 1 + u64::from(paired);
+        let flips: u64 = pop
+            .records
+            .as_chunks::<RECORD>()
+            .0
+            .iter()
+            .map(|row| row[3] as u64)
+            .sum();
+        activity.gpu_flips.fetch_add(flips, Relaxed);
+        activity.gpu_ns.fetch_add((ms as f64 * 1e6) as u64, Relaxed);
+        activity.gpu_batches.fetch_add(launches, Relaxed);
+        activity.mark_gpu(begin, end, flips);
+        Ok(ms / launches as f32)
+    }
 }
 
 impl ConstructiveBackend for Cuda {
@@ -413,18 +494,37 @@ impl ConstructiveBackend for Cuda {
         Some(&self.name)
     }
     fn search(&self, req: Request<'_>) -> Result<Option<Vec<Term>>> {
-        let mut best = req.start();
+        let best = req.start();
         if best.len() <= req.target || req.budget.expired() {
             return Ok(Some(best));
         }
+        verify::run(
+            best,
+            |model| {
+                ensure!(
+                    check_entries(req.input, model),
+                    "invalid CUDA parent decomposition"
+                );
+                req.activity.publish(model);
+                Ok(())
+            },
+            |best, checks| self.drive(&req, best, checks),
+        )
+        .map(Some)
+    }
+}
+
+impl Cuda {
+    fn drive(
+        &self,
+        req: &Request<'_>,
+        best: &mut Vec<Term>,
+        checks: &mut verify::Queue<Term>,
+    ) -> Result<()> {
         self.ctx.bind_to_thread()?;
         let stream = self.ctx.new_stream()?;
-        let before = self
-            .ctx
-            .new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-        let after = self
-            .ctx
-            .new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?;
+        let mut primary = Harvest::new(self, WARPS)?;
+        let mut secondary = Harvest::new(self, WARPS / GROUPS)?;
         let mut last = Instant::now();
         let mut rng = Rng::new(
             0x73d7_4e53_257f_2199 ^ req.activity.gpu_batches.load(Relaxed) ^ req.activity.walk_salt,
@@ -443,15 +543,16 @@ impl ConstructiveBackend for Cuda {
             for v in crate::seeds::portfolio(req.input, rng.next_u64()) {
                 ensure!(req.input.verified(&v), "invalid initial decomposition");
                 if v.len() < best.len() {
-                    consider(&req, &mut best, &mut last, v.clone())?;
+                    checks.submit(v.clone())?;
                 }
                 anchors.insert(v);
             }
         }
+        checks.collect(best)?;
         if best.len() <= req.target || expired(last) {
-            return Ok(Some(best));
+            return Ok(());
         }
-        let mut root = Population::new(&stream, anchors.starts(&req, &best), &mut rng, WARPS)?;
+        let mut root = Population::new(&stream, anchors.starts(req, best), &mut rng, WARPS)?;
         let mut auxiliary = None;
         let mut steps = [256_u32; 3];
         let mut local_population: Option<Population> = None;
@@ -465,15 +566,27 @@ impl ConstructiveBackend for Cuda {
         let mut exploring = None;
         let mut explorer = 0;
         while best.len() > req.target && !expired(last) {
-            let mut reseed = false;
+            let previous = best.len();
+            checks.collect(best)?;
+            // Other CPU reductions may have independently checked a parent.
             if (req.activity.best.load(Acquire) as usize) < best.len()
                 && let Some(v) = req.activity.best_model()
+                && v.len() < best.len()
+                && req.input.verified(&v)
             {
-                consider(&req, &mut best, &mut last, v)?;
+                *best = v;
+            }
+            let mut reseed = best.len() < previous;
+            if reseed {
+                local_population = None;
+                last = Instant::now();
                 if best.len() <= req.target {
                     break;
                 }
-                reseed = true;
+                if active {
+                    bridge.submit(TaskKind::Root, best.clone());
+                }
+                anchors.insert(best.clone());
             }
             if active
                 && let Some(banned) = bridge.exclusions()
@@ -483,7 +596,7 @@ impl ConstructiveBackend for Cuda {
                 reseed = true;
             }
 
-            // Seven launches out of eight are reserved for the original
+            // Seven groups out of eight are reserved for the original
             // tensor. An empty inbox immediately gives that slot back too.
             let mut subtask = None;
             if active
@@ -496,10 +609,7 @@ impl ConstructiveBackend for Cuda {
                         "invalid CPU root seed"
                     );
                     if task.seed.len() < best.len() {
-                        consider(&req, &mut best, &mut last, task.seed.clone())?;
-                        if best.len() <= req.target {
-                            break;
-                        }
+                        checks.submit(task.seed.clone())?;
                     }
                     reseed |= anchors.insert(task.seed);
                 } else {
@@ -507,10 +617,9 @@ impl ConstructiveBackend for Cuda {
                 }
             }
 
-            // Escape an extended warmup plateau with one independent cohort.
-            // Retain the incumbent and all other resident device populations.
-            // Subproblem races keep their own bridge-driven restart policy.
-            if !active
+            // Retain full search diversity in both the warmup and the
+            // boundary race. Never replace a scheduled bridge subproblem.
+            if subtask.is_none()
                 && root.complement.is_empty()
                 && root.width > 32
                 && last.elapsed() >= Duration::from_millis(240)
@@ -523,11 +632,8 @@ impl ConstructiveBackend for Cuda {
                 for v in &fresh {
                     ensure!(req.input.verified(v), "invalid restart decomposition");
                     if v.len() < best.len() {
-                        consider(&req, &mut best, &mut last, v.clone())?;
+                        checks.submit(v.clone())?;
                     }
-                }
-                if best.len() <= req.target {
-                    break;
                 }
                 if !fresh.is_empty() {
                     let group = explorer % GROUPS;
@@ -550,32 +656,36 @@ impl ConstructiveBackend for Cuda {
                 let protected =
                     exploring == Some(group) && refresh.elapsed() < Duration::from_millis(160);
                 if reseed || (!protected && (lagging || since_migration >= 64)) {
-                    root.migrate(&stream, anchors.starts(&req, &best), group, &mut rng)?;
+                    root.migrate(&stream, anchors.starts(req, best), group, &mut rng)?;
                     since_migration = 0;
                     rotate += 1;
                 }
             }
-            // On a plateau, search overlapping random sub-sums with a
-            // single register slot per lane. Preserve the full population
-            // and alternate equal blocks of local and unrestricted work.
-            // Each local block gets a new subset, never fixed directions.
-            const LOCAL_TERMS: usize = 32 - SLACK;
-            let local = !active
-                && best.len() > LOCAL_TERMS
-                && best.len() <= 2 * LOCAL_TERMS
-                && last.elapsed() >= Duration::from_millis(160)
-                && batch % 32 >= 16;
+            // Sample a new sub-sum every cycle. Once the parent improves,
+            // never continue a window with an obsolete complementary sum.
+            let start = local_start(best.len());
+            let slot = batch % CYCLE;
+            let local =
+                subtask.is_none() && slot >= start && last.elapsed() >= Duration::from_millis(160);
             let (pop, kind, target) = if local {
-                if batch % 32 == 16 || local_population.is_none() {
+                if slot == start || local_population.is_none() {
                     let mut sample = best.clone();
                     for i in 0..LOCAL_TERMS {
                         let j = i + rng.below(sample.len() - i);
                         sample.swap(i, j);
                     }
                     let rest = sample.split_off(LOCAL_TERMS);
-                    let mut pop = Population::new(&stream, vec![sample], &mut rng, WARPS)?;
-                    pop.complement = rest;
-                    local_population = Some(pop);
+                    if let Some(pop) = &mut local_population {
+                        // Replace all walks and the complementary terms
+                        // together. The register width is unchanged.
+                        pop.complement.clear();
+                        pop.replace(&stream, 0..WARPS, &mut [sample], &mut rng)?;
+                        pop.complement = rest;
+                    } else {
+                        let mut pop = Population::new(&stream, vec![sample], &mut rng, WARPS)?;
+                        pop.complement = rest;
+                        local_population = Some(pop);
+                    }
                 }
                 (
                     local_population.as_mut().unwrap(),
@@ -596,22 +706,30 @@ impl ConstructiveBackend for Cuda {
                 TaskKind::Residual(_) => &req.activity.residuals,
                 TaskKind::Quotient(_) => &req.activity.quotients,
             };
-            counter.fetch_add(1, Relaxed);
             let full = matches!(kind, TaskKind::Root);
             let size = &mut steps[if local { 2 } else { usize::from(!full) }];
-            let begin = Instant::now();
-            before.record(&stream)?;
-            pop.launch(&stream, self, *size, rng.next_u64() as u32, target)?;
-            after.record(&stream)?;
-            let ms = before.elapsed_ms(&after)?;
-            let end = Instant::now();
-            stream.memcpy_dtoh(&pop.state, &mut pop.records)?;
-            let flips = record(req.activity, &pop.records, ms);
-            req.activity.mark_gpu(begin, end, flips);
+            // Keep auxiliary jobs and the first few descent attempts short.
+            // A pair takes about 7 ms, bounding the cancellation delay.
+            let paired = full
+                && batch >= 4
+                && req.budget.until.saturating_duration_since(Instant::now())
+                    >= Duration::from_millis(10);
+            counter.fetch_add(1 + u64::from(paired), Relaxed);
+            let harvest = if full { &mut primary } else { &mut secondary };
+            let ms = harvest.run(
+                &stream,
+                self,
+                pop,
+                &mut rng,
+                *size,
+                target,
+                paired,
+                req.activity,
+            )?;
             batch += 1;
             // Keep independent step counts: a fast small job cannot inflate
             // the next root launch and delay observing cancellation.
-            *size = ((*size as f32 * 4.0 / ms.max(0.01)) as u32).clamp(64, (*size * 2).min(8192));
+            *size = ((*size as f32 * 3.5 / ms.max(0.01)) as u32).clamp(64, (*size * 2).min(8192));
             if req.budget.stop.load(Acquire) {
                 break;
             }
@@ -642,18 +760,8 @@ impl ConstructiveBackend for Cuda {
             }
 
             if length < best.len() {
-                let model = pop.read_best(&stream, index)?;
-                consider(&req, &mut best, &mut last, model)?;
-                if best.len() <= req.target {
-                    break;
-                }
-                if active {
-                    bridge.submit(kind, best.clone());
-                }
-                anchors.insert(best.clone());
-                // Spread a real gain into one cohort on the next launch.
-                since_migration = 64;
-            } else if (local && batch.is_multiple_of(16))
+                checks.submit(pop.read_best(&stream, index)?)?;
+            } else if (local && batch % CYCLE == CYCLE * 3 / 4)
                 || (!local && since_migration.is_multiple_of(8))
             {
                 // ATS harvests both current states and per-walk bests. Read
@@ -680,7 +788,7 @@ impl ConstructiveBackend for Cuda {
                 }
             }
         }
-        Ok(Some(best))
+        Ok(())
     }
 }
 
@@ -688,6 +796,24 @@ impl ConstructiveBackend for Cuda {
 mod tests {
     use super::*;
     use sudriter_core::{TensorF2, generate};
+
+    #[test]
+    fn local_walks_keep_full_exploration_and_bridge_slots() {
+        for rank in 1..=MAX_WIDTH {
+            let start = local_start(rank);
+            assert!(start >= CYCLE / 4);
+            assert_eq!(
+                start < CYCLE,
+                (LOCAL_TERMS + 1..=2 * LOCAL_TERMS).contains(&rank)
+            );
+            assert_ne!(start % 8, 7);
+            if start == CYCLE / 4 {
+                assert!(3 * rank <= 4 * LOCAL_TERMS);
+            }
+        }
+        assert_eq!(local_start(LOCAL_TERMS + 1), CYCLE / 4);
+        assert_eq!(local_start(LOCAL_TERMS * 2), CYCLE / 2);
+    }
 
     #[test]
     fn population_reseeding_clears_counters_and_preserves_every_term() {
@@ -768,6 +894,47 @@ mod tests {
                 assert!(check_entries(&t, &pop.read(&stream, i, best)?));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn paired_harvest_matches_one_continuous_walk_and_counts_each_flip_once() -> Result<()> {
+        let gpu = Cuda::open(0)?;
+        let stream = gpu.ctx.new_stream()?;
+        let seed = generate::mm(3, 3, 4)?.terms();
+        let make = || Population::new(&stream, vec![seed.clone()], &mut Rng::new(1), 16);
+        let mut once = make()?;
+        let mut paired = make()?;
+        let a = Activity::default();
+        let mut harvest = Harvest::new(&gpu, 16)?;
+        let mut rng = Rng::new(2);
+        let nonce = rng.clone().next_u64() as u32;
+        once.launch(&stream, &gpu, 1024, nonce, 0)?;
+        stream.memcpy_dtoh(&once.state, &mut once.records)?;
+        harvest.run(&stream, &gpu, &mut paired, &mut rng, 512, 0, true, &a)?;
+        assert_eq!(paired.records, once.records);
+        assert_eq!(a.gpu_batches.load(Relaxed), 2);
+        let expected: u64 = once
+            .records
+            .chunks_exact(RECORD)
+            .map(|w| u64::from(w[3]))
+            .sum();
+        assert!(expected > 0);
+        assert_eq!(a.gpu_flips.load(Relaxed), expected);
+        // A fresh pair at an already met target must clear the old count.
+        harvest.run(
+            &stream,
+            &gpu,
+            &mut paired,
+            &mut rng,
+            512,
+            seed.len(),
+            true,
+            &a,
+        )?;
+        assert!(paired.records.chunks_exact(RECORD).all(|w| w[3] == 0));
+        assert_eq!(a.gpu_flips.load(Relaxed), expected);
         Ok(())
     }
 

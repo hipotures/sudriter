@@ -18,6 +18,13 @@ impl NodeState {
     }
 }
 
+// Every nonzero mask is active on 2^(n−1) directions. Thus the maximum
+// dual load is at least half the total weight, even for nonuniform prices.
+// A rank bound per contraction at most cap/2 cannot give a strict cut here.
+fn can_exclude(dims: [usize; 3], axis: usize, cap: usize) -> bool {
+    dims[axis] <= 10 && 2 * dims[(axis + 1) % 3].min(dims[(axis + 2) % 3]) > cap
+}
+
 impl Rule for Capacity {
     fn id(&self) -> RuleId {
         RuleId::Capacity
@@ -25,10 +32,14 @@ impl Rule for Capacity {
     fn probe(&self, s: &NodeState, e: EventMask) -> Applicability {
         app(e.has(EventMask::ROOT) && s.tensor.dims.iter().any(|&n| n <= 10))
     }
+    fn probe_with_budget(&self, s: &NodeState, e: EventMask, b: &Budget) -> Applicability {
+        app(self.probe(s, e) == Applicability::Run
+            && (!b.frontier || (0..3).any(|a| can_exclude(s.tensor.dims, a, s.cap))))
+    }
     fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
         for a in 0..3 {
             let n = s.tensor.dims[a];
-            if n > 10 || b.expired() {
+            if (b.frontier && !can_exclude(s.tensor.dims, a, s.cap)) || n > 10 || b.expired() {
                 continue;
             }
             let rows = (1..1 << n)

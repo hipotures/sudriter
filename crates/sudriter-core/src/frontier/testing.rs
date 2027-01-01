@@ -3,6 +3,13 @@
 pub use super::lifting::{Chunk, lift_chunk};
 use super::{graph::*, scheduler::Scheduler, *};
 
+/// Allow only the root to fit. The pressure pass may still find a model
+/// without adding children. Only integration fixtures use this limit.
+pub fn limit_to_root(state: &FrontierState, t: &TensorF2, cap: usize) {
+    let root = Snapshot::new(t.clone(), cap);
+    state.limit.store(root.metrics.bytes as usize, Relaxed);
+}
+
 pub fn branched() -> (TensorF2, usize, Step, u64) {
     fn visit(engine: &mut Scheduler<'_>, id: Id, depth: usize, hits: &mut u64) {
         if engine.graph.nodes[id].refuted() {

@@ -597,6 +597,9 @@ impl<const S: usize> Walk<S> {
     }
 }
 
+// Matches cuda/persistence.rs. Keep the 32 lane loads aligned to a
+// 32-byte sector. The final sector holds the warp's control state.
+const HISTORY_WORDS: usize = 40;
 #[inline(always)]
 unsafe fn walk<const S: usize>(
     current: *mut u32,
@@ -605,6 +608,8 @@ unsafe fn walk<const S: usize>(
     steps: u32,
     nonce: u32,
     target: u32,
+    history: *mut u32,
+    accumulate: u32,
 ) {
     let (tid, block, width): (u32, u32, u32);
     unsafe {
@@ -615,29 +620,37 @@ unsafe fn walk<const S: usize>(
     let lane = tid & 31;
     let w = (tid + block * width) >> 5;
     let offset = w as usize * S * 96 + lane as usize;
-    // The host allocates exactly one record and two S * 96 arrays per warp.
-    let (current, best, state) = unsafe {
+    // Each warp owns two S * 96 term arrays, a four-word host-facing
+    // record and its device-only history. Cohort replacement clears both.
+    let (current, best, state, history) = unsafe {
         (
             current.add(offset),
             best.add(offset),
             state.add(w as usize * 4),
+            history.add(w as usize * HISTORY_WORDS),
         )
     };
     // Only lane zero accesses the shared record. This also covers walks
     // that are already at target before the first move.
-    let field = |i| {
+    let field = |buffer: *mut u32, i| {
         shuffle(
             if lane == 0 {
-                unsafe { *state.add(i) }
+                unsafe { *buffer.add(i) }
             } else {
                 0
             },
             0,
         )
     };
-    let rank = field(0);
-    let mut low = field(1);
-    let progress = field(2);
+    let rank = field(state, 0);
+    let mut low = field(state, 1);
+    if steps == 0 || low <= target {
+        if lane == 0 && accumulate == 0 {
+            unsafe { *state.add(3) = 0 };
+        }
+        return;
+    }
+    let progress = field(state, 2);
     let mut since = progress & 0xffff;
     let mut phase = (progress >> 16) & 31;
     let mut stagnant = progress >> 21;
@@ -647,9 +660,22 @@ unsafe fn walk<const S: usize>(
         rank,
     };
     walk.read(current);
-    // The flip fast path checks only changed factors. Ensure the initial
-    // decomposition cannot contain a merge on two unchanged factors.
-    if progress == 0 && rank == low && low > target && steps != 0 {
+    // Xorshift preserves a nonzero state. A zero warp RNG therefore
+    // identifies a new walk even when all stagnation counters happen
+    // to return to zero at the end of a previous launch.
+    let mut warp = field(history, 32);
+    let mut lane_rng = unsafe { *history.add(lane as usize) };
+    let mut inverse = field(history, 33);
+    let window = field(history, 34);
+    let mut sequence = window & 1023;
+    let mut probes = (window >> 10) & 63;
+    let mut misses = window >> 16;
+    if warp == 0 {
+        warp = (nonce ^ w.wrapping_mul(0x85ebca6b)).max(1);
+        lane_rng = (warp ^ lane.wrapping_mul(0xc2b2ae35)).max(1);
+        probes = 6;
+        // The flip fast path checks only changed factors. Settle the
+        // initial decomposition before the first move of this walk.
         for id in 0..(S as u32 * 32) {
             walk.settle(id);
         }
@@ -658,21 +684,20 @@ unsafe fn walk<const S: usize>(
             walk.write(best);
         }
     }
-    let mut warp = (nonce ^ w.wrapping_mul(0x85ebca6b)).max(1);
-    let mut lane_rng = (warp ^ lane.wrapping_mul(0xc2b2ae35)).max(1);
     let mut flips = 0;
     let plateau = 32u32 << (2 * (w & 3));
     let slack = 2 + ((w >> 2) & 3);
     let policy = (w >> 4) & 3;
     let reload_limit = 320_000u32.div_ceil(plateau).clamp(16, 1023);
-    let mut inverse = 0;
-    let mut probes = 6;
-    let mut misses = 0;
-    for step in 0..steps {
+    // Count completed moves across kernel boundaries. The two adaptation
+    // intervals divide 1024, so only ten bits of history are required.
+    let end = sequence.wrapping_add(steps);
+    while sequence != end {
         if low <= target || walk.rank < 2 {
             break;
         }
-        if S > 1 && step & 1023 == 1023 {
+        sequence = sequence.wrapping_add(1);
+        if S > 1 && sequence & 1023 == 0 {
             walk.reshuffle(draw(&mut warp));
             inverse = 0;
         }
@@ -688,7 +713,7 @@ unsafe fn walk<const S: usize>(
             }
             Move::Reduction => false,
         };
-        if step & 511 == 511 {
+        if sequence & 511 == 0 {
             if misses == 0 && probes > 2 {
                 probes -= 1;
             } else if misses >= 4 && probes < 32 {
@@ -760,12 +785,20 @@ unsafe fn walk<const S: usize>(
         }
     }
     walk.write(current);
+    unsafe { *history.add(lane as usize) = lane_rng };
     if lane == 0 {
         unsafe {
+            *history.add(32) = warp;
+            *history.add(33) = inverse;
+            *history.add(34) = (sequence & 1023) | (probes << 10) | (misses << 16);
             *state = walk.rank;
             *state.add(1) = low;
             *state.add(2) = since | (phase << 16) | (stagnant.min(2047) << 21);
-            *state.add(3) = flips;
+            *state.add(3) = if accumulate != 0 {
+                (*state.add(3)).wrapping_add(flips)
+            } else {
+                flips
+            };
         }
     }
 }
@@ -780,8 +813,14 @@ macro_rules! entry {
             steps: u32,
             nonce: u32,
             target: u32,
+            history: *mut u32,
+            accumulate: u32,
         ) {
-            unsafe { walk::<$slots>(current, best, state, steps, nonce, target) }
+            unsafe {
+                walk::<$slots>(
+                    current, best, state, steps, nonce, target, history, accumulate,
+                )
+            }
         }
     };
 }

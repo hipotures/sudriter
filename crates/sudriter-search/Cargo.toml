@@ -16,3 +16,6 @@ cudarc = { version = "0.19.3", optional = true, default-features = false, featur
 sudriter-core.workspace = true
 sudriter-cert.workspace = true
 rayon.workspace = true
+
+[dev-dependencies]
+sudriter-core = { workspace = true, features = ["replay-fixtures"] }
