@@ -204,6 +204,14 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
             w.images[0].1.fill(0);
             assert!(verify(t, 14, &Step::TightCover(w)).is_err());
         }
+        Step::OrbitTransport(axis, mut w) => {
+            assert!(!w.reps.is_empty());
+            let mut bad_mask = w.clone();
+            bad_mask.mask = 0;
+            assert!(verify(t, 14, &Step::OrbitTransport(axis, bad_mask)).is_err());
+            w.reps.pop();
+            assert!(verify(t, 14, &Step::OrbitTransport(axis, w)).is_err());
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
 }
@@ -211,8 +219,6 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
 fn cross_and_tight_both_certify() {
     let (_, t, _) = fixture("dense");
     let mut s = NodeState::new(t.clone(), 14);
-    // 1024 cells: pass enough budget for ~4096 leaf nodes per cell now
-    // that root MixedGrid shares b.nodes across all cells and enforces within_slice.
     // 1024 cells: pass a total node budget shared across all cells (~500k/cell,
     // matching the original test's per-cell search depth) now that root enforces
     // within_slice and divides b.nodes by m * n.
