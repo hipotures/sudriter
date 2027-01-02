@@ -10,10 +10,10 @@
 //! and then lifted, merged, and verified entrywise against both `TensorF2` and
 //! `wide::Tensor` before touching `Activity` or `Cuda`'s anchor pool.
 
-use crate::{Activity, Request, check_entries, rng::Rng};
+use crate::{Activity, Request, check_entries, rng::Rng, sym_diff_sorted};
 use crossbeam_queue::ArrayQueue;
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fmt::Write as _,
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
@@ -36,7 +36,122 @@ const MAX_CONCISE_VOL: usize = 216;
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const HARD_TIMEOUT_GRACE: Duration = Duration::from_millis(75);
 const MAX_SEEN_HASHES: usize = 512;
+const MAX_FAILED_HASHES: usize = 2048;
 const QUEUE_CAP: usize = 16;
+
+struct BoundedHashCache {
+    set: HashSet<u64>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl BoundedHashCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    fn contains(&self, h: u64) -> bool {
+        self.set.contains(&h)
+    }
+
+    fn insert(&mut self, h: u64) -> bool {
+        if self.cap == 0 || !self.set.insert(h) {
+            return false;
+        }
+        self.order.push_back(h);
+        while self.order.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowGate {
+    // Hard minimum new pair-space directions required (0 for general anchors;
+    // set to 3 only for anchors with a proved distance-2 obstruction).
+    min_new_dirs: usize,
+}
+
+impl WindowGate {
+    fn reduce_gap(dims: [usize; 3], sub_k: usize) -> isize {
+        let c_dim = dims[0].max(dims[1]).max(dims[2]);
+        sub_k.saturating_sub(1) as isize - c_dim as isize
+    }
+
+    fn rewrite_gap(dims: [usize; 3], sub_k: usize) -> isize {
+        let c_dim = dims[0].max(dims[1]).max(dims[2]);
+        sub_k as isize - c_dim as isize
+    }
+
+    fn allows_reduce(self, dims: [usize; 3], sub_k: usize) -> bool {
+        Self::reduce_gap(dims, sub_k) >= self.min_new_dirs as isize
+    }
+
+    fn allows_rewrite(self, dims: [usize; 3], sub_k: usize) -> bool {
+        let vol = dims[0] * dims[1] * dims[2];
+        vol <= MAX_CONCISE_VOL
+            && Self::rewrite_gap(dims, sub_k) >= self.min_new_dirs.max(2) as isize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowDecision {
+    Accept,
+    Oversize,
+    FailedPeel,
+    LowGap,
+}
+
+fn classify_window(sub: &SubProblem, sub_k: usize, gate: WindowGate) -> WindowDecision {
+    if sub.is_zero() || sub.orig_compact.len() < sub_k {
+        return WindowDecision::Accept;
+    }
+    let dims = sub.compact.dims;
+    let [a, b, c] = dims;
+    let vol = a * b * c;
+    let lb = a.max(b).max(c);
+    if lb <= MAX_CONCISE_DIM && vol <= MAX_CONCISE_VOL {
+        return if gate.allows_reduce(dims, sub_k) || gate.allows_rewrite(dims, sub_k) {
+            WindowDecision::Accept
+        } else {
+            WindowDecision::LowGap
+        };
+    }
+    if vol > 384 {
+        return WindowDecision::Oversize;
+    }
+    if sub_k <= 1 || !gate.allows_reduce(dims, sub_k) {
+        return WindowDecision::LowGap;
+    }
+    let (res, peeled, _) = peel_rank1_slices(&sub.compact, sub_k - 1);
+    let [ra, rb, rc] = res.dims;
+    if res.bits.iter().all(|&x| x == 0)
+        || (!peeled.is_empty()
+            && ra.max(rb).max(rc) <= MAX_CONCISE_DIM
+            && ra * rb * rc <= MAX_CONCISE_VOL)
+    {
+        WindowDecision::Accept
+    } else {
+        WindowDecision::FailedPeel
+    }
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -61,7 +176,15 @@ pub(crate) struct Stats {
     pub timeout_rewrite: AtomicU64,
     pub jumps: AtomicU64,
     pub skipped_window: AtomicU64,
+    pub reject_duplicate: AtomicU64,
+    pub reject_failed_cache: AtomicU64,
+    pub reject_oversize: AtomicU64,
+    pub reject_failed_peel: AtomicU64,
+    pub reject_low_gap: AtomicU64,
     pub rejected_verify: AtomicU64,
+    pub solver_timeout: AtomicU64,
+    pub solver_unknown: AtomicU64,
+    pub solver_cancelled: AtomicU64,
     pub vol_sum: AtomicU64,
 }
 
@@ -77,7 +200,15 @@ pub struct StatsSnapshot {
     pub timeout_rewrite: u64,
     pub jumps: u64,
     pub skipped_window: u64,
+    pub reject_duplicate: u64,
+    pub reject_failed_cache: u64,
+    pub reject_oversize: u64,
+    pub reject_failed_peel: u64,
+    pub reject_low_gap: u64,
     pub rejected_verify: u64,
+    pub solver_timeout: u64,
+    pub solver_unknown: u64,
+    pub solver_cancelled: u64,
     pub vol_sum: u64,
 }
 
@@ -94,10 +225,49 @@ impl Stats {
             timeout_rewrite: self.timeout_rewrite.load(Relaxed),
             jumps: self.jumps.load(Relaxed),
             skipped_window: self.skipped_window.load(Relaxed),
+            reject_duplicate: self.reject_duplicate.load(Relaxed),
+            reject_failed_cache: self.reject_failed_cache.load(Relaxed),
+            reject_oversize: self.reject_oversize.load(Relaxed),
+            reject_failed_peel: self.reject_failed_peel.load(Relaxed),
+            reject_low_gap: self.reject_low_gap.load(Relaxed),
             rejected_verify: self.rejected_verify.load(Relaxed),
+            solver_timeout: self.solver_timeout.load(Relaxed),
+            solver_unknown: self.solver_unknown.load(Relaxed),
+            solver_cancelled: self.solver_cancelled.load(Relaxed),
             vol_sum: self.vol_sum.load(Relaxed),
         }
     }
+}
+
+fn format_stats(s: &StatsSnapshot) -> String {
+    let avg_vol = if s.attempted > 0 {
+        s.vol_sum / s.attempted
+    } else {
+        0
+    };
+    format!(
+        "sat-lns: attempted={} skipped={} avg_vol={} reject(duplicate={},failed_cache={},oversize={},failed_peel={},low_gap={},verify={}) reduce(sat={},unsat={},timeout={},landed={}) rewrite(sat={},unsat={},timeout={},jumps={}) solver(timeout={},unknown={},cancelled={})",
+        s.attempted,
+        s.skipped_window,
+        avg_vol,
+        s.reject_duplicate,
+        s.reject_failed_cache,
+        s.reject_oversize,
+        s.reject_failed_peel,
+        s.reject_low_gap,
+        s.rejected_verify,
+        s.sat_reduce,
+        s.unsat_reduce,
+        s.timeout_reduce,
+        s.reductions,
+        s.sat_rewrite,
+        s.unsat_rewrite,
+        s.timeout_rewrite,
+        s.jumps,
+        s.solver_timeout,
+        s.solver_unknown,
+        s.solver_cancelled,
+    )
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -318,27 +488,6 @@ impl SubProblem {
         }
         crate::seeds::compress(out)
     }
-}
-
-fn sym_diff_sorted(a: &[Term], b: &[Term]) -> usize {
-    let (mut i, mut j, mut diff) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                diff += 1;
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                diff += 1;
-                j += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    diff + (a.len() - i) + (b.len() - j)
 }
 
 fn verify_full(t: &TensorF2, wide_t: &wide::Tensor, cand: &[Term]) -> bool {
@@ -1027,26 +1176,7 @@ pub(crate) fn with_polisher<R>(
 
     if log_stats {
         let s = stats.snapshot();
-        let avg_vol = if s.attempted > 0 {
-            s.vol_sum / s.attempted
-        } else {
-            0
-        };
-        eprintln!(
-            "sat-lns: attempted={} skipped={} avg_vol={} reduce(sat={},unsat={},timeout={},landed={}) rewrite(sat={},unsat={},timeout={},jumps={}) rejected={}",
-            s.attempted,
-            s.skipped_window,
-            avg_vol,
-            s.sat_reduce,
-            s.unsat_reduce,
-            s.timeout_reduce,
-            s.reductions,
-            s.sat_rewrite,
-            s.unsat_rewrite,
-            s.timeout_rewrite,
-            s.jumps,
-            s.rejected_verify,
-        );
+        eprintln!("{}", format_stats(&s));
     }
     result
 }
@@ -1085,6 +1215,14 @@ impl ScopedPolisher<'_> {
     }
 }
 
+fn select_incumbent(activity: &Activity, rng: &mut Rng) -> Option<Vec<Term>> {
+    let ties = activity.tie_models();
+    if ties.is_empty() {
+        return activity.best_model();
+    }
+    Some(ties[rng.below(ties.len())].clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scoped_worker_loop(
     bin: &Path,
@@ -1098,9 +1236,11 @@ fn scoped_worker_loop(
     worker_id: usize,
 ) {
     let mut rng = Rng::new(salt.max(1));
-    let mut seen: HashSet<u64> = HashSet::new();
+    let mut seen = BoundedHashCache::new(MAX_SEEN_HASHES);
+    let mut failed_cache = BoundedHashCache::new(MAX_FAILED_HASHES);
     let mut last_rank = usize::MAX;
     let mut iter = 0usize;
+    let gate = WindowGate::default();
 
     let cancel = || {
         polisher.stop.load(Acquire)
@@ -1109,7 +1249,7 @@ fn scoped_worker_loop(
     };
 
     while !cancel() {
-        let Some(best) = activity.best_model() else {
+        let Some(best) = select_incumbent(activity, &mut rng) else {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         };
@@ -1118,6 +1258,7 @@ fn scoped_worker_loop(
         }
         if best.len() < last_rank {
             seen.clear();
+            failed_cache.clear();
             last_rank = best.len();
         }
         let max_k = best.len().min(MAX_WINDOW);
@@ -1138,28 +1279,31 @@ fn scoped_worker_loop(
         for _ in 0..16 {
             let indices = select_coupled_window(&best, k, &mut rng, activity.analysis.as_ref());
             let h = sub_hash(&best, &indices);
-            if seen.contains(&h) {
+            if seen.contains(h) {
+                polisher.stats.reject_duplicate.fetch_add(1, Relaxed);
+                continue;
+            }
+            if failed_cache.contains(h) {
+                polisher.stats.reject_failed_cache.fetch_add(1, Relaxed);
                 continue;
             }
             let sub = SubProblem::project(&best, &indices);
-            let [a, b, c] = sub.compact.dims;
-            if sub.is_zero() || (a.max(b).max(c) <= MAX_CONCISE_DIM && a * b * c <= MAX_CONCISE_VOL)
-            {
-                picked = Some((h, indices, sub));
-                break;
-            }
-            // If raw concise volume is slightly too large, accept when rank-1
-            // slice peeling brings the residual inside the fast CDCL envelope.
-            if a * b * c <= 384 && indices.len() > 1 {
-                let (res, peeled, _) = peel_rank1_slices(&sub.compact, indices.len() - 1);
-                let [ra, rb, rc] = res.dims;
-                if res.bits.iter().all(|&x| x == 0)
-                    || (!peeled.is_empty()
-                        && ra.max(rb).max(rc) <= MAX_CONCISE_DIM
-                        && ra * rb * rc <= MAX_CONCISE_VOL)
-                {
+            match classify_window(&sub, indices.len(), gate) {
+                WindowDecision::Accept => {
                     picked = Some((h, indices, sub));
                     break;
+                }
+                WindowDecision::Oversize => {
+                    polisher.stats.reject_oversize.fetch_add(1, Relaxed);
+                    failed_cache.insert(h);
+                }
+                WindowDecision::FailedPeel => {
+                    polisher.stats.reject_failed_peel.fetch_add(1, Relaxed);
+                    failed_cache.insert(h);
+                }
+                WindowDecision::LowGap => {
+                    polisher.stats.reject_low_gap.fetch_add(1, Relaxed);
+                    failed_cache.insert(h);
                 }
             }
         }
@@ -1168,9 +1312,6 @@ fn scoped_worker_loop(
             std::thread::sleep(Duration::from_millis(2));
             continue;
         };
-        if seen.len() >= MAX_SEEN_HASHES {
-            seen.clear();
-        }
         seen.insert(h);
         polisher.stats.attempted.fetch_add(1, Relaxed);
         polisher
@@ -1213,15 +1354,13 @@ fn scoped_worker_loop(
             }
         }
 
-        let [a, b, c] = sub.compact.dims;
-        let lb = a.max(b).max(c);
-        // When the window is already compact (vol <= 216), try both reduction
-        // and cross-component rewrite; otherwise prioritize reduction or skip
-        // rewrite so we don't burn budget on oversized CNFs.
-        let mut try_rewrite =
-            (a * b * c <= 216) && (lb >= sub_k || (iter + worker_id).is_multiple_of(2));
+        let dims = sub.compact.dims;
+        let can_reduce = gate.allows_reduce(dims, sub_k);
+        let can_rewrite = gate.allows_rewrite(dims, sub_k);
+        let mut try_rewrite = can_rewrite && (iter + worker_id).is_multiple_of(2);
+        let mut saw_failure = false;
 
-        if lb < sub_k {
+        if can_reduce {
             let ms = timeout_for_window(sub_k, true);
             let (st, model) = solve_reduced(bin, &sub.compact, sub_k - 1, ms, cancel);
             match st {
@@ -1242,13 +1381,26 @@ fn scoped_worker_loop(
                 }
                 SolverOutcome::Unsat => {
                     polisher.stats.unsat_reduce.fetch_add(1, Relaxed);
-                    try_rewrite = true;
+                    if can_rewrite {
+                        try_rewrite = true;
+                    } else {
+                        polisher.stats.reject_low_gap.fetch_add(1, Relaxed);
+                        saw_failure = true;
+                    }
                 }
                 SolverOutcome::Timeout => {
                     polisher.stats.timeout_reduce.fetch_add(1, Relaxed);
+                    polisher.stats.solver_timeout.fetch_add(1, Relaxed);
+                    saw_failure = true;
                 }
-                SolverOutcome::Cancelled => break,
-                SolverOutcome::Unknown => {}
+                SolverOutcome::Cancelled => {
+                    polisher.stats.solver_cancelled.fetch_add(1, Relaxed);
+                    break;
+                }
+                SolverOutcome::Unknown => {
+                    polisher.stats.solver_unknown.fetch_add(1, Relaxed);
+                    saw_failure = true;
+                }
             }
         }
 
@@ -1288,23 +1440,38 @@ fn scoped_worker_loop(
                         } else if cand.len() == best.len() {
                             let mut sorted_cand = cand.clone();
                             sorted_cand.sort_unstable();
-                            if sym_diff_sorted(&sorted_cand, &sub.orig_full) >= min_sym
-                                && polisher.jumps.push(cand).is_ok()
-                            {
-                                polisher.stats.jumps.fetch_add(1, Relaxed);
+                            if sym_diff_sorted(&sorted_cand, &sub.orig_full) >= min_sym {
+                                activity.publish(&cand);
+                                if polisher.jumps.push(cand).is_ok() {
+                                    polisher.stats.jumps.fetch_add(1, Relaxed);
+                                }
                             }
                         }
                     }
                 }
                 SolverOutcome::Unsat => {
                     polisher.stats.unsat_rewrite.fetch_add(1, Relaxed);
+                    saw_failure = true;
                 }
                 SolverOutcome::Timeout => {
                     polisher.stats.timeout_rewrite.fetch_add(1, Relaxed);
+                    polisher.stats.solver_timeout.fetch_add(1, Relaxed);
+                    saw_failure = true;
                 }
-                SolverOutcome::Cancelled => break,
-                SolverOutcome::Unknown => {}
+                SolverOutcome::Cancelled => {
+                    polisher.stats.solver_cancelled.fetch_add(1, Relaxed);
+                    break;
+                }
+                SolverOutcome::Unknown => {
+                    polisher.stats.solver_unknown.fetch_add(1, Relaxed);
+                    saw_failure = true;
+                }
             }
+        } else if !can_rewrite && dims[0] * dims[1] * dims[2] <= MAX_CONCISE_VOL {
+            polisher.stats.reject_low_gap.fetch_add(1, Relaxed);
+        }
+        if saw_failure {
+            failed_cache.insert(h);
         }
     }
 }
@@ -1452,6 +1619,115 @@ mod tests {
         alt.sort_unstable();
         let diff = sym_diff_sorted(&alt, &sub.orig_full);
         assert!(diff >= 4, "expected sym_diff >= 4, got {diff}");
+    }
+
+    #[test]
+    fn bounded_failed_cache_evicts_fifo_and_resets() {
+        let mut cache = BoundedHashCache::new(3);
+        assert!(cache.insert(10));
+        assert!(cache.insert(20));
+        assert!(cache.insert(30));
+        assert!(!cache.insert(20));
+        assert_eq!(cache.len(), 3);
+        assert!(cache.insert(40));
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains(10));
+        assert!(cache.contains(20) && cache.contains(30) && cache.contains(40));
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.contains(40));
+    }
+
+    #[test]
+    fn span_gap_gating_rejects_full_mode_and_oversize_windows() {
+        let default_gate = WindowGate::default();
+        // Full-mode k=7 window ([7, 5, 5]): gap_reduce=-1, gap_rewrite=0 -> blocked.
+        assert!(!default_gate.allows_reduce([7, 5, 5], 7));
+        assert!(!default_gate.allows_rewrite([7, 5, 5], 7));
+        // 1-direction gap k=8 window ([7, 6, 5]): reduction allowed, rewrite blocked.
+        assert!(default_gate.allows_reduce([7, 6, 5], 8));
+        assert!(!default_gate.allows_rewrite([7, 6, 5], 8));
+        // Strassen-like k=7 window ([4, 4, 4]): both allowed.
+        assert!(default_gate.allows_reduce([4, 4, 4], 7));
+        assert!(default_gate.allows_rewrite([4, 4, 4], 7));
+        // Proved distance-2 obstruction gate (min_new_dirs=3) blocks gap=2 rewrites and gap=2 reductions.
+        let rigid_gate = WindowGate { min_new_dirs: 3 };
+        assert!(!rigid_gate.allows_rewrite([5, 5, 5], 7));
+        assert!(rigid_gate.allows_rewrite([4, 4, 4], 7));
+        assert!(!rigid_gate.allows_reduce([6, 6, 6], 9));
+        assert!(rigid_gate.allows_reduce([5, 5, 5], 9));
+
+        // Verify classify_window on a real SS4 full-mode k=7 window and an oversize window.
+        let ss4_terms: Vec<Term> = include!("../../../tests/ss4-model.json").to_vec();
+        let mut rng = Rng::new(0x51a7_1a55_c0def00d ^ 0x9e37_79b9_7f4a_7c15);
+        let mut saw_low_gap = false;
+        let mut saw_oversize = false;
+        for _ in 0..64 {
+            let w7 = select_coupled_window(&ss4_terms, 7, &mut rng, None);
+            let sub7 = SubProblem::project(&ss4_terms, &w7);
+            if classify_window(&sub7, 7, default_gate) == WindowDecision::LowGap {
+                saw_low_gap = true;
+            }
+            let w12 = select_coupled_window(&ss4_terms, 12, &mut rng, None);
+            let sub12 = SubProblem::project(&ss4_terms, &w12);
+            if classify_window(&sub12, 12, default_gate) == WindowDecision::Oversize {
+                saw_oversize = true;
+            }
+        }
+        assert!(saw_low_gap, "expected low-gap rejection on SS4 k=7 windows");
+        assert!(saw_oversize, "expected oversize rejection on SS4 k=12 windows");
+    }
+
+    #[test]
+    fn select_incumbent_cycles_diverse_ties_and_stats_format_splits_counters() {
+        let activity = Activity::default();
+        let base: Vec<Term> = (0..10).map(|i| [1 << i, 1, i + 1]).collect();
+        let mut alt = base.clone();
+        for item in alt.iter_mut().take(4) {
+            item[1] = 2;
+        }
+        activity.publish(&base);
+        activity.publish(&alt);
+        let mut rng = Rng::new(77);
+        let mut saw_base = false;
+        let mut saw_alt = false;
+        for _ in 0..32 {
+            let pick = select_incumbent(&activity, &mut rng).unwrap();
+            if pick == base {
+                saw_base = true;
+            } else if pick == alt {
+                saw_alt = true;
+            }
+        }
+        assert!(saw_base && saw_alt);
+
+        let snap = StatsSnapshot {
+            attempted: 4,
+            skipped_window: 2,
+            reject_duplicate: 11,
+            reject_failed_cache: 7,
+            reject_oversize: 5,
+            reject_failed_peel: 13,
+            reject_low_gap: 17,
+            rejected_verify: 1,
+            solver_timeout: 3,
+            solver_unknown: 1,
+            solver_cancelled: 0,
+            vol_sum: 600,
+            ..StatsSnapshot::default()
+        };
+        let line = format_stats(&snap);
+        for token in [
+            "duplicate=11",
+            "failed_cache=7",
+            "oversize=5",
+            "failed_peel=13",
+            "low_gap=17",
+            "solver(timeout=3,unknown=1,cancelled=0)",
+            "avg_vol=150",
+        ] {
+            assert!(line.contains(token), "missing {token} in {line}");
+        }
     }
 
     #[test]

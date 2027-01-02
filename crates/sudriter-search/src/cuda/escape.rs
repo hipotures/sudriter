@@ -1,6 +1,16 @@
 //! Host-only global changes of product basis for isolated or stalled anchors.
 use super::{ELITES, MAX_WIDTH, check_entries};
-use sudriter_core::{TensorF2, Term, ones, rank};
+use crate::rng::Rng;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use sudriter_core::{TensorF2, Term, ones, parity, rank};
+
+const MAX_SUBSPACES_PER_AXIS: usize = 700;
+const MAX_SUBSET_NULL_ENUM: usize = 512;
+const MAX_CHECKED_SUBSETS_PER_AXIS: usize = 16_384;
+const MAX_SUBSET_CANDIDATES: usize = 64;
+const MAX_SEEN_SPANS: usize = 64;
+const MAX_SUBSET_PROBES_PER_CALL: usize = 4;
 
 fn isolated(terms: &[Term]) -> bool {
     terms
@@ -107,6 +117,512 @@ fn profile(dims: [usize; 3], terms: &[Term]) -> Profile {
     hist
 }
 
+// Exact reduced row echelon form signature for each pair space (BC, CA, AB).
+type SpanSig = Vec<u32>;
+type PairSig = [SpanSig; 3];
+
+fn pair_span_sig(dims: [usize; 3], terms: &[Term], d: usize) -> SpanSig {
+    let (e, f) = ((d + 1) % 3, (d + 2) % 3);
+    let rows_len = dims[e];
+    let mut pivots: Vec<(usize, Vec<u32>)> = Vec::new();
+    let mut row = vec![0u32; rows_len];
+    for v in terms {
+        row.fill(0);
+        for r in ones(v[e]) {
+            if r < rows_len {
+                row[r] ^= v[f];
+            }
+        }
+        while let Some((r, &val)) = row.iter().enumerate().find(|(_, x)| **x != 0) {
+            let c = val.trailing_zeros() as usize;
+            let p = r * 32 + c;
+            if let Ok(idx) = pivots.binary_search_by_key(&p, |x| x.0) {
+                for (dst, &src) in row.iter_mut().zip(&pivots[idx].1) {
+                    *dst ^= src;
+                }
+            } else {
+                for (_, prow) in &mut pivots {
+                    if (prow[r] >> c) & 1 != 0 {
+                        for (dst, &src) in prow.iter_mut().zip(&row) {
+                            *dst ^= src;
+                        }
+                    }
+                }
+                let pos = pivots.partition_point(|x| x.0 < p);
+                pivots.insert(pos, (p, row.clone()));
+                break;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(pivots.len() * rows_len);
+    for (_, prow) in pivots {
+        out.extend_from_slice(&prow);
+    }
+    out
+}
+
+fn pair_signature(dims: [usize; 3], terms: &[Term]) -> PairSig {
+    std::array::from_fn(|d| pair_span_sig(dims, terms, d))
+}
+
+fn scheme_hash(terms: &[Term]) -> u64 {
+    let mut sorted = terms.to_vec();
+    sorted.sort_unstable();
+    let mut h = DefaultHasher::new();
+    sorted.hash(&mut h);
+    h.finish()
+}
+
+fn apply_map(rows: &[u32], x: u32) -> u32 {
+    rows.iter()
+        .enumerate()
+        .fold(0u32, |acc, (i, &r)| acc | (parity(r, x) << i))
+}
+
+fn full_rank_projection(m: usize, a: usize, rng: &mut Rng) -> Vec<u32> {
+    let mask = if a >= 32 { u32::MAX } else { (1u32 << a) - 1 };
+    for _ in 0..256 {
+        let rows: Vec<u32> = (0..m)
+            .map(|_| ((rng.next_u64() as u32) & mask).max(1))
+            .collect();
+        if rank(rows.iter().copied()) == m {
+            return rows;
+        }
+    }
+    (0..m).map(|i| 1u32 << i).collect()
+}
+
+fn rank_le_2(rows: &[u32; 32]) -> (u8, u32, u32) {
+    let mut r1 = 0u32;
+    let mut r2 = 0u32;
+    for &r in rows {
+        if r == 0 || r == r1 || r == r2 || r == (r1 ^ r2) {
+            continue;
+        }
+        if r1 == 0 {
+            r1 = r;
+        } else if r2 == 0 {
+            r2 = r;
+        } else {
+            return (3, 0, 0);
+        }
+    }
+    (u8::from(r1 != 0) + u8::from(r2 != 0), r1, r2)
+}
+
+fn subset_rows(terms: &[Term], e: usize, f: usize, s: u128) -> [u32; 32] {
+    let mut rows = [0u32; 32];
+    let mut rem = s;
+    while rem != 0 {
+        let i = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let t = terms[i];
+        for r in ones(t[e]) {
+            rows[r] ^= t[f];
+        }
+    }
+    rows
+}
+
+fn factor_mask(rows: &[u32; 32], skip: u32) -> u32 {
+    rows.iter()
+        .enumerate()
+        .fold(0u32, |mask, (i, &r)| mask | (u32::from(r != 0 && r != skip) << i))
+}
+
+fn nullspace_basis_u128(proj: &[u32], right: &[u32], b: usize) -> Vec<u128> {
+    let mut piv = [(0u128, 0u128); 128];
+    let mut null = Vec::new();
+    for (i, (&u, &f)) in proj.iter().zip(right).enumerate() {
+        let mut z = 0u128;
+        let mut s = 1u128 << i;
+        for j in ones(u) {
+            z ^= u128::from(f) << (b * j);
+        }
+        while z != 0 {
+            let bit = z.trailing_zeros() as usize;
+            if piv[bit].0 == 0 {
+                piv[bit] = (z, s);
+                break;
+            }
+            z ^= piv[bit].0;
+            s ^= piv[bit].1;
+        }
+        if z == 0 {
+            null.push(s);
+        }
+    }
+    null
+}
+
+fn visit_nullspace(
+    null: &[u128],
+    seen: &mut HashSet<u128>,
+    checked_limit: usize,
+    mut visit: impl FnMut(u128),
+) {
+    if null.is_empty() || seen.len() >= checked_limit {
+        return;
+    }
+    if (1usize.checked_shl(null.len() as u32)).is_some_and(|cnt| cnt <= MAX_SUBSET_NULL_ENUM) {
+        let mut s = 0u128;
+        for i in 1..(1usize << null.len()) {
+            s ^= null[i.trailing_zeros() as usize];
+            if seen.len() >= checked_limit {
+                return;
+            }
+            if seen.insert(s) {
+                visit(s);
+            }
+        }
+        return;
+    }
+    for &b in null {
+        if seen.len() >= checked_limit {
+            return;
+        }
+        if seen.insert(b) {
+            visit(b);
+        }
+    }
+    for i in 0..null.len() {
+        for j in (i + 1)..null.len() {
+            if seen.len() >= checked_limit {
+                return;
+            }
+            let s = null[i] ^ null[j];
+            if s != 0 && seen.insert(s) {
+                visit(s);
+            }
+        }
+    }
+}
+
+fn for_each_echelon(m: usize, k: usize, limit: usize, mut f: impl FnMut(&[u32])) {
+    struct State<'a> {
+        m: usize,
+        k: usize,
+        piv: Vec<usize>,
+        free: Vec<(usize, usize)>,
+        rows: Vec<u32>,
+        emitted: usize,
+        limit: usize,
+        f: &'a mut dyn FnMut(&[u32]),
+    }
+    impl State<'_> {
+        fn rec(&mut self, depth: usize, start: usize) {
+            if self.emitted >= self.limit {
+                return;
+            }
+            if depth == self.k {
+                self.free.clear();
+                for i in 0..self.k {
+                    for j in (self.piv[i] + 1)..self.m {
+                        if !self.piv.contains(&j) {
+                            self.free.push((i, j));
+                        }
+                    }
+                }
+                if self.free.len() >= 20 {
+                    return;
+                }
+                let combos = 1usize << self.free.len();
+                for mask in 0..combos {
+                    if self.emitted >= self.limit {
+                        return;
+                    }
+                    for i in 0..self.k {
+                        self.rows[i] = 1u32 << self.piv[i];
+                    }
+                    let mut bits = mask;
+                    while bits != 0 {
+                        let idx = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let (r, c) = self.free[idx];
+                        self.rows[r] |= 1u32 << c;
+                    }
+                    (self.f)(&self.rows);
+                    self.emitted += 1;
+                }
+                return;
+            }
+            let max_start = self.m - (self.k - depth);
+            for p in start..=max_start {
+                self.piv[depth] = p;
+                self.rec(depth + 1, p + 1);
+                if self.emitted >= self.limit {
+                    return;
+                }
+            }
+        }
+    }
+    let mut state = State {
+        m,
+        k,
+        piv: vec![0usize; k],
+        free: Vec::with_capacity(k * m),
+        rows: vec![0u32; k],
+        emitted: 0,
+        limit,
+        f: &mut f,
+    };
+    state.rec(0, 0);
+}
+
+fn collect_multiplicities(terms: &[Term], d: usize, s: u128, min_mult: usize) -> Vec<(u32, usize)> {
+    let mut counts: Vec<(u32, usize)> = Vec::new();
+    let mut rem = s;
+    while rem != 0 {
+        let i = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let x = terms[i][d];
+        if let Some((_, c)) = counts.iter_mut().find(|(v, _)| *v == x) {
+            *c += 1;
+        } else {
+            counts.push((x, 1));
+        }
+    }
+    counts.retain(|&(_, c)| c >= min_mult);
+    counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts
+}
+
+struct SubsetCandidate {
+    net_cost: isize,
+    size: usize,
+    terms: Vec<Term>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_subset_rewrite(
+    terms: &[Term],
+    d: usize,
+    e: usize,
+    f: usize,
+    s: u128,
+    x: u32,
+    mult: usize,
+    pairs: &[(u32, u32)],
+    out_list: &mut Vec<SubsetCandidate>,
+) {
+    let net_cost = pairs.len() as isize - mult as isize;
+    if net_cost > 0 {
+        return;
+    }
+    let mut out = Vec::with_capacity(terms.len() - mult + pairs.len());
+    for (j, &v) in terms.iter().enumerate() {
+        let mut w = v;
+        if (s >> j) & 1 != 0 {
+            w[d] ^= x;
+        }
+        if w[d] != 0 {
+            out.push(w);
+        }
+    }
+    for &(u, y) in pairs {
+        if u != 0 && y != 0 {
+            let mut w = [0u32; 3];
+            w[d] = x;
+            w[e] = u;
+            w[f] = y;
+            out.push(w);
+        }
+    }
+    out_list.push(SubsetCandidate {
+        net_cost,
+        size: s.count_ones() as usize,
+        terms: out,
+    });
+}
+
+// Deterministic, bounded host-side search for rank-0, rank-1, and rank-2
+// subset sums with non-positive net cost `rank(P(S)) - mult(x, S) <= 0`.
+// Deduplicates by exact pair-space signature and verifies every emitted
+// candidate entrywise against `t`.
+fn subset_exchanges(terms: &[Term], mut offer: impl FnMut(isize, Vec<Term>)) {
+    let n = terms.len();
+    if !(3..=MAX_WIDTH).contains(&n) {
+        return;
+    }
+    let width = |axis: usize| {
+        terms
+            .iter()
+            .map(|t| 32 - t[axis].leading_zeros() as usize)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut rng = Rng::new(0x2901_5a54_c0de_1234);
+    let mut candidates: Vec<SubsetCandidate> = Vec::new();
+    let mut right = Vec::with_capacity(n);
+    let mut proj = Vec::with_capacity(n);
+    let mut reduced = Vec::with_capacity(n);
+
+    for d in 0..3 {
+        let (mut e, mut f) = ((d + 1) % 3, (d + 2) % 3);
+        if width(e) > width(f) {
+            std::mem::swap(&mut e, &mut f);
+        }
+        let a = width(e);
+        let b = width(f);
+        if a < 2 || b == 0 || b > 32 {
+            continue;
+        }
+        right.clear();
+        right.extend(terms.iter().map(|t| t[f]));
+        let mut seen: HashSet<u128> = HashSet::new();
+
+        // Rank-1 left-line projection pass (also catches rank-0 sums).
+        let mut m1 = (1 + (n + 3).div_ceil(b)).min(a).min(6);
+        while m1 > 1 && (m1 - 1) * b > 128 {
+            m1 -= 1;
+        }
+        if m1 >= 2 {
+            let rows1 = full_rank_projection(m1, a, &mut rng);
+            proj.clear();
+            proj.extend(terms.iter().map(|t| apply_map(&rows1, t[e])));
+            for h in 1usize..(1 << m1) {
+                let k = h.trailing_zeros() as usize;
+                let low_mask = (1u32 << k) - 1;
+                let high_mask = !((1u32 << (k + 1)) - 1);
+                reduced.clear();
+                for &u in &proj {
+                    let mut v = u;
+                    if (v >> k) & 1 != 0 {
+                        v ^= h as u32;
+                    }
+                    reduced.push((v & low_mask) | ((v & high_mask) >> 1));
+                }
+                let null = nullspace_basis_u128(&reduced, &right, b);
+                visit_nullspace(&null, &mut seen, MAX_CHECKED_SUBSETS_PER_AXIS, |s| {
+                    let sz = s.count_ones() as usize;
+                    if sz < 3 {
+                        return;
+                    }
+                    let mat = subset_rows(terms, e, f, s);
+                    let (r, _, _) = rank_le_2(&mat);
+                    if r == 0 {
+                        for (x, mult) in collect_multiplicities(terms, d, s, 1) {
+                            push_subset_rewrite(terms, d, e, f, s, x, mult, &[], &mut candidates);
+                        }
+                    } else if r == 1 && sz < n {
+                        let y = mat.iter().copied().find(|&row| row != 0).unwrap();
+                        let u = factor_mask(&mat, 0);
+                        for (x, mult) in collect_multiplicities(terms, d, s, 1) {
+                            push_subset_rewrite(
+                                terms,
+                                d,
+                                e,
+                                f,
+                                s,
+                                x,
+                                mult,
+                                &[(u, y)],
+                                &mut candidates,
+                            );
+                        }
+                    }
+                });
+                if seen.len() >= MAX_CHECKED_SUBSETS_PER_AXIS {
+                    break;
+                }
+            }
+        }
+
+        // Rank-2 left-kernel Grassmannian pass for repeated coefficients (mult >= 2).
+        if a >= 3 && b >= 3 {
+            let mut m2 = (2 + (n + 2).div_ceil(b)).max(5).min(a).min(6);
+            while m2 > 2 && (m2 - 2) * b > 128 {
+                m2 -= 1;
+            }
+            if m2 >= 3 {
+                let rows2 = full_rank_projection(m2, a, &mut rng);
+                proj.clear();
+                proj.extend(terms.iter().map(|t| apply_map(&rows2, t[e])));
+                for_each_echelon(m2, m2 - 2, MAX_SUBSPACES_PER_AXIS, |n_rows| {
+                    if seen.len() >= MAX_CHECKED_SUBSETS_PER_AXIS {
+                        return;
+                    }
+                    reduced.clear();
+                    reduced.extend(proj.iter().map(|&u| apply_map(n_rows, u)));
+                    let null = nullspace_basis_u128(&reduced, &right, b);
+                    visit_nullspace(&null, &mut seen, MAX_CHECKED_SUBSETS_PER_AXIS, |s| {
+                        let sz = s.count_ones() as usize;
+                        if sz < 3 {
+                            return;
+                        }
+                        let mat = subset_rows(terms, e, f, s);
+                        let (r, r1, r2) = rank_le_2(&mat);
+                        if r == 0 {
+                            for (x, mult) in collect_multiplicities(terms, d, s, 1) {
+                                push_subset_rewrite(
+                                    terms,
+                                    d,
+                                    e,
+                                    f,
+                                    s,
+                                    x,
+                                    mult,
+                                    &[],
+                                    &mut candidates,
+                                );
+                            }
+                        } else if r == 1 && sz < n {
+                            let u = factor_mask(&mat, 0);
+                            for (x, mult) in collect_multiplicities(terms, d, s, 1) {
+                                push_subset_rewrite(
+                                    terms,
+                                    d,
+                                    e,
+                                    f,
+                                    s,
+                                    x,
+                                    mult,
+                                    &[(u, r1)],
+                                    &mut candidates,
+                                );
+                            }
+                        } else if r == 2 {
+                            let mults = collect_multiplicities(terms, d, s, 2);
+                            if mults.is_empty() {
+                                return;
+                            }
+                            let r3 = r1 ^ r2;
+                            let facts = [(r1, r2), (r1, r3), (r2, r3)];
+                            for (x, mult) in mults {
+                                for (g1, g2) in facts {
+                                    let u1 = factor_mask(&mat, g2);
+                                    let u2 = factor_mask(&mat, g1);
+                                    push_subset_rewrite(
+                                        terms,
+                                        d,
+                                        e,
+                                        f,
+                                        s,
+                                        x,
+                                        mult,
+                                        &[(u1, g1), (u2, g2)],
+                                        &mut candidates,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        a.net_cost
+            .cmp(&b.net_cost)
+            .then_with(|| a.terms.len().cmp(&b.terms.len()))
+            .then_with(|| b.size.cmp(&a.size))
+    });
+    for cand in candidates.into_iter().take(MAX_SUBSET_CANDIDATES) {
+        offer(cand.net_cost, cand.terms);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Exchange {
     // Between restarts Anchors only appends. Reconsider the prefix once
@@ -114,6 +630,8 @@ pub(super) struct Exchange {
     pub(super) scanned: usize,
     stalled_at: Option<usize>,
     seen: Vec<Profile>,
+    seen_spans: VecDeque<PairSig>,
+    probed_subsets: HashSet<u64>,
 }
 
 impl Exchange {
@@ -123,6 +641,15 @@ impl Exchange {
                 self.seen.remove(0);
             }
             self.seen.push(key);
+        }
+    }
+
+    fn remember_span(&mut self, sig: PairSig) {
+        if !self.seen_spans.contains(&sig) {
+            if self.seen_spans.len() >= MAX_SEEN_SPANS {
+                self.seen_spans.pop_front();
+            }
+            self.seen_spans.push_back(sig);
         }
     }
 
@@ -136,11 +663,13 @@ impl Exchange {
         if stagnant && self.stalled_at != Some(best) {
             self.scanned = 0;
             self.stalled_at = Some(best);
+            self.probed_subsets.clear();
         }
         // An exclusion or a CPU seed can also force a migration during
         // the same plateau. Its new anchors are already eligible.
         let stagnant = self.stalled_at == Some(best);
         let mut extra = Vec::new();
+        let mut subset_probes = 0usize;
         for v in &schemes[self.scanned..] {
             if v.len() > MAX_WIDTH {
                 continue;
@@ -160,6 +689,28 @@ impl Exchange {
                     extra.push(candidate);
                 }
             });
+            if stagnant && subset_probes < MAX_SUBSET_PROBES_PER_CALL {
+                let h = scheme_hash(v);
+                if self.probed_subsets.insert(h) {
+                    subset_probes += 1;
+                    let parent_sig = pair_signature(t.dims, v);
+                    self.remember_span(parent_sig.clone());
+                    subset_exchanges(v, |net_cost, candidate| {
+                        if extra.len() >= ELITES && candidate.len() >= best {
+                            return;
+                        }
+                        let sig = pair_signature(t.dims, &candidate);
+                        let improves = net_cost < 0 || candidate.len() < v.len();
+                        if !improves && (sig == parent_sig || self.seen_spans.contains(&sig)) {
+                            return;
+                        }
+                        if check_entries(t, &candidate) {
+                            self.remember_span(sig);
+                            extra.push(candidate);
+                        }
+                    });
+                }
+            }
         }
         extra
     }
@@ -233,6 +784,41 @@ mod tests {
         [38152, 2, 1538],
     ];
     const SS: [Term; 32] = include!("../../../../tests/ss4-model.json");
+    const MM245: [Term; 33] = [
+        [10, 264, 924],
+        [102, 16384, 609],
+        [7, 65538, 66],
+        [187, 24, 16],
+        [96, 65634, 33],
+        [170, 17304, 897],
+        [64, 101472, 288],
+        [148, 71744, 228],
+        [4, 67648, 231],
+        [6, 65602, 627],
+        [167, 65537, 65],
+        [48, 541576, 768],
+        [152, 131204, 260],
+        [8, 262408, 264],
+        [13, 65536, 3],
+        [153, 4, 4],
+        [144, 203080, 132],
+        [204, 27651, 1],
+        [68, 4096, 224],
+        [3, 8, 24],
+        [192, 32769, 33],
+        [184, 541192, 272],
+        [154, 392, 900],
+        [4, 8192, 9],
+        [16, 148380, 384],
+        [170, 1019, 1],
+        [208, 22531, 96],
+        [186, 17176, 912],
+        [200, 109664, 257],
+        [136, 1044452, 256],
+        [182, 81986, 624],
+        [176, 606538, 528],
+        [119, 3, 64],
+    ];
 
     #[test]
     fn all_pivots_are_new_isolated_witnesses() {
@@ -364,6 +950,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(solution, [[1, 7, 1]]);
+    }
+
+    #[test]
+    fn rank2_subset_escapes_find_verified_span_changes_on_ss4_and_mm245() {
+        let ss4 = generate::ss(4).unwrap();
+        assert!(check_entries(&ss4, &SS));
+        let ss_parent = pair_signature(ss4.dims, &SS);
+        let ss_escapes = Exchange::default().probe(&ss4, &[SS.to_vec()], SS.len(), true);
+        assert!(!ss_escapes.is_empty(), "expected SS4 rank-2 subset escapes");
+        let mut ss_sigs = BTreeSet::new();
+        for cand in &ss_escapes {
+            assert_eq!(cand.len(), 32);
+            assert!(check_entries(&ss4, cand));
+            let sig = pair_signature(ss4.dims, cand);
+            assert_ne!(sig, ss_parent);
+            assert!(ss_sigs.insert(sig));
+        }
+
+        let mm245 = generate::mm(2, 4, 5).unwrap();
+        assert!(check_entries(&mm245, &MM245));
+        let mm_parent = pair_signature(mm245.dims, &MM245);
+        let mm_escapes = Exchange::default().probe(&mm245, &[MM245.to_vec()], MM245.len(), true);
+        assert!(
+            !mm_escapes.is_empty(),
+            "expected MM 2x4x5 subset-sum escapes"
+        );
+        let mut mm_sigs = BTreeSet::new();
+        let mut changed_ab_or_bc = 0usize;
+        for cand in &mm_escapes {
+            assert!(cand.len() <= 33);
+            assert!(check_entries(&mm245, cand));
+            let sig = pair_signature(mm245.dims, cand);
+            assert_ne!(sig, mm_parent);
+            assert!(mm_sigs.insert(sig.clone()));
+            if sig[0] != mm_parent[0] || sig[2] != mm_parent[2] {
+                changed_ab_or_bc += 1;
+            }
+        }
+        assert!(changed_ab_or_bc > 0);
+    }
+
+    #[test]
+    fn subset_escapes_emit_zero_false_positives_on_random_and_corrupted_tensors() {
+        let mut rng = Rng::new(0x50b5_e712_3456);
+        for case in 0..16 {
+            let dims = [6 + (case % 3), 7 + ((case / 2) % 3), 6 + ((case / 3) % 3)];
+            let mut t = TensorF2::zero(dims);
+            for row in &mut t.bits {
+                *row = (rng.next_u64() as u32) >> (32 - dims[2]);
+            }
+            let terms = t.terms();
+            let found = Exchange::default().probe(&t, &[terms.clone()], terms.len(), true);
+            for cand in found {
+                assert!(check_entries(&t, &cand));
+            }
+            let mut broken = t;
+            broken.bits[0] ^= 1;
+            let bad = Exchange::default().probe(&broken, &[terms], broken.terms().len(), true);
+            assert!(bad.is_empty());
+        }
+        let mut bad_ss = generate::ss(4).unwrap();
+        bad_ss.bits[0] ^= 1;
+        assert!(
+            Exchange::default()
+                .probe(&bad_ss, &[SS.to_vec()], SS.len(), true)
+                .is_empty()
+        );
+        let mut bad_mm = generate::mm(2, 4, 5).unwrap();
+        bad_mm.bits[0] ^= 1;
+        assert!(
+            Exchange::default()
+                .probe(&bad_mm, &[MM245.to_vec()], MM245.len(), true)
+                .is_empty()
+        );
     }
 
     #[test]

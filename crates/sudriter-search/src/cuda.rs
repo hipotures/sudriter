@@ -385,10 +385,13 @@ impl Anchors {
             .escapes
             .probe(req.input, &self.schemes, best.len(), stagnant)
         {
+            let is_tie = v.len() == best.len();
             if v.len() < best.len() {
                 checks.submit(v.clone())?;
             }
-            self.insert(v);
+            if self.insert(v.clone()) && is_tie {
+                req.activity.publish(&v);
+            }
         }
         // Proven support exclusions change restart priority only. A model
         // satisfying the original tensor is always checked on its merits.
@@ -889,6 +892,9 @@ impl Cuda {
                         && req.input.verified(&cand)
                         && anchors.insert(cand.clone())
                     {
+                        if check_entries(req.input, &cand) {
+                            req.activity.publish(&cand);
+                        }
                         if lns_jumps.len() >= 4 {
                             lns_jumps.pop_front();
                         }
@@ -1180,8 +1186,13 @@ impl Cuda {
                     {
                         guide.observe_cuda(&v);
                     }
-                    if anchors.insert(v.clone()) && active {
-                        bridge.submit(kind, v);
+                    if anchors.insert(v.clone()) {
+                        if v.len() == best.len() && check_entries(req.input, &v) {
+                            req.activity.publish(&v);
+                        }
+                        if active {
+                            bridge.submit(kind, v);
+                        }
                     }
                 }
             }

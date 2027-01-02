@@ -27,6 +27,29 @@ use std::{
 use sudriter_core::*;
 use walk::{WalkParams, Walker};
 
+const MAX_TIES: usize = 16;
+
+pub(crate) fn sym_diff_sorted(a: &[Term], b: &[Term]) -> usize {
+    let (mut i, mut j, mut diff) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                diff += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                diff += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    diff + (a.len() - i) + (b.len() - j)
+}
+
 #[derive(Default)]
 pub struct Activity {
     pub analysis: Option<analysis::Guide>,
@@ -49,6 +72,9 @@ pub struct Activity {
     pub best: AtomicU64,
     // Per input. Only constructive workers may read this witness.
     incumbent: Mutex<Option<Vec<Term>>>,
+    // Diverse verified equal-length witnesses at `incumbent.len()`.
+    // Lock order is always `incumbent` -> `ties`.
+    ties: Mutex<Vec<Vec<Term>>>,
     /// Strictly decreasing verified bounds. Recorded only on improvements,
     /// never on individual flips.
     pub descent: Mutex<Vec<(Instant, usize)>>,
@@ -93,21 +119,48 @@ impl Activity {
         self.incumbent.lock().unwrap().clone()
     }
 
+    pub fn tie_models(&self) -> Vec<Vec<Term>> {
+        let _current = self.incumbent.lock().unwrap();
+        self.ties.lock().unwrap().clone()
+    }
+
     // Only call after entrywise verification. The lock orders concurrent
-    // improvements from the host and the device across boundary restarts.
+    // improvements and diverse equal-length ties from the host and device.
     fn publish(&self, v: &[Term]) {
         let mut current = self.incumbent.lock().unwrap();
-        if current.as_ref().is_some_and(|w| w.len() <= v.len()) {
-            return;
+        if let Some(w) = current.as_ref() {
+            if w.len() < v.len() {
+                return;
+            }
+            if w.len() == v.len() {
+                let mut sorted = v.to_vec();
+                sorted.sort_unstable();
+                let min_sym = if v.len() >= 8 { 8 } else { 4.min(v.len()) };
+                let mut ties = self.ties.lock().unwrap();
+                if !ties
+                    .iter()
+                    .any(|prev| prev == &sorted || sym_diff_sorted(prev, &sorted) < min_sym)
+                {
+                    if ties.len() >= MAX_TIES {
+                        ties.remove(0);
+                    }
+                    ties.push(sorted);
+                }
+                return;
+            }
         }
         let mut history = self.descent.lock().unwrap();
         if current.is_some() {
             history.push((Instant::now(), v.len()));
         }
+        drop(history);
         if let Some(guide) = &self.analysis {
             guide.observe(v);
         }
+        let mut sorted = v.to_vec();
+        sorted.sort_unstable();
         *current = Some(v.to_vec());
+        *self.ties.lock().unwrap() = vec![sorted];
         self.best.store(v.len() as u64, Release);
     }
 }
@@ -742,6 +795,50 @@ mod tests {
         drop(generation);
         assert!(!race.activity.bridge.active());
         Ok(())
+    }
+
+    #[test]
+    fn activity_publish_tracks_diverse_equal_length_ties_and_resets_on_drop() {
+        let activity = Activity::default();
+        let base: Vec<Term> = (0..10).map(|i| [1 << i, 1, i + 1]).collect();
+        activity.publish(&base);
+        assert_eq!(activity.best.load(Acquire), 10);
+        assert_eq!(activity.tie_models().len(), 1);
+        assert!(activity.descent.lock().unwrap().is_empty());
+
+        // Reordered duplicate and 1-flip clone (sym_diff == 4 < 8) are skipped.
+        let mut rev = base.clone();
+        rev.reverse();
+        activity.publish(&rev);
+        let mut one_flip = base.clone();
+        one_flip[0][1] = 2;
+        one_flip[1][1] = 2;
+        activity.publish(&one_flip);
+        assert_eq!(activity.tie_models().len(), 1);
+
+        // Distinct ties (sym_diff >= 8) accumulate up to MAX_TIES without touching descent.
+        for k in 1..=(MAX_TIES + 3) {
+            let mut tie = base.clone();
+            for item in tie.iter_mut().take(4) {
+                item[1] = k as u32 + 1;
+            }
+            activity.publish(&tie);
+        }
+        assert_eq!(activity.tie_models().len(), MAX_TIES);
+        assert_eq!(activity.best_model().as_deref(), Some(base.as_slice()));
+        assert!(activity.descent.lock().unwrap().is_empty());
+
+        // A strictly shorter witness resets ties and records descent.
+        let shorter = base[..9].to_vec();
+        activity.publish(&shorter);
+        assert_eq!(activity.best.load(Acquire), 9);
+        assert_eq!(activity.tie_models(), vec![shorter.clone()]);
+        assert_eq!(activity.descent.lock().unwrap().len(), 1);
+
+        // Worse witnesses are ignored.
+        activity.publish(&base);
+        assert_eq!(activity.best.load(Acquire), 9);
+        assert_eq!(activity.tie_models(), vec![shorter]);
     }
 
     #[test]

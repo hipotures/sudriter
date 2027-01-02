@@ -192,6 +192,7 @@ enum Tile {
     Scalar,
     Cached(usize),
     Cut(usize, usize),
+    Kron([usize; 3], [usize; 3]),
 }
 
 struct Plan {
@@ -234,6 +235,35 @@ impl Plan {
                             }
                         }
                     }
+                    for a in 1..=i {
+                        if i % a != 0 {
+                            continue;
+                        }
+                        for b in 1..=j {
+                            if j % b != 0 {
+                                continue;
+                            }
+                            for c in 1..=k {
+                                if k % c != 0 {
+                                    continue;
+                                }
+                                let l = [a, b, c];
+                                if l == [1; 3] || l == size {
+                                    continue;
+                                }
+                                let r = [i / a, j / b, k / c];
+                                if l > r {
+                                    continue;
+                                }
+                                let cost = plan.tiles[plan.index(l)]
+                                    .0
+                                    .saturating_mul(plan.tiles[plan.index(r)].0);
+                                if cost < best.0 {
+                                    best = (cost, Tile::Kron(l, r));
+                                }
+                            }
+                        }
+                    }
                     plan.tiles.push(best);
                 }
             }
@@ -245,6 +275,50 @@ impl Plan {
         self.tiles[self.index(self.shape)].0
     }
 
+    fn canonical(&self, size: [usize; 3]) -> Vec<Term> {
+        let maps = [(0, 1), (1, 2), (0, 2)].map(|(r, c)| {
+            (0..self.shape[r] * self.shape[c])
+                .map(|k| {
+                    let (x, y) = (k / self.shape[c], k % self.shape[c]);
+                    if x < size[r] && y < size[c] {
+                        1u32 << (x * size[c] + y)
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut out = Vec::with_capacity(self.tiles[self.index(size)].0);
+        self.emit(size, [0; 3], &maps, [0, 1, 2], &mut out);
+        out
+    }
+
+    fn kron(&self, l: [usize; 3], r: [usize; 3]) -> Vec<Term> {
+        let left = self.canonical(l);
+        let right = self.canonical(r);
+        let mut out = Vec::with_capacity(left.len() * right.len());
+        for x in &left {
+            for y in &right {
+                out.push(std::array::from_fn(|axis| {
+                    let (ri, ci) = [(0, 1), (1, 2), (0, 2)][axis];
+                    let cols = l[ci] * r[ci];
+                    let mut z = 0u32;
+                    for kl in ones(x[axis]) {
+                        let rl = (kl / l[ci]) * r[ri];
+                        let cl = (kl % l[ci]) * r[ci];
+                        for kr in ones(y[axis]) {
+                            let row = rl + kr / r[ci];
+                            let col = cl + kr % r[ci];
+                            z |= 1u32 << (row * cols + col);
+                        }
+                    }
+                    z
+                }));
+            }
+        }
+        out
+    }
+
     fn emit(
         &self,
         size: [usize; 3],
@@ -253,6 +327,7 @@ impl Plan {
         order: [usize; 3],
         out: &mut Vec<Term>,
     ) {
+        let owned: Vec<Term>;
         let terms: &[Term] = match self.tiles[self.index(size)].1 {
             Tile::Scalar => &[[1; 3]],
             Tile::Cached(id) => &bank()[id].terms,
@@ -264,6 +339,10 @@ impl Plan {
                 block[d] = size[d] - cut;
                 self.emit(block, offset, bases, order, out);
                 return;
+            }
+            Tile::Kron(l, r) => {
+                owned = self.kron(l, r);
+                &owned
             }
         };
         // Embed the three submatrices of a tile, then undo the input
@@ -379,6 +458,57 @@ mod tests {
             let v = compose(&u).unwrap();
             assert!(check_entries(&u, &v));
             assert!(v.len() < u.terms().len());
+        }
+    }
+
+    #[test]
+    fn kronecker_blocks_produce_49_on_mm444_and_reject_corruption() {
+        assert_eq!(Plan::new([4, 4, 4]).cost(), 49);
+        assert_eq!(Plan::new([4, 4, 5]).cost(), 65);
+        assert_eq!(Plan::new([2, 3, 7]).cost(), 35);
+
+        let t444 = generate::mm(4, 4, 4).unwrap();
+        for case in 0..=30u64 {
+            let input = if case == 0 {
+                t444.clone()
+            } else {
+                generate::dense(t444.clone(), case).unwrap().0
+            };
+            let u = input.permute(ORDERS[case as usize % 6]);
+            let v = compose(&u).unwrap();
+            assert_eq!(v.len(), 49);
+            assert!(check_entries(&u, &v));
+            if case < 7 {
+                let seeds = portfolio(&u, case);
+                assert_eq!(seeds[0].len(), 49);
+                assert!(check_entries(&u, &seeds[0]));
+            }
+        }
+        let mut broken = t444;
+        broken.bits[0] ^= 1;
+        assert!(product(&broken, Instant::now() + LIMIT).is_none());
+        if let Some(v) = compose(&broken) {
+            assert!(check_entries(&broken, &v));
+            assert!(v.len() > 49);
+        }
+
+        let t445 = generate::mm(4, 4, 5).unwrap();
+        for case in 0..=6u64 {
+            let input = if case == 0 {
+                t445.clone()
+            } else {
+                generate::dense(t445.clone(), 0x100 + case).unwrap().0
+            };
+            let u = input.permute(ORDERS[case as usize % 6]);
+            let v = compose(&u).unwrap();
+            assert_eq!(v.len(), 65);
+            assert!(check_entries(&u, &v));
+        }
+        let mut broken445 = t445;
+        broken445.bits[0] ^= 1;
+        assert!(product(&broken445, Instant::now() + LIMIT).is_none());
+        if let Some(v) = compose(&broken445) {
+            assert!(check_entries(&broken445, &v));
         }
     }
 
