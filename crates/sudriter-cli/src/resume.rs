@@ -10,7 +10,7 @@ use std::{
     io::{BufReader, BufWriter, Read, Seek, Write},
     path::Path,
 };
-use sudriter_telemetry::{View, ident};
+use sudriter_telemetry::{ProfileLayout, View, ident};
 
 fn label(value: &str) -> Result<&str> {
     let value = value.trim();
@@ -375,6 +375,8 @@ pub struct History {
     session: Value,
     parent: Option<Checkpoint>,
     analysis: Option<analysis::Export>,
+    visualis_parent: Option<String>,
+    pub profile_layout: ProfileLayout,
 }
 
 fn check_bounds(t: &wide::Tensor, meta: &Value, saved: &Checkpoint) -> Result<()> {
@@ -412,6 +414,39 @@ fn check_bounds(t: &wide::Tensor, meta: &Value, saved: &Checkpoint) -> Result<()
         ensure!(checked, "invalid checkpoint lower bound");
     }
     Ok(())
+}
+
+fn predecessor(root: &Path, id: &str, saved: &Checkpoint) -> Result<Value> {
+    ensure!(ident(id), "invalid Visualis predecessor ID");
+    let path = root.join(id).join("definitions/00000001.json");
+    let def: Value = serde_json::from_slice(
+        &small_file(&path, 4 << 20).context("missing predecessor definition in VISUALIS_SPOOL")?,
+    )?;
+    ensure!(
+        def["experiment_id"] == id
+            && def["session"] == saved.session
+            && def["run"]["work_id"] == saved.work_id,
+        "predecessor definition mismatch"
+    );
+    Ok(def)
+}
+
+fn inherited_profile(root: &Path, mut def: Value, saved: &Checkpoint) -> ProfileLayout {
+    // Look past runs without analysis. Earlier spool entries can have
+    // expired, and optional historical data must not prevent a resume.
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if let Some(layout) = ProfileLayout::from_definition(&def) {
+            return layout;
+        }
+        let Some(id) = def["continuation"]["from"].as_str() else { break };
+        if !seen.insert(id.to_owned()) {
+            break;
+        }
+        let Ok(parent) = predecessor(root, id, saved) else { break };
+        def = parent;
+    }
+    ProfileLayout::default()
 }
 
 impl History {
@@ -457,6 +492,8 @@ impl History {
             session: experiment.membership()?,
             parent: None,
             analysis: None,
+            visualis_parent: None,
+            profile_layout: ProfileLayout::default(),
         };
         let Some(request) = &experiment.resume else {
             return Ok(history);
@@ -544,19 +581,28 @@ impl History {
             "keep the same VISUALIS_SPOOL setting on resume"
         );
         if let Some(root) = spool {
-            let path = PathBuf::from(root)
-                .join(&id)
-                .join("definitions/00000001.json");
-            let def: Value = serde_json::from_slice(
-                &small_file(&path, 4 << 20)
-                    .context("missing predecessor definition in VISUALIS_SPOOL")?,
-            )?;
-            ensure!(
-                def["experiment_id"] == id
-                    && def["session"] == saved.session
-                    && def["run"]["work_id"] == saved.work_id,
-                "predecessor definition mismatch"
-            );
+            let root = PathBuf::from(root);
+            let mut def = predecessor(&root, &id, &saved)?;
+            // A recovered dashboard has a fresh Visualis ID. Keep the
+            // original ID for all solver state and proof references.
+            let alias = history.dir.join("visualis").join(&id);
+            if alias.try_exists()? {
+                let key = String::from_utf8(small_file(&alias, 81)?)?;
+                let key = key.trim();
+                let replacement = predecessor(&root, key, &saved)?;
+                ensure!(
+                    replacement["continuation"] == def["continuation"],
+                    "recovered dashboard has a different predecessor"
+                );
+                history.visualis_parent = Some(key.to_owned());
+                def = replacement;
+                eprintln!("Continuing recovered Visualis dashboard {key}");
+            }
+            if !experiment.no_analysis && (experiment.analysis.is_some()
+                || experiment.analysis_secs.is_some() || saved.analysis.is_some())
+            {
+                history.profile_layout = inherited_profile(&root, def, &saved);
+            }
         }
         check_bounds(t, meta, &saved)?;
         if let Some(graph) = &mut saved.frontier {
@@ -607,7 +653,8 @@ impl History {
         def["session"] = self.session.clone();
         def["run"]["work_id"] = json!(self.work_id);
         if let Some(parent) = &self.parent {
-            def["continuation"] = json!({"from":parent.id, "elapsed":["wall"]});
+            let from = self.visualis_parent.as_deref().unwrap_or(&parent.id);
+            def["continuation"] = json!({"from":from, "elapsed":["wall"]});
             let qualifier = match &parent.totals.rules {
                 Some(r) if r.partial_time => Some("timing since upgrade"),
                 Some(r) if !r.partial => None,

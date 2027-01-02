@@ -163,6 +163,28 @@ fn profiles_have_a_separate_clock_and_toggleable_series() {
         let base = dir.join("spool").join(id);
         let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
         let def = read(base.join("definitions/00000001.json"));
+        if expected == 60 {
+            // Mirror a recovered Visualis segment with a fresh ID. The
+            // solver must continue to use its original checkpoint ID.
+            let alias = "recovered-ss4";
+            let mut mirror = def.clone();
+            mirror["experiment_id"] = serde_json::json!(alias);
+            let folder = dir.join("spool").join(alias).join("definitions");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("00000001.json"),
+                serde_json::to_vec(&mirror).unwrap(),
+            )
+            .unwrap();
+            let links = dir.join("state/visualis");
+            fs::create_dir_all(&links).unwrap();
+            fs::write(links.join(id), format!("{alias}\n")).unwrap();
+        } else if interval == Some("1") {
+            assert_eq!(def["continuation"]["from"], "recovered-ss4");
+            assert_eq!(result["resumed_from"], last.as_deref().unwrap());
+        } else {
+            assert_eq!(def["continuation"]["from"], last.as_deref().unwrap());
+        }
         let checkpoint = read(
             result["checkpoint"]
                 .as_str()
@@ -193,6 +215,38 @@ fn profiles_have_a_separate_clock_and_toggleable_series() {
         assert_eq!(export["snapshot"]["experiment_id"], id);
         // Keep only the checkpoint before resuming.
         fs::remove_file(path).unwrap();
+        let fields = |name: &str| {
+            def["datasets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["id"] == name)
+                .unwrap()["dimensions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["id"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fields("analysis_profile"),
+            [
+                "wall",
+                "sample_terms",
+                "plateau_s",
+                "profiled",
+                "tight",
+                "one_extra",
+                "two_extra",
+                "tight_a",
+                "tight_b",
+                "tight_c",
+                "minimum_masks",
+                "minimum_tight",
+                "minimum_one_extra",
+            ]
+        );
+        assert_eq!(fields("analysis_motion").len(), 18);
         let chart = def["widgets"]
             .as_array()
             .unwrap()
@@ -217,18 +271,24 @@ fn profiles_have_a_separate_clock_and_toggleable_series() {
             .find(|w| w["id"] == "walk_returns")
             .unwrap();
         assert_eq!(dynamics["option"]["series"].as_array().unwrap().len(), 4);
+        assert_eq!(dynamics["datasets"][0], "analysis_motion");
+        assert_eq!(chart["datasets"][0], "analysis_profile");
         let mut samples = 0;
         for entry in fs::read_dir(base.join("pending")).unwrap() {
             let item = read(entry.unwrap().path());
             if let Some(rows) = item["datasets"]["analysis_profile"].as_array() {
                 for row in rows {
                     assert_eq!(row["profiled"], 67581);
-                    assert_eq!(row["unique_structures"], 1);
-                    assert_eq!(row["observations"], 1);
-                    assert_eq!(row["walk_comparisons"], 0);
-                    assert_eq!(row["distance_from_start"], 0);
-                    assert!(row["return_pct"].is_null());
-                    assert!(row["revisit_pct"].is_null());
+                    let motion = &item["datasets"]["analysis_motion"][0];
+                    assert_eq!(row.as_object().unwrap().len(), 13);
+                    assert_eq!(motion.as_object().unwrap().len(), 18);
+                    assert_eq!(motion["wall"], row["wall"]);
+                    assert_eq!(motion["unique_structures"], 1);
+                    assert_eq!(motion["observations"], 1);
+                    assert_eq!(motion["walk_comparisons"], 0);
+                    assert_eq!(motion["distance_from_start"], 0);
+                    assert!(motion["return_pct"].is_null());
+                    assert!(motion["revisit_pct"].is_null());
                     assert_eq!(row["minimum_masks"], 256);
                     let total: u64 = ["tight_a", "tight_b", "tight_c"]
                         .map(|k| row[k].as_u64().unwrap())

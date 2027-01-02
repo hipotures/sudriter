@@ -153,6 +153,7 @@ pub struct Live {
     previous_lower: usize,
     proof_reported: bool,
     profile_started: bool,
+    profile_layout: sudriter_telemetry::ProfileLayout,
     pub raw: Option<usize>,
     pub bytes: Option<usize>,
     pub solve: Option<f64>,
@@ -196,6 +197,7 @@ impl Live {
         history: Option<&resume::History>,
         backend: &dyn ConstructiveBackend,
     ) -> Result<Self> {
+        let profile_layout = history.map(|h| h.profile_layout).unwrap_or_default();
         let view = if std::env::var_os("VISUALIS_SPOOL").is_some() {
             let mut dims = t.dims;
             dims.sort_unstable();
@@ -211,7 +213,7 @@ impl Live {
                 sudriter_telemetry::add_orbit_propagate_panel(&mut def);
             }
             if let Some(seconds) = display.analysis_secs {
-                sudriter_telemetry::add_analysis_panel(&mut def, seconds);
+                sudriter_telemetry::add_analysis_panel(&mut def, seconds, profile_layout);
             }
             if let Some(h) = history {
                 h.annotate(&mut def);
@@ -226,6 +228,7 @@ impl Live {
             problem: display.problem,
             proof_reported: false,
             profile_started: false,
+            profile_layout,
             id: match &view {
                 Some(v) => v.id.clone(),
                 None => sudriter_telemetry::uid()?,
@@ -452,7 +455,9 @@ impl Live {
         if let Some(row) = self.profile_row(self.started.elapsed().as_secs_f64())
             && let Some(v) = &self.view
         {
-            v.sample("running", json!({"analysis_profile":[row]}))?;
+            let mut datasets = json!({});
+            self.profile_layout.insert(&mut datasets, row);
+            v.sample("running", datasets)?;
         }
         Ok(())
     }
@@ -650,7 +655,7 @@ impl Live {
             if (!self.profile_started || event == "end")
                 && let Some(row) = self.profile_row(wall)
             {
-                datasets["analysis_profile"] = json!([row]);
+                self.profile_layout.insert(&mut datasets, row);
                 self.profile_started = true;
             }
         }

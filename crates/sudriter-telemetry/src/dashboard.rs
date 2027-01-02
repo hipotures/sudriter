@@ -332,7 +332,44 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     definition_for(cadence, seconds, true)
 }
 
+// Visualis checks each reused dataset against every ancestor. Keep the
+// original thirteen dimensions stable, even if an intermediate run skipped
+// analysis. Some histories started on the short-lived combined schema.
+const PROFILE_FIELDS: &str = "wall sample_terms plateau_s profiled tight one_extra two_extra tight_a tight_b tight_c minimum_masks minimum_tight minimum_one_extra";
+const MOTION_FIELDS: &str = "observations unique_structures new_per_min revisit_pct distance_from_start changed_masks \
+    walk_comparisons walk_unchanged walk_returns walk_aba walk_ababa interval_comparisons interval_observations same_pct return_pct aba_pct ababa_pct";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ProfileLayout {
+    #[default]
+    Split,
+    Combined,
+}
+
+impl ProfileLayout {
+    pub fn from_definition(def: &Value) -> Option<Self> {
+        let prior = def["datasets"].as_array()?.iter().find(|d| d["id"] == "analysis_profile")?;
+        Some(if prior["dimensions"].as_array()?.iter().any(|d| d["id"] == "walk_comparisons") {
+            Self::Combined
+        } else {
+            Self::Split
+        })
+    }
+
+    pub fn insert(self, datasets: &mut Value, mut row: Value) {
+        if self == Self::Split {
+            let mut motion = json!({"wall":row["wall"]});
+            for field in MOTION_FIELDS.split_ascii_whitespace() {
+                motion[field] = row.as_object_mut().unwrap().remove(field).expect("motion field");
+            }
+            datasets["analysis_motion"] = json!([motion]);
+        }
+        datasets["analysis_profile"] = json!([row]);
+    }
+}
+
 fn motion_chart(
+    dataset_id: &str,
     id: &str,
     title: &str,
     description: &str,
@@ -341,7 +378,7 @@ fn motion_chart(
     denominator: Option<&str>,
 ) -> Value {
     let ys: Vec<_> = fields.iter().map(|x| x.0).collect();
-    let mut widget = chart(id, title, "analysis_profile", "wall", axes.0, axes.1, &ys);
+    let mut widget = chart(id, title, dataset_id, "wall", axes.0, axes.1, &ys);
     widget["description"] = json!(description);
     let opt = &mut widget["option"];
     if axes.1 == "%" {
@@ -362,7 +399,7 @@ fn motion_chart(
     widget
 }
 
-pub fn add_analysis_panel(def: &mut Value, seconds: u64) {
+pub fn add_analysis_panel(def: &mut Value, seconds: u64, layout: ProfileLayout) {
     def["datasets"].as_array_mut().unwrap().push(dataset(
         "analysis",
         "snapshot",
@@ -373,13 +410,18 @@ pub fn add_analysis_panel(def: &mut Value, seconds: u64) {
         "datasets":["analysis"],
         "description":"Map seed length and selections guided by contraction ranks in this run. SAT proposals are counted before size and duplicate checks. Counts measure use, not improvements."
     }));
-    def["datasets"].as_array_mut().unwrap().push(dataset(
-        "analysis_profile",
-        "append",
-        "wall sample_terms plateau_s profiled tight one_extra two_extra tight_a tight_b tight_c minimum_masks minimum_tight minimum_one_extra \
-         observations unique_structures new_per_min revisit_pct distance_from_start changed_masks \
-         walk_comparisons walk_unchanged walk_returns walk_aba walk_ababa interval_comparisons interval_observations same_pct return_pct aba_pct ababa_pct",
-    ));
+    let datasets = def["datasets"].as_array_mut().unwrap();
+    let motion = match layout {
+        ProfileLayout::Split => {
+            datasets.push(dataset("analysis_profile", "append", PROFILE_FIELDS));
+            datasets.push(dataset("analysis_motion", "append", &format!("wall {MOTION_FIELDS}")));
+            "analysis_motion"
+        }
+        ProfileLayout::Combined => {
+            datasets.push(dataset("analysis_profile", "append", &format!("{PROFILE_FIELDS} {MOTION_FIELDS}")));
+            "analysis_profile"
+        }
+    };
     let lines = [
         ("tight", "Zero excess", true),
         ("one_extra", "One extra", false),
@@ -422,28 +464,28 @@ pub fn add_analysis_panel(def: &mut Value, seconds: u64) {
     ]);
     def["widgets"].as_array_mut().unwrap().extend([
         motion_chart(
-            "structure_count", "Verified decompositions this run",
+            motion, "structure_count", "Verified decompositions this run",
             "Initial model, improvements and verified CUDA samples at the best length. Reordering terms counts as the same decomposition.",
             ("Models", ""),
             &[("unique_structures", "Unique models", true), ("observations", "All samples", false)],
             None,
         ),
         motion_chart(
-            "structure_novelty", "New and repeated verified models",
+            motion, "structure_novelty", "New and repeated verified models",
             "Each interval compares candidates across all sampled walks. Several walks can report the same best model.",
             ("New/min", "%"),
             &[("new_per_min", "New models/min", true), ("revisit_pct", "Seen before", true)],
             Some("interval_observations"),
         ),
         motion_chart(
-            "structure_distance", "Masks with changed active counts",
+            motion, "structure_distance", "Masks with changed active counts",
             "Each point compares the latest verified model with the first or previous profile of this run. Only masks common to both profiles count.",
             ("Masks", ""),
             &[("distance_from_start", "Since start", true), ("changed_masks", "Since previous profile", true)],
             None,
         ),
         motion_chart(
-            "walk_returns", "Returns within the same CUDA walk",
+            motion, "walk_returns", "Returns within the same CUDA walk",
             "32 warps per full or local population. A return revisits a different batch endpoint among the last eight in that walk. A-B-A includes A-B-A-B-A. Replacing a walk clears its history.",
             ("%", ""),
             &[("return_pct", "Return within 8", true), ("same_pct", "Same endpoint", true),

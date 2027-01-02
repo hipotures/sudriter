@@ -144,6 +144,17 @@ The four charts in **Search dynamics** refresh with the tensor profile.
 Counters start fresh on each invocation, including a resume. The last
 profile is also in the exported snapshot and checkpoint.
 
+Visualis requires identical dataset declarations throughout a continuation.
+New histories use the original 13 fields in `analysis_profile` and a separate
+`analysis_motion` dataset with the same clock. A history that started with
+the 30-field combined profile keeps that layout. The JSON export includes
+all fields in both cases.
+
+If an operator has republished a rejected segment under a new Visualis ID,
+the optional state file `visualis/<checkpoint-id>` can hold that ID as plain
+text. Sudriter checks the session, work ID and predecessor link before using
+it for the dashboard. Use the original checkpoint ID for `--resume`.
+
 * **Verified decompositions this run** counts the initial model, shortenings
   and verified CUDA samples at the best length. The 128-bit fingerprints
   ignore term order and preserve multiplicity. Symmetry-related models may
