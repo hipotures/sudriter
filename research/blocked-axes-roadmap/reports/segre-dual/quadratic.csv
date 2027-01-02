@@ -1,0 +1,16 @@
+tensor,space,dim,zeros,span,H2,diagonal,minor_rank,polar_gap,polar_bound,syzygies,syzygy_span,failed_lp_rows
+SS3,W,9,0,0,1,1,44,8,14,77,21,
+SS3,witness,15,21,15,21,15,99,8,14,77,21,
+SS3,box,14,17,6,18,7,87,8,14,49,16,basis2 
+SS3,random,14,0,0,1,1,104,8,14,2,2,basis1 basis2 basis3 
+SS3,random_witness_size,15,0,0,1,1,119,8,14,2,2,basis1 basis2 basis3 
+MM3,W,9,0,0,0,0,45,9,14,5145,72,
+MM3,witness,23,23,23,23,23,253,9,14,1196,58,
+MM3,box,21,34,12,27,12,204,9,14,305,60,
+MM3,random,21,0,0,0,0,231,9,14,2,2,basis1 basis2 basis3 basis4 basis5 basis6 
+MM3,random_witness_size,23,0,0,0,0,276,9,14,1,1,basis1 basis2 basis3 basis4 basis5 basis6 
+SS4,W,16,0,0,1,1,135,15,22,2345,76,
+SS4,witness,32,35,32,38,32,490,15,22,1356,65,
+SS4,box,27,81,12,56,13,322,15,22,1301,64,
+SS4,random,27,0,0,1,1,377,15,22,0,0,basis1 basis2 basis3 basis4 basis5 basis6 basis7 cosetMin2 cosetMin3 cosetMin4 cosetMin5 
+SS4,random_witness_size,32,0,0,1,1,527,15,22,0,0,basis1 basis2 basis3 basis4 basis5 basis6 cosetMin2 cosetMin3 cosetMin4 

@@ -1,0 +1,721 @@
+tensor,pair,model,r,feasible,variables,inequalities,certificate,dual_rows
+SS3,AC,base,6,false,7,31,SS3.AC.base.6,1:A0- 2:size+ 9:kernel1 10:basis1
+SS3,AC,cosets,6,false,7,44,SS3.AC.cosets.6,1:A0- 2:size+ 9:kernel1 10:basis1
+SS3,AC,split,6,false,7,45,SS3.AC.split.6,1:A0- 2:size+ 9:kernel1 10:basis1
+SS3,AC,matching,6,false,7,46,SS3.AC.matching.6,1:A0- 2:size+ 9:kernel1 10:basis1
+SS3,AC,weights,6,false,7,17,SS3.AC.weights.6,3:code-size- 5:used- 6:H2 7:H3 12:wt1
+SS3,BC,base,6,false,7,31,SS3.BC.base.6,1:A0- 2:size+ 9:kernel1 10:basis1
+SS3,BC,cosets,6,false,7,44,SS3.BC.cosets.6,1:A0- 2:size+ 9:kernel1 10:basis1
+SS3,BC,split,6,false,7,45,SS3.BC.split.6,1:A0- 2:size+ 9:kernel1 10:basis1
+SS3,BC,matching,6,false,7,46,SS3.BC.matching.6,1:A0- 2:size+ 9:kernel1 10:basis1
+SS3,BC,weights,6,false,7,17,SS3.BC.weights.6,3:code-size- 5:used- 6:H2 7:H3 12:wt1
+SS3,AC,base,7,false,7,31,SS3.AC.base.7,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS3,AC,cosets,7,false,7,44,SS3.AC.cosets.7,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS3,AC,split,7,false,7,45,SS3.AC.split.7,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS3,AC,matching,7,false,7,46,SS3.AC.matching.7,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS3,AC,weights,7,false,8,18,SS3.AC.weights.7,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 13:wt1 14:wt2
+SS3,BC,base,7,false,7,31,SS3.BC.base.7,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS3,BC,cosets,7,false,7,44,SS3.BC.cosets.7,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS3,BC,split,7,false,7,45,SS3.BC.split.7,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS3,BC,matching,7,false,7,46,SS3.BC.matching.7,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS3,BC,weights,7,false,8,18,SS3.BC.weights.7,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 13:wt1 14:wt2
+SS3,AC,base,8,false,7,31,SS3.AC.base.8,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS3,AC,cosets,8,false,7,44,SS3.AC.cosets.8,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS3,AC,split,8,false,7,45,SS3.AC.split.8,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS3,AC,matching,8,false,7,46,SS3.AC.matching.8,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS3,AC,weights,8,false,9,19,SS3.AC.weights.8,3:code-size- 5:used- 6:H2 7:H3 11:H7 12:H8 14:wt1 15:wt2
+SS3,BC,base,8,false,7,31,SS3.BC.base.8,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS3,BC,cosets,8,false,7,44,SS3.BC.cosets.8,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS3,BC,split,8,false,7,45,SS3.BC.split.8,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS3,BC,matching,8,false,7,46,SS3.BC.matching.8,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS3,BC,weights,8,false,9,19,SS3.BC.weights.8,3:code-size- 5:used- 6:H2 7:H3 11:H7 12:H8 14:wt1 15:wt2
+SS3,AB,base,9,false,7,31,SS3.AB.base.9,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,cosets,9,false,7,44,SS3.AB.cosets.9,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,split,9,false,7,45,SS3.AB.split.9,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,matching,9,false,7,46,SS3.AB.matching.9,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,weights,9,false,10,20,SS3.AB.weights.9,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 13:H9 15:wt1
+SS3,AC,base,9,false,7,31,SS3.AC.base.9,1:A0- 2:size+ 9:kernel1 10:basis1 18:basis3
+SS3,AC,cosets,9,false,7,44,SS3.AC.cosets.9,1:A0- 2:size+ 9:kernel1 10:basis1 18:basis3
+SS3,AC,split,9,false,7,45,SS3.AC.split.9,1:A0- 2:size+ 9:kernel1 10:basis1 18:basis3
+SS3,AC,matching,9,false,7,46,SS3.AC.matching.9,1:A0- 2:size+ 9:kernel1 10:basis1 18:basis3
+SS3,AC,weights,9,false,10,20,SS3.AC.weights.9,3:code-size- 5:used- 6:H2 7:H3 12:H8 13:H9 16:wt2
+SS3,BC,base,9,false,7,31,SS3.BC.base.9,1:A0- 2:size+ 9:kernel1 10:basis1 18:basis3
+SS3,BC,cosets,9,false,7,44,SS3.BC.cosets.9,1:A0- 2:size+ 9:kernel1 10:basis1 18:basis3
+SS3,BC,split,9,false,7,45,SS3.BC.split.9,1:A0- 2:size+ 9:kernel1 10:basis1 18:basis3
+SS3,BC,matching,9,false,7,46,SS3.BC.matching.9,1:A0- 2:size+ 9:kernel1 10:basis1 18:basis3
+SS3,BC,weights,9,false,10,20,SS3.BC.weights.9,3:code-size- 5:used- 6:H2 7:H3 12:H8 13:H9 16:wt2
+SS3,ABC,coupled,9,false,51,246,SS3.ABC.coupled.9,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,base,10,false,7,31,SS3.AB.base.10,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,cosets,10,false,7,44,SS3.AB.cosets.10,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,split,10,false,7,45,SS3.AB.split.10,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,matching,10,false,7,46,SS3.AB.matching.10,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,weights,10,false,11,21,SS3.AB.weights.10,3:code-size- 5:used- 6:H2 7:H3 8:H4 11:H7 12:H8 13:H9 16:wt1 17:wt2
+SS3,AC,base,10,false,7,31,SS3.AC.base.10,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS3,AC,cosets,10,false,7,44,SS3.AC.cosets.10,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS3,AC,split,10,false,7,45,SS3.AC.split.10,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS3,AC,matching,10,false,7,46,SS3.AC.matching.10,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS3,AC,weights,10,false,11,21,SS3.AC.weights.10,3:code-size- 5:used- 6:H2 7:H3 12:H8 13:H9 17:wt2 18:wt3 19:wt4
+SS3,BC,base,10,false,7,31,SS3.BC.base.10,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS3,BC,cosets,10,false,7,44,SS3.BC.cosets.10,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS3,BC,split,10,false,7,45,SS3.BC.split.10,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS3,BC,matching,10,false,7,46,SS3.BC.matching.10,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS3,BC,weights,10,false,11,21,SS3.BC.weights.10,3:code-size- 5:used- 6:H2 7:H3 12:H8 13:H9 17:wt2 18:wt3 19:wt4
+SS3,ABC,coupled,10,false,54,249,SS3.ABC.coupled.10,1:A0- 2:size+ 10:basis1 13:kernel2
+SS3,AB,base,11,false,7,31,SS3.AB.base.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS3,AB,cosets,11,false,7,44,SS3.AB.cosets.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS3,AB,split,11,false,7,45,SS3.AB.split.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS3,AB,matching,11,false,7,46,SS3.AB.matching.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS3,AB,weights,11,false,12,22,SS3.AB.weights.11,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 12:H8 13:H9 14:H10 17:wt1 18:wt2
+SS3,AC,base,11,true,7,31,SS3.AC.base.11,
+SS3,AC,cosets,11,true,7,44,SS3.AC.cosets.11,
+SS3,AC,split,11,true,7,45,SS3.AC.split.11,
+SS3,AC,matching,11,true,7,46,SS3.AC.matching.11,
+SS3,AC,weights,11,false,12,22,SS3.AC.weights.11,3:code-size- 5:used- 6:H2 7:H3 13:H9 14:H10 15:H11 17:wt1 18:wt2 20:wt4
+SS3,BC,base,11,true,7,31,SS3.BC.base.11,
+SS3,BC,cosets,11,true,7,44,SS3.BC.cosets.11,
+SS3,BC,split,11,true,7,45,SS3.BC.split.11,
+SS3,BC,matching,11,true,7,46,SS3.BC.matching.11,
+SS3,BC,weights,11,false,12,22,SS3.BC.weights.11,3:code-size- 5:used- 6:H2 7:H3 13:H9 14:H10 15:H11 17:wt1 18:wt2 20:wt4
+SS3,ABC,coupled,11,false,57,252,SS3.ABC.coupled.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS3,AB,base,12,true,7,31,SS3.AB.base.12,
+SS3,AB,cosets,12,false,7,44,SS3.AB.cosets.12,10:basis1 31:packing
+SS3,AB,split,12,false,7,45,SS3.AB.split.12,10:basis1 31:packing
+SS3,AB,matching,12,false,7,46,SS3.AB.matching.12,10:basis1 31:packing
+SS3,AB,weights,12,false,13,23,SS3.AB.weights.12,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 14:H10 15:H11 16:H12 18:wt1 19:wt2
+SS3,AC,base,12,true,7,31,SS3.AC.base.12,
+SS3,AC,cosets,12,true,7,44,SS3.AC.cosets.12,
+SS3,AC,split,12,true,7,45,SS3.AC.split.12,
+SS3,AC,matching,12,true,7,46,SS3.AC.matching.12,
+SS3,AC,weights,12,true,13,23,SS3.AC.weights.12,
+SS3,BC,base,12,true,7,31,SS3.BC.base.12,
+SS3,BC,cosets,12,true,7,44,SS3.BC.cosets.12,
+SS3,BC,split,12,true,7,45,SS3.BC.split.12,
+SS3,BC,matching,12,true,7,46,SS3.BC.matching.12,
+SS3,BC,weights,12,true,13,23,SS3.BC.weights.12,
+SS3,ABC,coupled,12,false,60,255,SS3.ABC.coupled.12,10:basis1 31:packing
+SS3,AB,base,13,true,7,31,SS3.AB.base.13,
+SS3,AB,cosets,13,true,7,44,SS3.AB.cosets.13,
+SS3,AB,split,13,true,7,45,SS3.AB.split.13,
+SS3,AB,matching,13,false,7,46,SS3.AB.matching.13,10:basis1 45:matching
+SS3,AB,weights,13,true,14,24,SS3.AB.weights.13,
+SS3,AC,base,13,true,7,31,SS3.AC.base.13,
+SS3,AC,cosets,13,true,7,44,SS3.AC.cosets.13,
+SS3,AC,split,13,true,7,45,SS3.AC.split.13,
+SS3,AC,matching,13,true,7,46,SS3.AC.matching.13,
+SS3,AC,weights,13,true,14,24,SS3.AC.weights.13,
+SS3,BC,base,13,true,7,31,SS3.BC.base.13,
+SS3,BC,cosets,13,true,7,44,SS3.BC.cosets.13,
+SS3,BC,split,13,true,7,45,SS3.BC.split.13,
+SS3,BC,matching,13,true,7,46,SS3.BC.matching.13,
+SS3,BC,weights,13,true,14,24,SS3.BC.weights.13,
+SS3,ABC,coupled,13,false,63,258,SS3.ABC.coupled.13,10:basis1 45:matching
+SS3,AB,base,14,true,7,31,SS3.AB.base.14,
+SS3,AB,cosets,14,true,7,44,SS3.AB.cosets.14,
+SS3,AB,split,14,true,7,46,SS3.AB.split.14,
+SS3,AB,matching,14,true,7,47,SS3.AB.matching.14,
+SS3,AB,zero-edge,14,true,7,51,SS3.AB.zero-edge.14,
+SS3,AB,weights,14,true,15,25,SS3.AB.weights.14,
+SS3,AC,base,14,true,7,31,SS3.AC.base.14,
+SS3,AC,cosets,14,true,7,44,SS3.AC.cosets.14,
+SS3,AC,split,14,true,7,45,SS3.AC.split.14,
+SS3,AC,matching,14,true,7,46,SS3.AC.matching.14,
+SS3,AC,weights,14,true,15,25,SS3.AC.weights.14,
+SS3,BC,base,14,true,7,31,SS3.BC.base.14,
+SS3,BC,cosets,14,true,7,44,SS3.BC.cosets.14,
+SS3,BC,split,14,true,7,45,SS3.BC.split.14,
+SS3,BC,matching,14,true,7,46,SS3.BC.matching.14,
+SS3,BC,weights,14,true,15,25,SS3.BC.weights.14,
+SS3,ABC,coupled,14,true,66,262,SS3.ABC.coupled.14,
+SS3,AB,base,15,true,7,31,SS3.AB.base.15,
+SS3,AB,cosets,15,true,7,44,SS3.AB.cosets.15,
+SS3,AB,split,15,true,7,45,SS3.AB.split.15,
+SS3,AB,matching,15,true,7,46,SS3.AB.matching.15,
+SS3,AB,weights,15,true,16,26,SS3.AB.weights.15,
+SS3,AC,base,15,true,7,31,SS3.AC.base.15,
+SS3,AC,cosets,15,true,7,44,SS3.AC.cosets.15,
+SS3,AC,split,15,true,7,45,SS3.AC.split.15,
+SS3,AC,matching,15,true,7,46,SS3.AC.matching.15,
+SS3,AC,weights,15,true,16,26,SS3.AC.weights.15,
+SS3,BC,base,15,true,7,31,SS3.BC.base.15,
+SS3,BC,cosets,15,true,7,44,SS3.BC.cosets.15,
+SS3,BC,split,15,true,7,45,SS3.BC.split.15,
+SS3,BC,matching,15,true,7,46,SS3.BC.matching.15,
+SS3,BC,weights,15,true,16,26,SS3.BC.weights.15,
+SS3,AB,product,13,true,33,71,SS3.AB.product.13,
+SS3,AB,product,14,true,36,75,SS3.AB.product.14,
+SS3,ABC,pinned,14,true,51,262,SS3.ABC.pinned.14,
+MM3,AB,base,9,false,10,43,MM3.AB.base.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,cosets,9,false,10,62,MM3.AB.cosets.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,split,9,false,10,64,MM3.AB.split.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,matching,9,false,10,65,MM3.AB.matching.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,weights,9,false,10,23,MM3.AB.weights.9,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 13:H9 15:wt1
+MM3,AC,base,9,false,10,43,MM3.AC.base.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AC,cosets,9,false,10,62,MM3.AC.cosets.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AC,split,9,false,10,63,MM3.AC.split.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AC,matching,9,false,10,64,MM3.AC.matching.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AC,weights,9,false,10,23,MM3.AC.weights.9,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 13:H9 15:wt1
+MM3,BC,base,9,false,10,43,MM3.BC.base.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,BC,cosets,9,false,10,62,MM3.BC.cosets.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,BC,split,9,false,10,63,MM3.BC.split.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,BC,matching,9,false,10,64,MM3.BC.matching.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,BC,weights,9,false,10,23,MM3.BC.weights.9,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 13:H9 15:wt1
+MM3,ABC,coupled,9,false,60,310,MM3.ABC.coupled.9,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,base,10,false,10,43,MM3.AB.base.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,cosets,10,false,10,62,MM3.AB.cosets.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,split,10,false,10,64,MM3.AB.split.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,matching,10,false,10,65,MM3.AB.matching.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,weights,10,false,11,24,MM3.AB.weights.10,3:code-size- 5:used- 6:H2 7:H3 8:H4 11:H7 12:H8 13:H9 16:wt1 17:wt2
+MM3,AC,base,10,false,10,43,MM3.AC.base.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AC,cosets,10,false,10,62,MM3.AC.cosets.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AC,split,10,false,10,63,MM3.AC.split.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AC,matching,10,false,10,64,MM3.AC.matching.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AC,weights,10,false,11,24,MM3.AC.weights.10,3:code-size- 5:used- 6:H2 7:H3 8:H4 11:H7 12:H8 13:H9 16:wt1 17:wt2
+MM3,BC,base,10,false,10,43,MM3.BC.base.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,BC,cosets,10,false,10,62,MM3.BC.cosets.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,BC,split,10,false,10,63,MM3.BC.split.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,BC,matching,10,false,10,64,MM3.BC.matching.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,BC,weights,10,false,11,24,MM3.BC.weights.10,3:code-size- 5:used- 6:H2 7:H3 8:H4 11:H7 12:H8 13:H9 16:wt1 17:wt2
+MM3,ABC,coupled,10,false,63,313,MM3.ABC.coupled.10,1:A0- 2:size+ 10:basis1 13:kernel2
+MM3,AB,base,11,false,10,43,MM3.AB.base.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AB,cosets,11,false,10,62,MM3.AB.cosets.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AB,split,11,false,10,64,MM3.AB.split.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AB,matching,11,false,10,65,MM3.AB.matching.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AB,weights,11,false,12,25,MM3.AB.weights.11,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 12:H8 13:H9 14:H10 17:wt1 18:wt2
+MM3,AC,base,11,false,10,43,MM3.AC.base.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AC,cosets,11,false,10,62,MM3.AC.cosets.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AC,split,11,false,10,63,MM3.AC.split.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AC,matching,11,false,10,64,MM3.AC.matching.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AC,weights,11,false,12,25,MM3.AC.weights.11,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 12:H8 13:H9 14:H10 17:wt1 18:wt2
+MM3,BC,base,11,false,10,43,MM3.BC.base.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,BC,cosets,11,false,10,62,MM3.BC.cosets.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,BC,split,11,false,10,63,MM3.BC.split.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,BC,matching,11,false,10,64,MM3.BC.matching.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,BC,weights,11,false,12,25,MM3.BC.weights.11,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 12:H8 13:H9 14:H10 17:wt1 18:wt2
+MM3,ABC,coupled,11,false,66,316,MM3.ABC.coupled.11,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+MM3,AB,base,12,false,10,43,MM3.AB.base.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AB,cosets,12,false,10,62,MM3.AB.cosets.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AB,split,12,false,10,64,MM3.AB.split.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AB,matching,12,false,10,65,MM3.AB.matching.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AB,weights,12,false,13,26,MM3.AB.weights.12,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 14:H10 15:H11 16:H12 18:wt1 19:wt2
+MM3,AC,base,12,false,10,43,MM3.AC.base.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AC,cosets,12,false,10,62,MM3.AC.cosets.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AC,split,12,false,10,63,MM3.AC.split.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AC,matching,12,false,10,64,MM3.AC.matching.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AC,weights,12,false,13,26,MM3.AC.weights.12,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 14:H10 15:H11 16:H12 18:wt1 19:wt2
+MM3,BC,base,12,false,10,43,MM3.BC.base.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,BC,cosets,12,false,10,62,MM3.BC.cosets.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,BC,split,12,false,10,63,MM3.BC.split.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,BC,matching,12,false,10,64,MM3.BC.matching.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,BC,weights,12,false,13,26,MM3.BC.weights.12,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 14:H10 15:H11 16:H12 18:wt1 19:wt2
+MM3,ABC,coupled,12,false,69,319,MM3.ABC.coupled.12,2:size+ 9:kernel1 10:basis1 18:basis3 22:basis4 26:basis5
+MM3,AB,base,13,false,10,43,MM3.AB.base.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AB,cosets,13,false,10,62,MM3.AB.cosets.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AB,split,13,false,10,64,MM3.AB.split.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AB,matching,13,false,10,65,MM3.AB.matching.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AB,weights,13,false,14,27,MM3.AB.weights.13,3:code-size- 5:used- 6:H2 7:H3 14:H10 15:H11 16:H12 17:H13 19:wt1 20:wt2 22:wt4
+MM3,AC,base,13,false,10,43,MM3.AC.base.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AC,cosets,13,false,10,62,MM3.AC.cosets.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AC,split,13,false,10,63,MM3.AC.split.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AC,matching,13,false,10,64,MM3.AC.matching.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AC,weights,13,false,14,27,MM3.AC.weights.13,3:code-size- 5:used- 6:H2 7:H3 14:H10 15:H11 16:H12 17:H13 19:wt1 20:wt2 22:wt4
+MM3,BC,base,13,false,10,43,MM3.BC.base.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,BC,cosets,13,false,10,62,MM3.BC.cosets.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,BC,split,13,false,10,63,MM3.BC.split.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,BC,matching,13,false,10,64,MM3.BC.matching.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,BC,weights,13,false,14,27,MM3.BC.weights.13,3:code-size- 5:used- 6:H2 7:H3 14:H10 15:H11 16:H12 17:H13 19:wt1 20:wt2 22:wt4
+MM3,ABC,coupled,13,false,72,322,MM3.ABC.coupled.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+MM3,AB,base,14,true,10,43,MM3.AB.base.14,
+MM3,AB,cosets,14,true,10,62,MM3.AB.cosets.14,
+MM3,AB,split,14,true,10,64,MM3.AB.split.14,
+MM3,AB,matching,14,true,10,65,MM3.AB.matching.14,
+MM3,AB,weights,14,false,15,28,MM3.AB.weights.14,3:code-size- 5:used- 6:H2 7:H3 14:H10 15:H11 16:H12 17:H13 18:H14 20:wt1 21:wt2 23:wt4 24:wt5
+MM3,AC,base,14,true,10,43,MM3.AC.base.14,
+MM3,AC,cosets,14,true,10,62,MM3.AC.cosets.14,
+MM3,AC,split,14,true,10,63,MM3.AC.split.14,
+MM3,AC,matching,14,true,10,64,MM3.AC.matching.14,
+MM3,AC,weights,14,false,15,28,MM3.AC.weights.14,3:code-size- 5:used- 6:H2 7:H3 14:H10 15:H11 16:H12 17:H13 18:H14 20:wt1 21:wt2 23:wt4 24:wt5
+MM3,BC,base,14,true,10,43,MM3.BC.base.14,
+MM3,BC,cosets,14,true,10,62,MM3.BC.cosets.14,
+MM3,BC,split,14,true,10,63,MM3.BC.split.14,
+MM3,BC,matching,14,true,10,64,MM3.BC.matching.14,
+MM3,BC,weights,14,false,15,28,MM3.BC.weights.14,3:code-size- 5:used- 6:H2 7:H3 14:H10 15:H11 16:H12 17:H13 18:H14 20:wt1 21:wt2 23:wt4 24:wt5
+MM3,ABC,coupled,14,false,75,325,MM3.ABC.coupled.14,196:code-size- 198:used- 199:H2 200:H3 207:H10 208:H11 209:H12 210:H13 211:H14 213:wt1 214:wt2 216:wt4 217:wt5
+MM3,AB,base,15,true,10,43,MM3.AB.base.15,
+MM3,AB,cosets,15,true,10,62,MM3.AB.cosets.15,
+MM3,AB,split,15,true,10,64,MM3.AB.split.15,
+MM3,AB,matching,15,true,10,65,MM3.AB.matching.15,
+MM3,AB,weights,15,false,16,29,MM3.AB.weights.15,3:code-size- 5:used- 7:H3 15:H11 16:H12 21:wt1 22:wt2 25:wt5 28:wt8
+MM3,AC,base,15,true,10,43,MM3.AC.base.15,
+MM3,AC,cosets,15,true,10,62,MM3.AC.cosets.15,
+MM3,AC,split,15,true,10,63,MM3.AC.split.15,
+MM3,AC,matching,15,true,10,64,MM3.AC.matching.15,
+MM3,AC,weights,15,false,16,29,MM3.AC.weights.15,3:code-size- 5:used- 7:H3 15:H11 16:H12 21:wt1 22:wt2 25:wt5 28:wt8
+MM3,BC,base,15,true,10,43,MM3.BC.base.15,
+MM3,BC,cosets,15,true,10,62,MM3.BC.cosets.15,
+MM3,BC,split,15,true,10,63,MM3.BC.split.15,
+MM3,BC,matching,15,true,10,64,MM3.BC.matching.15,
+MM3,BC,weights,15,false,16,29,MM3.BC.weights.15,3:code-size- 5:used- 7:H3 15:H11 16:H12 21:wt1 22:wt2 25:wt5 28:wt8
+MM3,ABC,coupled,15,false,78,328,MM3.ABC.coupled.15,196:code-size- 198:used- 200:H3 208:H11 209:H12 214:wt1 215:wt2 218:wt5 221:wt8
+MM3,AB,base,16,true,10,43,MM3.AB.base.16,
+MM3,AB,cosets,16,true,10,62,MM3.AB.cosets.16,
+MM3,AB,split,16,true,10,64,MM3.AB.split.16,
+MM3,AB,matching,16,true,10,65,MM3.AB.matching.16,
+MM3,AB,weights,16,true,17,30,MM3.AB.weights.16,
+MM3,AC,base,16,true,10,43,MM3.AC.base.16,
+MM3,AC,cosets,16,true,10,62,MM3.AC.cosets.16,
+MM3,AC,split,16,true,10,63,MM3.AC.split.16,
+MM3,AC,matching,16,true,10,64,MM3.AC.matching.16,
+MM3,AC,weights,16,true,17,30,MM3.AC.weights.16,
+MM3,BC,base,16,true,10,43,MM3.BC.base.16,
+MM3,BC,cosets,16,true,10,62,MM3.BC.cosets.16,
+MM3,BC,split,16,true,10,63,MM3.BC.split.16,
+MM3,BC,matching,16,true,10,64,MM3.BC.matching.16,
+MM3,BC,weights,16,true,17,30,MM3.BC.weights.16,
+MM3,ABC,coupled,16,true,81,331,MM3.ABC.coupled.16,
+MM3,AB,base,17,true,10,43,MM3.AB.base.17,
+MM3,AB,cosets,17,true,10,62,MM3.AB.cosets.17,
+MM3,AB,split,17,true,10,64,MM3.AB.split.17,
+MM3,AB,matching,17,true,10,65,MM3.AB.matching.17,
+MM3,AB,weights,17,true,18,31,MM3.AB.weights.17,
+MM3,AC,base,17,true,10,43,MM3.AC.base.17,
+MM3,AC,cosets,17,true,10,62,MM3.AC.cosets.17,
+MM3,AC,split,17,true,10,63,MM3.AC.split.17,
+MM3,AC,matching,17,true,10,64,MM3.AC.matching.17,
+MM3,AC,weights,17,true,18,31,MM3.AC.weights.17,
+MM3,BC,base,17,true,10,43,MM3.BC.base.17,
+MM3,BC,cosets,17,true,10,62,MM3.BC.cosets.17,
+MM3,BC,split,17,true,10,63,MM3.BC.split.17,
+MM3,BC,matching,17,true,10,64,MM3.BC.matching.17,
+MM3,BC,weights,17,true,18,31,MM3.BC.weights.17,
+MM3,AB,base,18,true,10,43,MM3.AB.base.18,
+MM3,AB,cosets,18,true,10,62,MM3.AB.cosets.18,
+MM3,AB,split,18,true,10,64,MM3.AB.split.18,
+MM3,AB,matching,18,true,10,65,MM3.AB.matching.18,
+MM3,AB,weights,18,true,19,32,MM3.AB.weights.18,
+MM3,AC,base,18,true,10,43,MM3.AC.base.18,
+MM3,AC,cosets,18,true,10,62,MM3.AC.cosets.18,
+MM3,AC,split,18,true,10,63,MM3.AC.split.18,
+MM3,AC,matching,18,true,10,64,MM3.AC.matching.18,
+MM3,AC,weights,18,true,19,32,MM3.AC.weights.18,
+MM3,BC,base,18,true,10,43,MM3.BC.base.18,
+MM3,BC,cosets,18,true,10,62,MM3.BC.cosets.18,
+MM3,BC,split,18,true,10,63,MM3.BC.split.18,
+MM3,BC,matching,18,true,10,64,MM3.BC.matching.18,
+MM3,BC,weights,18,true,19,32,MM3.BC.weights.18,
+MM3,AB,base,19,true,10,43,MM3.AB.base.19,
+MM3,AB,cosets,19,true,10,62,MM3.AB.cosets.19,
+MM3,AB,split,19,true,10,64,MM3.AB.split.19,
+MM3,AB,matching,19,true,10,65,MM3.AB.matching.19,
+MM3,AB,weights,19,true,20,33,MM3.AB.weights.19,
+MM3,AC,base,19,true,10,43,MM3.AC.base.19,
+MM3,AC,cosets,19,true,10,62,MM3.AC.cosets.19,
+MM3,AC,split,19,true,10,63,MM3.AC.split.19,
+MM3,AC,matching,19,true,10,64,MM3.AC.matching.19,
+MM3,AC,weights,19,true,20,33,MM3.AC.weights.19,
+MM3,BC,base,19,true,10,43,MM3.BC.base.19,
+MM3,BC,cosets,19,true,10,62,MM3.BC.cosets.19,
+MM3,BC,split,19,true,10,63,MM3.BC.split.19,
+MM3,BC,matching,19,true,10,64,MM3.BC.matching.19,
+MM3,BC,weights,19,true,20,33,MM3.BC.weights.19,
+MM3,AB,base,20,true,10,43,MM3.AB.base.20,
+MM3,AB,cosets,20,true,10,62,MM3.AB.cosets.20,
+MM3,AB,split,20,true,10,64,MM3.AB.split.20,
+MM3,AB,matching,20,true,10,65,MM3.AB.matching.20,
+MM3,AB,weights,20,true,21,34,MM3.AB.weights.20,
+MM3,AC,base,20,true,10,43,MM3.AC.base.20,
+MM3,AC,cosets,20,true,10,62,MM3.AC.cosets.20,
+MM3,AC,split,20,true,10,63,MM3.AC.split.20,
+MM3,AC,matching,20,true,10,64,MM3.AC.matching.20,
+MM3,AC,weights,20,true,21,34,MM3.AC.weights.20,
+MM3,BC,base,20,true,10,43,MM3.BC.base.20,
+MM3,BC,cosets,20,true,10,62,MM3.BC.cosets.20,
+MM3,BC,split,20,true,10,63,MM3.BC.split.20,
+MM3,BC,matching,20,true,10,64,MM3.BC.matching.20,
+MM3,BC,weights,20,true,21,34,MM3.BC.weights.20,
+MM3,AB,base,21,true,10,43,MM3.AB.base.21,
+MM3,AB,cosets,21,true,10,62,MM3.AB.cosets.21,
+MM3,AB,split,21,true,10,64,MM3.AB.split.21,
+MM3,AB,matching,21,true,10,65,MM3.AB.matching.21,
+MM3,AB,zero-edge,21,true,10,69,MM3.AB.zero-edge.21,
+MM3,AB,weights,21,true,22,35,MM3.AB.weights.21,
+MM3,AC,base,21,true,10,43,MM3.AC.base.21,
+MM3,AC,cosets,21,true,10,62,MM3.AC.cosets.21,
+MM3,AC,split,21,true,10,63,MM3.AC.split.21,
+MM3,AC,matching,21,true,10,64,MM3.AC.matching.21,
+MM3,AC,weights,21,true,22,35,MM3.AC.weights.21,
+MM3,BC,base,21,true,10,43,MM3.BC.base.21,
+MM3,BC,cosets,21,true,10,62,MM3.BC.cosets.21,
+MM3,BC,split,21,true,10,63,MM3.BC.split.21,
+MM3,BC,matching,21,true,10,64,MM3.BC.matching.21,
+MM3,BC,weights,21,true,22,35,MM3.BC.weights.21,
+MM3,ABC,coupled,21,true,96,346,MM3.ABC.coupled.21,
+MM3,AB,base,22,true,10,43,MM3.AB.base.22,
+MM3,AB,cosets,22,true,10,62,MM3.AB.cosets.22,
+MM3,AB,split,22,true,10,64,MM3.AB.split.22,
+MM3,AB,matching,22,true,10,65,MM3.AB.matching.22,
+MM3,AB,weights,22,true,23,36,MM3.AB.weights.22,
+MM3,AC,base,22,true,10,43,MM3.AC.base.22,
+MM3,AC,cosets,22,true,10,62,MM3.AC.cosets.22,
+MM3,AC,split,22,true,10,63,MM3.AC.split.22,
+MM3,AC,matching,22,true,10,64,MM3.AC.matching.22,
+MM3,AC,weights,22,true,23,36,MM3.AC.weights.22,
+MM3,BC,base,22,true,10,43,MM3.BC.base.22,
+MM3,BC,cosets,22,true,10,62,MM3.BC.cosets.22,
+MM3,BC,split,22,true,10,63,MM3.BC.split.22,
+MM3,BC,matching,22,true,10,64,MM3.BC.matching.22,
+MM3,BC,weights,22,true,23,36,MM3.BC.weights.22,
+MM3,AB,base,23,true,10,43,MM3.AB.base.23,
+MM3,AB,cosets,23,true,10,62,MM3.AB.cosets.23,
+MM3,AB,split,23,true,10,64,MM3.AB.split.23,
+MM3,AB,matching,23,true,10,65,MM3.AB.matching.23,
+MM3,AB,weights,23,true,24,37,MM3.AB.weights.23,
+MM3,AC,base,23,true,10,43,MM3.AC.base.23,
+MM3,AC,cosets,23,true,10,62,MM3.AC.cosets.23,
+MM3,AC,split,23,true,10,63,MM3.AC.split.23,
+MM3,AC,matching,23,true,10,64,MM3.AC.matching.23,
+MM3,AC,weights,23,true,24,37,MM3.AC.weights.23,
+MM3,BC,base,23,true,10,43,MM3.BC.base.23,
+MM3,BC,cosets,23,true,10,62,MM3.BC.cosets.23,
+MM3,BC,split,23,true,10,63,MM3.BC.split.23,
+MM3,BC,matching,23,true,10,64,MM3.BC.matching.23,
+MM3,BC,weights,23,true,24,37,MM3.BC.weights.23,
+MM3,AB,product,16,false,34,80,MM3.AB.product.16,0:Griesmer
+MM3,AB,product,17,false,37,83,MM3.AB.product.17,0:weight-mass0+ 6:weight-mass3+ 13:nonzero-factors- 15:product2-1 81:reshaping 82:field-support
+MM3,AB,product,18,true,40,87,MM3.AB.product.18,
+MM3,ABC,pinned,18,true,30,337,MM3.ABC.pinned.18,
+MM3,AB,product,19,true,43,91,MM3.AB.product.19,
+MM3,AB,product,20,true,46,95,MM3.AB.product.20,
+MM3,AB,product,21,true,49,99,MM3.AB.product.21,
+MM3,ABC,pinned,21,true,30,346,MM3.ABC.pinned.21,
+SS4,AC,base,10,false,11,47,SS4.AC.base.10,1:A0- 2:size+ 9:kernel1 10:basis1
+SS4,AC,cosets,10,false,11,68,SS4.AC.cosets.10,1:A0- 2:size+ 9:kernel1 10:basis1
+SS4,AC,split,10,false,11,69,SS4.AC.split.10,1:A0- 2:size+ 9:kernel1 10:basis1
+SS4,AC,matching,10,false,11,70,SS4.AC.matching.10,1:A0- 2:size+ 9:kernel1 10:basis1
+SS4,AC,weights,10,false,11,25,SS4.AC.weights.10,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 14:H10 16:wt1
+SS4,BC,base,10,false,11,47,SS4.BC.base.10,1:A0- 2:size+ 9:kernel1 10:basis1
+SS4,BC,cosets,10,false,11,68,SS4.BC.cosets.10,1:A0- 2:size+ 9:kernel1 10:basis1
+SS4,BC,split,10,false,11,69,SS4.BC.split.10,1:A0- 2:size+ 9:kernel1 10:basis1
+SS4,BC,matching,10,false,11,70,SS4.BC.matching.10,1:A0- 2:size+ 9:kernel1 10:basis1
+SS4,BC,weights,10,false,11,25,SS4.BC.weights.10,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 14:H10 16:wt1
+SS4,AC,base,11,false,11,47,SS4.AC.base.11,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS4,AC,cosets,11,false,11,68,SS4.AC.cosets.11,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS4,AC,split,11,false,11,69,SS4.AC.split.11,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS4,AC,matching,11,false,11,70,SS4.AC.matching.11,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS4,AC,weights,11,false,12,26,SS4.AC.weights.11,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 12:H8 13:H9 17:wt1 18:wt2
+SS4,BC,base,11,false,11,47,SS4.BC.base.11,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS4,BC,cosets,11,false,11,68,SS4.BC.cosets.11,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS4,BC,split,11,false,11,69,SS4.BC.split.11,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS4,BC,matching,11,false,11,70,SS4.BC.matching.11,1:A0- 2:size+ 9:kernel1 10:basis1 13:kernel2
+SS4,BC,weights,11,false,12,26,SS4.BC.weights.11,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 12:H8 13:H9 17:wt1 18:wt2
+SS4,AC,base,12,false,11,47,SS4.AC.base.12,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,AC,cosets,12,false,11,68,SS4.AC.cosets.12,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,AC,split,12,false,11,69,SS4.AC.split.12,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,AC,matching,12,false,11,70,SS4.AC.matching.12,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,AC,weights,12,false,13,27,SS4.AC.weights.12,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 13:H9 18:wt1 19:wt2
+SS4,BC,base,12,false,11,47,SS4.BC.base.12,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,BC,cosets,12,false,11,68,SS4.BC.cosets.12,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,BC,split,12,false,11,69,SS4.BC.split.12,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,BC,matching,12,false,11,70,SS4.BC.matching.12,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,BC,weights,12,false,13,27,SS4.BC.weights.12,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 13:H9 18:wt1 19:wt2
+SS4,AC,base,13,false,11,47,SS4.AC.base.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,AC,cosets,13,false,11,68,SS4.AC.cosets.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,AC,split,13,false,11,69,SS4.AC.split.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,AC,matching,13,false,11,70,SS4.AC.matching.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,AC,weights,13,false,14,28,SS4.AC.weights.13,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 14:H10 15:H11 16:H12 19:wt1 20:wt2
+SS4,BC,base,13,false,11,47,SS4.BC.base.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,BC,cosets,13,false,11,68,SS4.BC.cosets.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,BC,split,13,false,11,69,SS4.BC.split.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,BC,matching,13,false,11,70,SS4.BC.matching.13,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2
+SS4,BC,weights,13,false,14,28,SS4.BC.weights.13,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 14:H10 15:H11 16:H12 19:wt1 20:wt2
+SS4,AC,base,14,false,11,47,SS4.AC.base.14,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3
+SS4,AC,cosets,14,false,11,68,SS4.AC.cosets.14,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3
+SS4,AC,split,14,false,11,69,SS4.AC.split.14,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3
+SS4,AC,matching,14,false,11,70,SS4.AC.matching.14,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3
+SS4,AC,weights,14,false,15,29,SS4.AC.weights.14,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 13:H9 14:H10 15:H11 16:H12 20:wt1 21:wt2 22:wt3
+SS4,BC,base,14,false,11,47,SS4.BC.base.14,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3
+SS4,BC,cosets,14,false,11,68,SS4.BC.cosets.14,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3
+SS4,BC,split,14,false,11,69,SS4.BC.split.14,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3
+SS4,BC,matching,14,false,11,70,SS4.BC.matching.14,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3
+SS4,BC,weights,14,false,15,29,SS4.BC.weights.14,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 13:H9 14:H10 15:H11 16:H12 20:wt1 21:wt2 22:wt3
+SS4,AC,base,15,false,11,47,SS4.AC.base.15,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 22:basis4
+SS4,AC,cosets,15,false,11,68,SS4.AC.cosets.15,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 22:basis4
+SS4,AC,split,15,false,11,69,SS4.AC.split.15,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 22:basis4
+SS4,AC,matching,15,false,11,70,SS4.AC.matching.15,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 22:basis4
+SS4,AC,weights,15,false,16,30,SS4.AC.weights.15,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 17:H13 18:H14 21:wt1 22:wt2 24:wt4
+SS4,BC,base,15,false,11,47,SS4.BC.base.15,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 22:basis4
+SS4,BC,cosets,15,false,11,68,SS4.BC.cosets.15,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 22:basis4
+SS4,BC,split,15,false,11,69,SS4.BC.split.15,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 22:basis4
+SS4,BC,matching,15,false,11,70,SS4.BC.matching.15,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 22:basis4
+SS4,BC,weights,15,false,16,30,SS4.BC.weights.15,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 17:H13 18:H14 21:wt1 22:wt2 24:wt4
+SS4,AB,base,16,false,11,47,SS4.AB.base.16,1:A0- 2:size+ 10:basis1 13:kernel2
+SS4,AB,cosets,16,false,11,68,SS4.AB.cosets.16,1:A0- 2:size+ 10:basis1 13:kernel2
+SS4,AB,split,16,false,11,70,SS4.AB.split.16,1:A0- 2:size+ 10:basis1 13:kernel2
+SS4,AB,matching,16,false,11,71,SS4.AB.matching.16,1:A0- 2:size+ 10:basis1 13:kernel2
+SS4,AB,weights,16,false,17,31,SS4.AB.weights.16,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 12:H8 13:H9 14:H10 15:H11 19:H15 20:H16 22:wt1
+SS4,AC,base,16,false,11,47,SS4.AC.base.16,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS4,AC,cosets,16,false,11,68,SS4.AC.cosets.16,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS4,AC,split,16,false,11,69,SS4.AC.split.16,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS4,AC,matching,16,false,11,70,SS4.AC.matching.16,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS4,AC,weights,16,false,17,31,SS4.AC.weights.16,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 18:H14 19:H15 20:H16 22:wt1 23:wt2 24:wt3 25:wt4
+SS4,BC,base,16,false,11,47,SS4.BC.base.16,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS4,BC,cosets,16,false,11,68,SS4.BC.cosets.16,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS4,BC,split,16,false,11,69,SS4.BC.split.16,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS4,BC,matching,16,false,11,70,SS4.BC.matching.16,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4
+SS4,BC,weights,16,false,17,31,SS4.BC.weights.16,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 18:H14 19:H15 20:H16 22:wt1 23:wt2 24:wt3 25:wt4
+SS4,ABC,coupled,16,false,84,352,SS4.ABC.coupled.16,1:A0- 2:size+ 10:basis1 13:kernel2
+SS4,AB,base,17,false,11,47,SS4.AB.base.17,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,cosets,17,false,11,68,SS4.AB.cosets.17,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,split,17,false,11,70,SS4.AB.split.17,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,matching,17,false,11,71,SS4.AB.matching.17,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,weights,17,false,18,32,SS4.AB.weights.17,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 12:H8 13:H9 14:H10 15:H11 16:H12 17:H13 18:H14 19:H15 23:wt1 24:wt2
+SS4,AC,base,17,false,11,47,SS4.AC.base.17,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5
+SS4,AC,cosets,17,false,11,68,SS4.AC.cosets.17,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5
+SS4,AC,split,17,false,11,69,SS4.AC.split.17,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5
+SS4,AC,matching,17,false,11,70,SS4.AC.matching.17,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5
+SS4,AC,weights,17,false,18,32,SS4.AC.weights.17,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 23:wt1 24:wt2 25:wt3 26:wt4 27:wt5
+SS4,BC,base,17,false,11,47,SS4.BC.base.17,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5
+SS4,BC,cosets,17,false,11,68,SS4.BC.cosets.17,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5
+SS4,BC,split,17,false,11,69,SS4.BC.split.17,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5
+SS4,BC,matching,17,false,11,70,SS4.BC.matching.17,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5
+SS4,BC,weights,17,false,18,32,SS4.BC.weights.17,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 23:wt1 24:wt2 25:wt3 26:wt4 27:wt5
+SS4,ABC,coupled,17,false,87,355,SS4.ABC.coupled.17,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,base,18,false,11,47,SS4.AB.base.18,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,cosets,18,false,11,68,SS4.AB.cosets.18,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,split,18,false,11,70,SS4.AB.split.18,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,matching,18,false,11,71,SS4.AB.matching.18,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,weights,18,false,19,33,SS4.AB.weights.18,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 12:H8 13:H9 14:H10 17:H13 18:H14 19:H15 24:wt1 25:wt2
+SS4,AC,base,18,false,11,47,SS4.AC.base.18,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AC,cosets,18,false,11,68,SS4.AC.cosets.18,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AC,split,18,false,11,69,SS4.AC.split.18,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AC,matching,18,false,11,70,SS4.AC.matching.18,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AC,weights,18,false,19,33,SS4.AC.weights.18,3:code-size- 5:used- 6:H2 7:H3 8:H4 22:H18 24:wt1 25:wt2 26:wt3 27:wt4 28:wt5 29:wt6
+SS4,BC,base,18,false,11,47,SS4.BC.base.18,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,BC,cosets,18,false,11,68,SS4.BC.cosets.18,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,BC,split,18,false,11,69,SS4.BC.split.18,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,BC,matching,18,false,11,70,SS4.BC.matching.18,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,BC,weights,18,false,19,33,SS4.BC.weights.18,3:code-size- 5:used- 6:H2 7:H3 8:H4 22:H18 24:wt1 25:wt2 26:wt3 27:wt4 28:wt5 29:wt6
+SS4,ABC,coupled,18,false,90,358,SS4.ABC.coupled.18,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2
+SS4,AB,base,19,false,11,47,SS4.AB.base.19,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3
+SS4,AB,cosets,19,false,11,68,SS4.AB.cosets.19,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3
+SS4,AB,split,19,false,11,70,SS4.AB.split.19,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3
+SS4,AB,matching,19,false,11,71,SS4.AB.matching.19,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3
+SS4,AB,weights,19,false,20,34,SS4.AB.weights.19,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 12:H8 13:H9 17:H13 18:H14 19:H15 20:H16 21:H17 22:H18 25:wt1 26:wt2
+SS4,AC,base,19,false,11,47,SS4.AC.base.19,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+SS4,AC,cosets,19,false,11,68,SS4.AC.cosets.19,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+SS4,AC,split,19,false,11,69,SS4.AC.split.19,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+SS4,AC,matching,19,false,11,70,SS4.AC.matching.19,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+SS4,AC,weights,19,false,20,34,SS4.AC.weights.19,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 16:H12 17:H13 20:H16 21:H17 22:H18 23:H19 25:wt1 26:wt2 27:wt3 28:wt4 29:wt5 30:wt6
+SS4,BC,base,19,false,11,47,SS4.BC.base.19,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+SS4,BC,cosets,19,false,11,68,SS4.BC.cosets.19,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+SS4,BC,split,19,false,11,69,SS4.BC.split.19,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+SS4,BC,matching,19,false,11,70,SS4.BC.matching.19,1:A0- 2:size+ 9:kernel1 10:basis1 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6 34:basis7 38:basis8
+SS4,BC,weights,19,false,20,34,SS4.BC.weights.19,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 16:H12 17:H13 20:H16 21:H17 22:H18 23:H19 25:wt1 26:wt2 27:wt3 28:wt4 29:wt5 30:wt6
+SS4,ABC,coupled,19,false,93,361,SS4.ABC.coupled.19,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3
+SS4,AB,base,20,false,11,47,SS4.AB.base.20,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4
+SS4,AB,cosets,20,false,11,68,SS4.AB.cosets.20,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4
+SS4,AB,split,20,false,11,70,SS4.AB.split.20,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4
+SS4,AB,matching,20,false,11,71,SS4.AB.matching.20,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4
+SS4,AB,weights,20,false,21,35,SS4.AB.weights.20,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 12:H8 13:H9 17:H13 18:H14 19:H15 20:H16 21:H17 22:H18 23:H19 24:H20 26:wt1 27:wt2
+SS4,AC,base,20,true,11,47,SS4.AC.base.20,
+SS4,AC,cosets,20,true,11,68,SS4.AC.cosets.20,
+SS4,AC,split,20,true,11,69,SS4.AC.split.20,
+SS4,AC,matching,20,true,11,70,SS4.AC.matching.20,
+SS4,AC,weights,20,false,21,35,SS4.AC.weights.20,3:code-size- 5:used- 6:H2 7:H3 18:H14 19:H15 23:H19 24:H20 26:wt1 27:wt2 28:wt3 29:wt4 30:wt5 31:wt6 33:wt8
+SS4,BC,base,20,true,11,47,SS4.BC.base.20,
+SS4,BC,cosets,20,true,11,68,SS4.BC.cosets.20,
+SS4,BC,split,20,true,11,69,SS4.BC.split.20,
+SS4,BC,matching,20,true,11,70,SS4.BC.matching.20,
+SS4,BC,weights,20,false,21,35,SS4.BC.weights.20,3:code-size- 5:used- 6:H2 7:H3 18:H14 19:H15 23:H19 24:H20 26:wt1 27:wt2 28:wt3 29:wt4 30:wt5 31:wt6 33:wt8
+SS4,ABC,coupled,20,false,96,364,SS4.ABC.coupled.20,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4
+SS4,AB,base,21,false,11,47,SS4.AB.base.21,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AB,cosets,21,false,11,68,SS4.AB.cosets.21,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AB,split,21,false,11,70,SS4.AB.split.21,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AB,matching,21,false,11,71,SS4.AB.matching.21,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AB,weights,21,false,22,36,SS4.AB.weights.21,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 12:H8 13:H9 17:H13 18:H14 19:H15 20:H16 21:H17 24:H20 25:H21 27:wt1 28:wt2 29:wt3
+SS4,AC,base,21,true,11,47,SS4.AC.base.21,
+SS4,AC,cosets,21,true,11,68,SS4.AC.cosets.21,
+SS4,AC,split,21,true,11,69,SS4.AC.split.21,
+SS4,AC,matching,21,true,11,70,SS4.AC.matching.21,
+SS4,AC,weights,21,true,22,36,SS4.AC.weights.21,
+SS4,BC,base,21,true,11,47,SS4.BC.base.21,
+SS4,BC,cosets,21,true,11,68,SS4.BC.cosets.21,
+SS4,BC,split,21,true,11,69,SS4.BC.split.21,
+SS4,BC,matching,21,true,11,70,SS4.BC.matching.21,
+SS4,BC,weights,21,true,22,36,SS4.BC.weights.21,
+SS4,ABC,coupled,21,false,99,367,SS4.ABC.coupled.21,1:A0- 2:size+ 10:basis1 13:kernel2 14:basis2 18:basis3 22:basis4 26:basis5 30:basis6
+SS4,AB,base,22,true,11,47,SS4.AB.base.22,
+SS4,AB,cosets,22,true,11,68,SS4.AB.cosets.22,
+SS4,AB,split,22,true,11,70,SS4.AB.split.22,
+SS4,AB,matching,22,true,11,71,SS4.AB.matching.22,
+SS4,AB,weights,22,false,23,37,SS4.AB.weights.22,3:code-size- 5:used- 6:H2 7:H3 8:H4 9:H5 10:H6 11:H7 17:H13 18:H14 19:H15 20:H16 21:H17 22:H18 23:H19 28:wt1 29:wt2 30:wt3 31:wt4 32:wt5
+SS4,AC,base,22,true,11,47,SS4.AC.base.22,
+SS4,AC,cosets,22,true,11,68,SS4.AC.cosets.22,
+SS4,AC,split,22,true,11,69,SS4.AC.split.22,
+SS4,AC,matching,22,true,11,70,SS4.AC.matching.22,
+SS4,AC,weights,22,true,23,37,SS4.AC.weights.22,
+SS4,BC,base,22,true,11,47,SS4.BC.base.22,
+SS4,BC,cosets,22,true,11,68,SS4.BC.cosets.22,
+SS4,BC,split,22,true,11,69,SS4.BC.split.22,
+SS4,BC,matching,22,true,11,70,SS4.BC.matching.22,
+SS4,BC,weights,22,true,23,37,SS4.BC.weights.22,
+SS4,ABC,coupled,22,false,102,370,SS4.ABC.coupled.22,214:code-size- 216:used- 217:H2 218:H3 219:H4 220:H5 221:H6 222:H7 228:H13 229:H14 230:H15 231:H16 232:H17 233:H18 234:H19 239:wt1 240:wt2 241:wt3 242:wt4 243:wt5
+SS4,AB,base,23,true,11,47,SS4.AB.base.23,
+SS4,AB,cosets,23,true,11,68,SS4.AB.cosets.23,
+SS4,AB,split,23,true,11,70,SS4.AB.split.23,
+SS4,AB,matching,23,true,11,71,SS4.AB.matching.23,
+SS4,AB,weights,23,true,24,38,SS4.AB.weights.23,
+SS4,AC,base,23,true,11,47,SS4.AC.base.23,
+SS4,AC,cosets,23,true,11,68,SS4.AC.cosets.23,
+SS4,AC,split,23,true,11,69,SS4.AC.split.23,
+SS4,AC,matching,23,true,11,70,SS4.AC.matching.23,
+SS4,AC,weights,23,true,24,38,SS4.AC.weights.23,
+SS4,BC,base,23,true,11,47,SS4.BC.base.23,
+SS4,BC,cosets,23,true,11,68,SS4.BC.cosets.23,
+SS4,BC,split,23,true,11,69,SS4.BC.split.23,
+SS4,BC,matching,23,true,11,70,SS4.BC.matching.23,
+SS4,BC,weights,23,true,24,38,SS4.BC.weights.23,
+SS4,ABC,coupled,23,true,105,373,SS4.ABC.coupled.23,
+SS4,AB,base,24,true,11,47,SS4.AB.base.24,
+SS4,AB,cosets,24,true,11,68,SS4.AB.cosets.24,
+SS4,AB,split,24,true,11,70,SS4.AB.split.24,
+SS4,AB,matching,24,true,11,71,SS4.AB.matching.24,
+SS4,AB,weights,24,true,25,39,SS4.AB.weights.24,
+SS4,AC,base,24,true,11,47,SS4.AC.base.24,
+SS4,AC,cosets,24,true,11,68,SS4.AC.cosets.24,
+SS4,AC,split,24,true,11,69,SS4.AC.split.24,
+SS4,AC,matching,24,true,11,70,SS4.AC.matching.24,
+SS4,AC,weights,24,true,25,39,SS4.AC.weights.24,
+SS4,BC,base,24,true,11,47,SS4.BC.base.24,
+SS4,BC,cosets,24,true,11,68,SS4.BC.cosets.24,
+SS4,BC,split,24,true,11,69,SS4.BC.split.24,
+SS4,BC,matching,24,true,11,70,SS4.BC.matching.24,
+SS4,BC,weights,24,true,25,39,SS4.BC.weights.24,
+SS4,AB,base,25,true,11,47,SS4.AB.base.25,
+SS4,AB,cosets,25,true,11,68,SS4.AB.cosets.25,
+SS4,AB,split,25,true,11,70,SS4.AB.split.25,
+SS4,AB,matching,25,true,11,71,SS4.AB.matching.25,
+SS4,AB,weights,25,true,26,40,SS4.AB.weights.25,
+SS4,AC,base,25,true,11,47,SS4.AC.base.25,
+SS4,AC,cosets,25,true,11,68,SS4.AC.cosets.25,
+SS4,AC,split,25,true,11,69,SS4.AC.split.25,
+SS4,AC,matching,25,true,11,70,SS4.AC.matching.25,
+SS4,AC,weights,25,true,26,40,SS4.AC.weights.25,
+SS4,BC,base,25,true,11,47,SS4.BC.base.25,
+SS4,BC,cosets,25,true,11,68,SS4.BC.cosets.25,
+SS4,BC,split,25,true,11,69,SS4.BC.split.25,
+SS4,BC,matching,25,true,11,70,SS4.BC.matching.25,
+SS4,BC,weights,25,true,26,40,SS4.BC.weights.25,
+SS4,AB,base,26,true,11,47,SS4.AB.base.26,
+SS4,AB,cosets,26,true,11,68,SS4.AB.cosets.26,
+SS4,AB,split,26,true,11,70,SS4.AB.split.26,
+SS4,AB,matching,26,true,11,71,SS4.AB.matching.26,
+SS4,AB,weights,26,true,27,41,SS4.AB.weights.26,
+SS4,AC,base,26,true,11,47,SS4.AC.base.26,
+SS4,AC,cosets,26,true,11,68,SS4.AC.cosets.26,
+SS4,AC,split,26,true,11,69,SS4.AC.split.26,
+SS4,AC,matching,26,true,11,70,SS4.AC.matching.26,
+SS4,AC,weights,26,true,27,41,SS4.AC.weights.26,
+SS4,BC,base,26,true,11,47,SS4.BC.base.26,
+SS4,BC,cosets,26,true,11,68,SS4.BC.cosets.26,
+SS4,BC,split,26,true,11,69,SS4.BC.split.26,
+SS4,BC,matching,26,true,11,70,SS4.BC.matching.26,
+SS4,BC,weights,26,true,27,41,SS4.BC.weights.26,
+SS4,AB,base,27,true,11,47,SS4.AB.base.27,
+SS4,AB,cosets,27,true,11,68,SS4.AB.cosets.27,
+SS4,AB,split,27,true,11,70,SS4.AB.split.27,
+SS4,AB,matching,27,true,11,71,SS4.AB.matching.27,
+SS4,AB,zero-edge,27,true,11,75,SS4.AB.zero-edge.27,
+SS4,AB,weights,27,true,28,42,SS4.AB.weights.27,
+SS4,AC,base,27,true,11,47,SS4.AC.base.27,
+SS4,AC,cosets,27,true,11,68,SS4.AC.cosets.27,
+SS4,AC,split,27,true,11,69,SS4.AC.split.27,
+SS4,AC,matching,27,true,11,70,SS4.AC.matching.27,
+SS4,AC,weights,27,true,28,42,SS4.AC.weights.27,
+SS4,BC,base,27,true,11,47,SS4.BC.base.27,
+SS4,BC,cosets,27,true,11,68,SS4.BC.cosets.27,
+SS4,BC,split,27,true,11,69,SS4.BC.split.27,
+SS4,BC,matching,27,true,11,70,SS4.BC.matching.27,
+SS4,BC,weights,27,true,28,42,SS4.BC.weights.27,
+SS4,ABC,coupled,27,true,117,385,SS4.ABC.coupled.27,
+SS4,AB,base,28,true,11,47,SS4.AB.base.28,
+SS4,AB,cosets,28,true,11,68,SS4.AB.cosets.28,
+SS4,AB,split,28,true,11,70,SS4.AB.split.28,
+SS4,AB,matching,28,true,11,71,SS4.AB.matching.28,
+SS4,AB,weights,28,true,29,43,SS4.AB.weights.28,
+SS4,AC,base,28,true,11,47,SS4.AC.base.28,
+SS4,AC,cosets,28,true,11,68,SS4.AC.cosets.28,
+SS4,AC,split,28,true,11,69,SS4.AC.split.28,
+SS4,AC,matching,28,true,11,70,SS4.AC.matching.28,
+SS4,AC,weights,28,true,29,43,SS4.AC.weights.28,
+SS4,BC,base,28,true,11,47,SS4.BC.base.28,
+SS4,BC,cosets,28,true,11,68,SS4.BC.cosets.28,
+SS4,BC,split,28,true,11,69,SS4.BC.split.28,
+SS4,BC,matching,28,true,11,70,SS4.BC.matching.28,
+SS4,BC,weights,28,true,29,43,SS4.BC.weights.28,
+SS4,AB,base,29,true,11,47,SS4.AB.base.29,
+SS4,AB,cosets,29,true,11,68,SS4.AB.cosets.29,
+SS4,AB,split,29,true,11,70,SS4.AB.split.29,
+SS4,AB,matching,29,true,11,71,SS4.AB.matching.29,
+SS4,AB,weights,29,true,30,44,SS4.AB.weights.29,
+SS4,AC,base,29,true,11,47,SS4.AC.base.29,
+SS4,AC,cosets,29,true,11,68,SS4.AC.cosets.29,
+SS4,AC,split,29,true,11,69,SS4.AC.split.29,
+SS4,AC,matching,29,true,11,70,SS4.AC.matching.29,
+SS4,AC,weights,29,true,30,44,SS4.AC.weights.29,
+SS4,BC,base,29,true,11,47,SS4.BC.base.29,
+SS4,BC,cosets,29,true,11,68,SS4.BC.cosets.29,
+SS4,BC,split,29,true,11,69,SS4.BC.split.29,
+SS4,BC,matching,29,true,11,70,SS4.BC.matching.29,
+SS4,BC,weights,29,true,30,44,SS4.BC.weights.29,
+SS4,AB,base,30,true,11,47,SS4.AB.base.30,
+SS4,AB,cosets,30,true,11,68,SS4.AB.cosets.30,
+SS4,AB,split,30,true,11,70,SS4.AB.split.30,
+SS4,AB,matching,30,true,11,71,SS4.AB.matching.30,
+SS4,AB,weights,30,true,31,45,SS4.AB.weights.30,
+SS4,AC,base,30,true,11,47,SS4.AC.base.30,
+SS4,AC,cosets,30,true,11,68,SS4.AC.cosets.30,
+SS4,AC,split,30,true,11,69,SS4.AC.split.30,
+SS4,AC,matching,30,true,11,70,SS4.AC.matching.30,
+SS4,AC,weights,30,true,31,45,SS4.AC.weights.30,
+SS4,BC,base,30,true,11,47,SS4.BC.base.30,
+SS4,BC,cosets,30,true,11,68,SS4.BC.cosets.30,
+SS4,BC,split,30,true,11,69,SS4.BC.split.30,
+SS4,BC,matching,30,true,11,70,SS4.BC.matching.30,
+SS4,BC,weights,30,true,31,45,SS4.BC.weights.30,
+SS4,AB,base,31,true,11,47,SS4.AB.base.31,
+SS4,AB,cosets,31,true,11,68,SS4.AB.cosets.31,
+SS4,AB,split,31,true,11,70,SS4.AB.split.31,
+SS4,AB,matching,31,true,11,71,SS4.AB.matching.31,
+SS4,AB,weights,31,true,32,46,SS4.AB.weights.31,
+SS4,AC,base,31,true,11,47,SS4.AC.base.31,
+SS4,AC,cosets,31,true,11,68,SS4.AC.cosets.31,
+SS4,AC,split,31,true,11,69,SS4.AC.split.31,
+SS4,AC,matching,31,true,11,70,SS4.AC.matching.31,
+SS4,AC,weights,31,true,32,46,SS4.AC.weights.31,
+SS4,BC,base,31,true,11,47,SS4.BC.base.31,
+SS4,BC,cosets,31,true,11,68,SS4.BC.cosets.31,
+SS4,BC,split,31,true,11,69,SS4.BC.split.31,
+SS4,BC,matching,31,true,11,70,SS4.BC.matching.31,
+SS4,BC,weights,31,true,32,46,SS4.BC.weights.31,
+SS4,AB,base,32,true,11,47,SS4.AB.base.32,
+SS4,AB,cosets,32,true,11,68,SS4.AB.cosets.32,
+SS4,AB,split,32,true,11,70,SS4.AB.split.32,
+SS4,AB,matching,32,true,11,71,SS4.AB.matching.32,
+SS4,AB,weights,32,true,33,47,SS4.AB.weights.32,
+SS4,AC,base,32,true,11,47,SS4.AC.base.32,
+SS4,AC,cosets,32,true,11,68,SS4.AC.cosets.32,
+SS4,AC,split,32,true,11,69,SS4.AC.split.32,
+SS4,AC,matching,32,true,11,70,SS4.AC.matching.32,
+SS4,AC,weights,32,true,33,47,SS4.AC.weights.32,
+SS4,BC,base,32,true,11,47,SS4.BC.base.32,
+SS4,BC,cosets,32,true,11,68,SS4.BC.cosets.32,
+SS4,BC,split,32,true,11,69,SS4.BC.split.32,
+SS4,BC,matching,32,true,11,70,SS4.BC.matching.32,
+SS4,BC,weights,32,true,33,47,SS4.BC.weights.32,
+SS4,AB,product,23,true,77,143,SS4.AB.product.23,
+SS4,ABC,pinned,23,true,81,373,SS4.ABC.pinned.23,
+SS4,AB,product,24,true,81,148,SS4.AB.product.24,
+SS4,AB,product,25,true,85,153,SS4.AB.product.25,
+SS4,AB,product,26,true,89,158,SS4.AB.product.26,
+SS4,AB,product,27,true,93,163,SS4.AB.product.27,
+SS4,ABC,pinned,27,true,89,385,SS4.ABC.pinned.27,

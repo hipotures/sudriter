@@ -1,0 +1,4 @@
+tensor,full_ceiling,restricted_ceiling,full_observed,restricted_observed,commutator_rank,commutator_bound,hook_full_ceiling,hook_restricted_ceiling,hook_full,hook_restricted
+SS3,12,12,10,10,6,9,10,10,10,10
+MM3,17,17,14,15,9,14,10,11,10,10
+SS4,23,23,18,18,10,15,17,18,17,17

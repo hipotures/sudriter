@@ -209,3 +209,135 @@ Design 2 concrete, GPU-friendly move families (low register footprint, O(1) warp
 - Badanie **Euclidean / Arithmetic Tensor Geometry** (`openai/math`, koniec 2026) i **Metric Diversity Theory** (Bryant–Tupper, Eto) pod kątem stworzenia **nie-asymptotycznego ($N = 1$), dyskretnego / skwantowanego nad $\mathbb{F}_2$ odpowiednika geometrii tensorowej** (wykraczającego ponad sufit asymptotyczny $n^\omega$ dzięki równaniom Frobeniusa $x^2 = x$, dyskretnej metryce Hamminga i geometrii incydencji sprzężonej z czynnikami rangi 1).
 - Twardy filtr Go/No-Go dla każdego pomysłu: 100% uniwersalność, 0 fałszywych UNSAT na losowych tensorach, realna przewaga nad obecnym zestawem opkodów 1–40, i formalizacja w Lean 4 dla zwycięzców.
 - **Tryb nocny:** ustawiony 10-minutowy watchdog cron wybudzający koordynatora; swarm pracuje autonomicznie do wyczerpania puli tokenów (wznowienie przez użytkownika ok. 10:00 komendą „kontynuuj”).
+
+---
+
+## 7. Final Closure Summary — Rounds 3 & 4 (`main` = `14e7d19`, 2027-01-02)
+
+All **45 SDT v2 opcodes (`1..=45`)** are now implemented in Rust with zero-trust verification AND formally proved sound in Lean 4 (**4,816 `lake build` jobs**, 0 errors, 0 warnings, 0 `sorry`/`admit`/`axiom`/`unsafe`/`implemented_by`/`extern`/`native_decide`, strictly standard axioms `[propext, Classical.choice, Quot.sound]`).
+
+### 7.1 Complete Table of Landed SDT v2 Opcodes `35..=45`
+
+| Op | Rule Name | Rust Commit | Lean 4 Commit (`0 sorry`) | Key Bounds Proved / Impact | Typical Solve / Cert / Verify |
+|---:|---|---|---|---|---|
+| **35** | `PencilDual` | `737ac78` | `772c302` | `MM 2×2×5 = 18`, `2×2×6 = 21`, `2×2×7 = 25` (all `2×2×n` exact!) | `0.67–0.76 ms` / `256–265 B` / `2.0 ms` |
+| **36** | `SubspaceConflict` | `6b9deee` | `b12c695` | `MM 2×3×4 ≥ 19`, `2×3×5 ≥ 23`, `2×4×4 ≥ 23` (superseded by Op 37/40/41) | `1.3–2.4 s` / `5–28 KB` |
+| **37** | `SimultaneousLifts` | `c244275` | `1ea2d19` | `MM 2×3×4 = 20`, `2×3×5 = 25` (EXACT; Finite Support Lemma over $\mathbb{F}_{2^d}$) | `8.1–9.4 ms` / `150–154 B` / `2.0–2.5 ms` |
+| **38** | `HyperedgeConflict` | `e6bceb5` | `defb1a9` | General hyperedges $u_S \ge 1$ + `OrbitSymmetry` + Chvátal–Gomory cuts | Generic DAG / root combiner |
+| **39** | `OutputTransfer` | `815ec38` | `e10e187` | `MM 3×3×3 ≥ 21` (`72×` faster than `6b9deee` 4.46 s!) | `61.6 ms` / `314 B` / `11.2 ms` |
+| **40** | `SkewAugmentation` | `bd0574b` | `d82d567` | `MM 2×3×6 = 30` (EXACT), `MM 2×4×4 ≥ 25` | `2.9–8.4 ms` / `196 B` / `2.2 ms` |
+| **41** | `MovingSkew` | `6f9ee12` | `8b51d7f` | `MM 2×4×4 = 26` (EXACT), `MM 2×5×5 ≥ 38` (over $\mathbb{F}_2(t)$) | `1.25–2.97 ms` / `131–139 B` / `1.8–2.4 ms` |
+| **42** | `MovingProducts` | `76e992b` | `48616dd` | `MM 2×3×7 = 35`, `2×3×8 = 40`, `2×3×9 = 45`, `2×4×5 ≥ 32`, `3×3×3 ≥ 20` (`503×`), `3×3×4 ≥ 26`, `3×4×4 ≥ 31`, `4×4×4 ≥ 36`, `5×5×5 ≥ 55` | `1.2–29.1 ms` / `133–346 B` / `1.8–2.7 ms` |
+| **43** | `AnisotropicKrawtchouk` | `51bf77c` | `dce4c75` | `CutParity` (Mode 0) + `AnisotropicDual` (Mode 1); separates signed AK from all radial+parity LPs on dense `6³` (`17078–17079`), `8×8×12 → ≥23` (with incidence) | `I512` exact; covered in unit tests |
+| **44** | `CoupledConductors` | `32c19b4` | `411d15f` | `MM 3×4×4 ≥ 32`, `3×4×5 ≥ 39`, `3×4×6 ≥ 46`, `3×5×5 ≥ 45`, `4×4×4 ≥ 37`, `5×5×5 ≥ 56` (+ unlocks `3×3×4 ≥ 27` given `3×3×3 ≥ 22`) | Chart + child delegation (`reports/math/OPCODE44_AUDIT.md`) |
+| **45** | `ProjectionMoments` | `a45595d` | `14e7d19` | Pure-leaf universal rule (0 child proofs on wire!): `MM 3×5×5 ≥ 46`, `4×4×4 ≥ 39` (matches Wu–Peng 2026), `4×4×5 ≥ 45`, `4×5×5 ≥ 53`, `5×5×5 ≥ 59` (+ `4×4×6 ≥ 53`, `5×5×6 ≥ 69`) | `< 1 ms` / `~60–150 B` (`reports/math/OPCODE45_AUDIT.md`) |
+
+*(Note: Opcode 34 `OrbitTransport` was already landed at `2b0d528`/`ecb31a1` and wired into the multi-depth frontier DAG at `0582dd9`. Round 3/4 benchmarks through `51bf77c` are recorded in [`reports/bench/ROUND34_FINAL.md`](reports/bench/ROUND34_FINAL.md); post-Op-44/45 and post-`cb350f8` CUDA/CPU benchmarks follow in Step 2.)*
+
+### 7.2 Round 3A / 3B / 4C Engine, CUDA & Search Upgrades
+
+| Commit | Summary | Measured Impact |
+|---|---|---|
+| `6b99e5f` | Resumed `rank` / `solve --resume` immediate close when `probe_lower` or `lower_cert` proves optimality/UNSAT | Eliminates wasted wall-time after root closure; emits `--cert` cleanly |
+| `a834ec5` | Descendant boost: bound `LiftJob` re-enqueue (`1<<16`/`1<<20`), cap `PencilDual` on frontier (`2 ms`, 250 iters, skip `a==6`), prioritize `OutputTransfer` before `OrbitTransport`, frontier-gate `SkewAugmentation` & `SimultaneousLifts` | `Lift` on `MM 3×3×4`: `223.2 s → 14.6 ms` (**15,288×**); `PencilDual` on `MM 3×3×3 cap=21`: `10.4 ms/call → 0.54 ms/call` (**19×** faster, **21.5×** more prunes); `OutputTransfer` root: `4.46 s → 61.6 ms` (**72×**) |
+| `0da2a78` | GPU cross-slot `Walk::reshuffle` fix, coupled `select_local_window`, diverse `Anchors::insert`, fast verified `cuda/sym.rs` symmetries | Restores previously invisible 50% (`walk64`) / 75% (`walk128`) cross-slot flip edges |
+| `cdb41af` | Async `../nodus` SAT-LNS sub-scheme polisher (`crates/sudriter-search/src/sat_lns.rs`) | Verified non-rejected jumps on `SS4` (4 jumps / 85 attempts) & `MM 4×4×4` (4 jumps / 94 attempts) at `1.60–1.64 Gflips/s` |
+| `7f4f93b`–`88ce7a8` | Reusable tensor analysis (`--analysis-secs`), guided search, CUDA walk diversity/mask-change tracking, schema-compatible Visualis profiles | Persistent telemetry and resume-safe profiling |
+| `cb350f8` | Round 4C: verified global CUDA anchor exchanges (`cuda/escape.rs`) + universal block composition seeds (`seeds/blocks.rs`, `seeds/blocks/split.rs`) | `MM 2×3×7 = 35` exact block reliability: `12/12` (`0.583 s` median) vs `5/12` direct; `MM 4×4×4` 47-term global exchange generates 48 distinct verified schemes (5 rank histograms) in `4.64 µs` |
+
+---
+
+## 8. Catalog of Dead Ends, Provable Barriers & NO-GO Results (Do Not Repeat)
+
+1. **Continuous 1-mode LP ceiling & 1D `Step::Cover` blocked axes** ([`reports/math/PROPOSAL.md`](reports/math/PROPOSAL.md)):
+   - Even with 2-slice pencils and Koszul flattenings, 1-mode LP caps at **`21.43` on `MM 2×3×5`** and **`18.36` on `MM 3×3×3`**.
+   - 1D `Step::Cover` is completely blocked at depth 0 on `MM 2×2×5 (17)`, `MM 3×3×3 (22)`, `MM 2×3×4 (19)`, `MM 2×3×5 (24)`, and `SS4 (27)`.
+   - **Action:** Do NOT pursue further purely continuous 1-mode LP tweaks without integrality, multi-mode substitutions, or moving charts.
+
+2. **SAT-LNS window enlargement `k = 13..18` & guarded 4-product bridges** ([`reports/astra/ASTRA_UPPER_RECORDS_REPORT.md`](reports/astra/ASTRA_UPPER_RECORDS_REPORT.md), [`reports/astra/UPPER_SPAN_AUDIT.md`](reports/astra/UPPER_SPAN_AUDIT.md)):
+   - Across 36 windows (`k = 13..18`, 180 ms Nodus limit), unfixed reductions hit `0/36` SAT (`36` unknown, median `83,840` clauses); in the guided/random `+1`/`+2` and excluded-triple arms, **`24/24` SAT outputs remained in their original flip component**.
+   - Guarded 4-product bridges slowed walks `10×` (`0.0417 s → 0.423 s`) and all 10 equal-length `SS4` departures stayed GL/transpose images of the original component; Q1 never returned to 31 with $\ge 3$ new directions.
+   - **Action:** Keep production SAT-LNS windows at **`k = 7..12`**; do NOT raise the window cap alone or deploy the bridge guard.
+
+3. **OpenAI ETG / CAT(0) tripod, Bryant–Tupper, $N=1$ Crofton, nuclear-norm, AR & unsigned radial relaxations** ([`reports/deep-research/ds04.md`](reports/deep-research/ds04.md), [`reports/astra/ASTRA_ETG_F2_REPORT.md`](reports/astra/ASTRA_ETG_F2_REPORT.md), [`reports/astra/ASTRA_ETG_TWO_REPORT.md`](reports/astra/ASTRA_ETG_TWO_REPORT.md)):
+   - CAT(0) contact-tripod bound $\lceil m^{9/4} \rceil$ overtakes $3m^2 - O(m^{5/3})$ coding bounds only for **`m > 81`** (`MM 4×4×4` gets `23` vs our `39`), and general spectral functionals are capped by $\sigma_3(F) = 2/\sqrt{3} \approx 1.1547$ (with Euclidean flat prices capped at $\omega \ge 2$).
+   - $N=1$ Crofton cut-rank preflats violate direct-sum additivity and collapse to $\le n$; ambient nuclear-norm $\|T\|_*/\|T\|_\sigma$ fails under cancellation (rank-2 $T_\varepsilon \to W$-state reaches `2.25 > 2`) and is NP-hard; AR/PR/slice ranks cap at $n$.
+   - Unsigned radial (+ cut parity) LPs hit provable rational primal barriers (`SS4 cap=27`, `MM 4×4×4 cap=30`, dense `10×10×16 cap=31`). Only **signed `AnisotropicKrawtchouk` (Op 43)** strictly separates from all per-axis radial+parity LPs (proven on dense `6³` seeds `17078–17079` at `cap=12`).
+   - **Action:** Do NOT pursue $N=1$ Crofton, nuclear-norm, or unsigned radial-only relaxations.
+
+4. **Bilinear forms scheme $H_2(a,b)$ Delsarte/MacWilliams LP, 3-axis coupled LP & Koszul/Young/hook flattenings** ([`reports/segre-dual/report.md`](reports/segre-dual/report.md)):
+   - Strongest combined LP achieves only **`SS3 ≤ 14`, `MM3 ≤ 18`, `SS4 ≤ 23`** (0 false cuts, **NO-GO** at headline targets).
+   - Explicit binary subspace counterexamples survive every tested histogram test and numerical quadratic Hilbert-function test: **`MM3` at dim 21** (34 Segre points spanning just dim 12) and **`SS4` at dim 27** (81 Segre points spanning just dim 12).
+   - Koszul measured/ceiling: `SS3 10/12`, `MM3 15/17`, `SS4 18/23`; divided-power hook: `10/10`, `10/11`, `17/18`; 3-slice commutator: `9`, `14`, `15`.
+   - **Action:** Do NOT retry $H_2(a,b)$ Delsarte, 3-pair histogram coupling, or Koszul/hook flattenings alone on `SS3`/`MM3`/`SS4`.
+
+5. **Exact remaining barriers on the open frontier**:
+   - **`SS4 cap=27`** ([`reports/astra/ASTRA_SS4_REPORT.md`](reports/astra/ASTRA_SS4_REPORT.md), [`reports/astra/ASTRA_ETG_TWO_REPORT.md`](reports/astra/ASTRA_ETG_TWO_REPORT.md), [`reports/astra/ASTRA_FRONTIER_REPORT.md`](reports/astra/ASTRA_FRONTIER_REPORT.md)): A binary **`[27,16,5]`** code survives rank histogram, two-pass aggregate pricing, coordinate caps, split/Terwilliger PSD tests, and 4-family PSD; signed AK holds with $w_h \ge \max(d_h, 6)$; two-erasure stops at length 19; `split27` & `color27` are eliminated, leaving $\le 1$ weight-4 word in any shortest cap-27 model, but unrestricted `cap=27` stays OPEN (`27 ≤ R ≤ 32`).
+   - **`MM 3×3×3 cap=21..22`** ([`reports/astra/ASTRA_MM333_REPORT.md`](reports/astra/ASTRA_MM333_REPORT.md), [`reports/astra/ASTRA_MM333_22_REPORT.md`](reports/astra/ASTRA_MM333_22_REPORT.md)): Op 39 proves `≥ 21` in `61.6 ms`, while `cap=22` remains open without a global root cover (split weight $\ge 28$ required; only radius-3 local neighborhoods and 5 distributions excluded; Tomar 2026 needed ~530k vCPU-hours).
+   - **`MM 2×4×5 cap=32`, `MM 3×4×4 cap=32`, `MM 3×4×5 cap=39`** ([`reports/astra/ASTRA_ROUND4B_REPORT.md`](reports/astra/ASTRA_ROUND4B_REPORT.md)): Remain open under Op 45 (`ProjectionMoments`) alone; `MM 3×3×4 cap=26` needs `MM 3×3×3 ≥ 22` as child in Op 44.
+   - **Frontier memory pressure:** `MM 3×4×4`, `MM 4×4×4`, `SS4`, `MM 3×3×5` hit `ReclaimStalled` around `595–660 MiB` RSS under default `--frontier-mib 1024` during 30 s `rank` runs when `ref=0`.
+
+---
+
+## 9. Open Promising Directions (Post-Round 4)
+
+1. **Quadratic Diagonal test ($d_{\mathrm{diag}} = r - \dim(M_U / L_U)$)** ([`reports/segre-dual/report.md`](reports/segre-dual/report.md)): The single tested criterion that **rejects both explicit binary counterexamples** (`MM3` dim 21 and `SS4` dim 27) with 0 false cuts. Global necessity/branching over candidate spaces remains open and high-leverage.
+2. **Higher-order / rank-2 `ProjectionMoments` & wider charts**: Extending Opcode 45 beyond single rank-1 pivots / rank-1 mean & rank-$(n-1)$ reverse-pair quadratic moment (e.g., rank-2 projection moments, $n \ge 8$ with `I512` arithmetic, or combining Op 45's pure-leaf bounds with Op 44's `CoupledConductors` recursion / `BranchKey::Subspace` DAG).
+3. **Global escape & block composition tuning for upper bounds**: Pairing `cuda/escape.rs` and `seeds/blocks.rs` (`cb350f8`) with larger `--frontier-mib` / targeted `k = 7..12` SAT-LNS scheduling and span-change anchor filtering (`UPPER_SPAN_AUDIT.md`) to avoid wasting cycles inside closed components on `SS4`, `MM 3×4×4`, `MM 3×3×5`, and `MM 4×4×4`.
+4. **Full Op 44/45 integration benchmarks & CLI tuning**: Run Step 2 post-`14e7d19` CUDA/CPU benchmark suite (including `ProjectionMoments` and `CoupledConductors` firing order / latency, and `MM 4×4×4 ≥ 39`, `MM 5×5×5 ≥ 59`, `MM 3×5×5 ≥ 46`, `MM 4×4×5 ≥ 45`, `MM 4×5×5 ≥ 53`).
+
+---
+
+## 10. Complete Index of Archived Reports (`reports/`, 51 files)
+
+### Architecture (`reports/arch/`)
+- [`design.md`](reports/arch/design.md)
+- [`phase2a3_orbit_dag.md`](reports/arch/phase2a3_orbit_dag.md)
+- [`phase2b2_subspace_conflict.md`](reports/arch/phase2b2_subspace_conflict.md)
+- [`round3_blueprint.md`](reports/arch/round3_blueprint.md)
+
+### Math Proposals & Audits (`reports/math/`)
+- [`PROPOSAL.md`](reports/math/PROPOSAL.md)
+- [`CG_HYPEREDGE_REPORT.md`](reports/math/CG_HYPEREDGE_REPORT.md)
+- [`UNIFIED_AND_ETG.md`](reports/math/UNIFIED_AND_ETG.md)
+- [`OPCODE44_AUDIT.md`](reports/math/OPCODE44_AUDIT.md)
+- [`OPCODE45_AUDIT.md`](reports/math/OPCODE45_AUDIT.md)
+
+### Astra Research Reports (`reports/astra/`)
+- [`ASTRA1_REPORT.md`](reports/astra/ASTRA1_REPORT.md)
+- [`ASTRA_MM333_REPORT.md`](reports/astra/ASTRA_MM333_REPORT.md)
+- [`ASTRA_MM333_22_REPORT.md`](reports/astra/ASTRA_MM333_22_REPORT.md)
+- [`ASTRA_SS4_REPORT.md`](reports/astra/ASTRA_SS4_REPORT.md)
+- [`ASTRA_FRONTIER_REPORT.md`](reports/astra/ASTRA_FRONTIER_REPORT.md)
+- [`ASTRA_MOVING_GEN_REPORT.md`](reports/astra/ASTRA_MOVING_GEN_REPORT.md)
+- [`ASTRA_CHAR2_GROWTH_REPORT.md`](reports/astra/ASTRA_CHAR2_GROWTH_REPORT.md)
+- [`CHAR2_BASE_LEMMAS.md`](reports/astra/CHAR2_BASE_LEMMAS.md)
+- [`CHAR2_GRAPH_KERNEL.md`](reports/astra/CHAR2_GRAPH_KERNEL.md)
+- [`ASTRA_ETG_F2_REPORT.md`](reports/astra/ASTRA_ETG_F2_REPORT.md)
+- [`ASTRA_ETG_TWO_REPORT.md`](reports/astra/ASTRA_ETG_TWO_REPORT.md)
+- [`ASTRA_ROUND4B_REPORT.md`](reports/astra/ASTRA_ROUND4B_REPORT.md)
+- [`ROUND4B_BASE_LEMMAS.md`](reports/astra/ROUND4B_BASE_LEMMAS.md)
+- [`LEAN45_DONE.md`](reports/astra/LEAN45_DONE.md)
+- [`ASTRA_UPPER_RECORDS_REPORT.md`](reports/astra/ASTRA_UPPER_RECORDS_REPORT.md)
+- [`UPPER_INTEGRATION_DONE.md`](reports/astra/UPPER_INTEGRATION_DONE.md)
+- [`UPPER_SPAN_AUDIT.md`](reports/astra/UPPER_SPAN_AUDIT.md)
+
+### Segre-Dual Investigation & Compact CSV Data (`reports/segre-dual/`)
+- [`report.md`](reports/segre-dual/report.md)
+- [`PROMPT.md`](reports/segre-dual/PROMPT.md)
+- CSVs: [`bfs_soundness.csv`](reports/segre-dual/bfs_soundness.csv), [`bias.csv`](reports/segre-dual/bias.csv), [`cosets.csv`](reports/segre-dual/cosets.csv), [`flattening_bounds.csv`](reports/segre-dual/flattening_bounds.csv), [`flattenings.csv`](reports/segre-dual/flattenings.csv), [`ker_spectra.csv`](reports/segre-dual/ker_spectra.csv), [`lp_bounds.csv`](reports/segre-dual/lp_bounds.csv), [`orbits.csv`](reports/segre-dual/orbits.csv), [`quadratic.csv`](reports/segre-dual/quadratic.csv), [`random_expectation.csv`](reports/segre-dual/random_expectation.csv), [`syzygies.csv`](reports/segre-dual/syzygies.csv), [`witness_spectra.csv`](reports/segre-dual/witness_spectra.csv)
+
+### Benchmarks (`reports/bench/`)
+- [`BASELINE.md`](reports/bench/BASELINE.md)
+- [`AFTER_2A.md`](reports/bench/AFTER_2A.md)
+- [`AFTER_2B2_PARTB.md`](reports/bench/AFTER_2B2_PARTB.md)
+- [`FINAL_2B.md`](reports/bench/FINAL_2B.md)
+- [`DESCENDANT_PROFILE.md`](reports/bench/DESCENDANT_PROFILE.md)
+- [`ROUND2_FINAL.md`](reports/bench/ROUND2_FINAL.md)
+- [`ROUND34_FINAL.md`](reports/bench/ROUND34_FINAL.md)
+
+### Deep Research Notes (`reports/deep-research/`)
+- [`ds01.md`](reports/deep-research/ds01.md)
+- [`ds02.md`](reports/deep-research/ds02.md)
+- [`ds03.md`](reports/deep-research/ds03.md)
+- [`ds04.md`](reports/deep-research/ds04.md)

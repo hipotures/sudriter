@@ -1,0 +1,4 @@
+a,b,c,states,checked,diameter,base,cosets,split,matching,hamming,quadratic,Segre_and_MacWilliams,coupled,flattenings_and_commutator,rank_weight,anchor,false_cuts
+2,2,2,256,256,3,768,768,768,768,768,768,768,256,256,768,255,0
+2,2,3,4096,4096,3,12288,12288,12288,12288,12288,12288,12288,4096,4096,12288,4095,0
+3,3,2,262144,4096,5,12288,12288,12288,12288,12288,12288,12288,4096,4096,12288,4096,0

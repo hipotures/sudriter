@@ -1,0 +1,4 @@
+tensor,edges,span,zero_fiber,nonzero_fibers,multiple_nonzero,max_nonzero,target,span_cap,min_anchor_loss,edge_cap,witness_r,witness_edges,witness_span
+SS3,77,21,21,2667,903,8,14,21,7,70,15,77,21
+MM3,5145,72,0,261121,0,1,21,60,1228,3917,23,1196,58
+SS4,2345,76,0,1046214,315,2,27,72,376,1969,32,1356,65
