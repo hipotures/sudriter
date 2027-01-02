@@ -206,6 +206,11 @@ impl<W: Write> Output<W> {
                     self.node(child, d + 1)?;
                 }
             }
+            Step::AnisotropicKrawtchouk(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[43, *a])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -597,6 +602,15 @@ impl<'a> Input<'a> {
                     child: meta.child,
                     children,
                 }))
+            }
+            43 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::anisotropic_krawtchouk::MAX_BYTES as u32)?;
+                Step::AnisotropicKrawtchouk(
+                    a,
+                    crate::anisotropic_krawtchouk::Witness::unpack(self.take(len as usize)?)?,
+                )
             }
             16 => {
                 let a = self.byte()?;

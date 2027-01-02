@@ -67,8 +67,9 @@ pub enum RuleId {
     SkewAugmentation,
     MovingSkew,
     MovingProducts,
+    AnisotropicKrawtchouk,
 }
-pub const N: usize = 42;
+pub const N: usize = 43;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -112,6 +113,7 @@ pub const NAMES: [&str; N] = [
     "SkewAugmentation",
     "MovingSkew",
     "MovingProducts",
+    "AnisotropicKrawtchouk",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);

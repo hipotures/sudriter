@@ -96,6 +96,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         RuleId::MovingProducts => format!(
             "No eligible moving-products orientation (a, b, c in 2…32) among {a}, {b}, {c} at target {cap}"
         ),
+        RuleId::AnisotropicKrawtchouk => format!(
+            "No eligible anisotropic-krawtchouk axis (dim 2…12, target 1…128) among {a}, {b}, {c} at target {cap}"
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

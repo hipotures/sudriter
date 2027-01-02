@@ -58,6 +58,7 @@ pub enum Step {
     SkewAugmentation(Box<crate::skew_augmentation::Witness>),
     MovingSkew(Box<crate::moving_skew::Witness>),
     MovingProducts(Box<crate::moving_products::Witness>),
+    AnisotropicKrawtchouk(u8, Box<crate::anisotropic_krawtchouk::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -113,6 +114,7 @@ impl Step {
             Self::SkewAugmentation(..) => "SkewAugmentation",
             Self::MovingSkew(..) => "MovingSkew",
             Self::MovingProducts(..) => "MovingProducts",
+            Self::AnisotropicKrawtchouk(..) => "AnisotropicKrawtchouk",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -236,6 +238,9 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         }
         Step::MovingProducts(w) => {
             crate::moving_products::verify(t, r, w, depth, check)?
+        }
+        Step::AnisotropicKrawtchouk(a, w) => {
+            crate::anisotropic_krawtchouk::verify(t, axis(a)?, r, w)?
         }
         Step::Packing(a, k) => {
             let a = axis(a)?;

@@ -103,6 +103,22 @@ fn damage(t: &TensorF2, r: usize, bytes: &[u8]) {
             assert!(verify_bytes(t, r + 1, bytes).is_err());
             w.a_polys[0][0] = 0;
         }
+        Step::AnisotropicKrawtchouk(_, w) => {
+            assert!(verify_bytes(t, r + 1, bytes).is_err());
+            match w.as_mut() {
+                sudriter_cert::anisotropic_krawtchouk::Witness::CutParity { score } => {
+                    score.iter_mut().for_each(|v| *v = -*v);
+                }
+                sudriter_cert::anisotropic_krawtchouk::Witness::AnisotropicDual {
+                    terms,
+                    pencils,
+                    ..
+                } => {
+                    terms.clear();
+                    pencils.clear();
+                }
+            }
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
     let z = encode(t, r, &step).unwrap().0;

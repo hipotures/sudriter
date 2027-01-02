@@ -242,6 +242,22 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
             w.a_polys[0][0] = 0;
             assert!(verify(t, 14, &Step::MovingProducts(w)).is_err());
         }
+        Step::AnisotropicKrawtchouk(a, mut w) => {
+            match w.as_mut() {
+                sudriter_cert::anisotropic_krawtchouk::Witness::CutParity { score } => {
+                    score.iter_mut().for_each(|v| *v = -*v);
+                }
+                sudriter_cert::anisotropic_krawtchouk::Witness::AnisotropicDual {
+                    terms,
+                    pencils,
+                    ..
+                } => {
+                    terms.clear();
+                    pencils.clear();
+                }
+            }
+            assert!(verify(t, 14, &Step::AnisotropicKrawtchouk(a, w)).is_err());
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
 }

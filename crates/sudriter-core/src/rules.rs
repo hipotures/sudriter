@@ -96,6 +96,8 @@ pub mod skew_augmentation;
 pub mod moving_skew;
 #[path = "rules/moving_products.rs"]
 pub mod moving_products;
+#[path = "rules/anisotropic_krawtchouk.rs"]
+pub mod anisotropic_krawtchouk;
 
 // Ordered in three cost tiers while keeping RuleId discriminants 0..37 and
 // rule_slots untouched for checkpoint compatibility:
@@ -126,7 +128,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 37] = [
+const ROOTS: [&dyn Rule; 38] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -154,6 +156,7 @@ const ROOTS: [&dyn Rule; 37] = [
     &skew_augmentation::SkewAugmentation,
     &moving_skew::MovingSkew,
     &moving_products::MovingProducts,
+    &anisotropic_krawtchouk::AnisotropicKrawtchouk,
     &multiplicity::Multiplicity,
     &tight_cover::TightCover,
     &q4::Q4,
@@ -201,7 +204,8 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::FactorRankCoverage
         | RuleId::SkewAugmentation
         | RuleId::MovingSkew
-        | RuleId::MovingProducts => RuleTier::Zero,
+        | RuleId::MovingProducts
+        | RuleId::AnisotropicKrawtchouk => RuleTier::Zero,
         RuleId::Multiplicity
         | RuleId::SimultaneousLifts
         | RuleId::TightCover
@@ -258,6 +262,9 @@ fn root_slice(id: RuleId, b: &Budget) -> Budget {
                 || id == RuleId::MovingProducts =>
         {
             (remaining / 4).min(Duration::from_millis(500))
+        }
+        RuleTier::Zero if id == RuleId::AnisotropicKrawtchouk => {
+            (remaining / 4).min(Duration::from_millis(250))
         }
         RuleTier::Zero => return b.clone(),
         // SharedProducts is only eligible on structured plane-grid shapes and
@@ -564,6 +571,21 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
             if best_lower > high {
                 return best;
             }
+        }
+    }
+
+    // 1g. Certified AnisotropicKrawtchouk (CutParity + ETG-AK, budgeted <= 150ms).
+    if best_lower <= high
+        && !pb.expired()
+        && let Some((lb, step)) = anisotropic_krawtchouk::probe_lower(t, best_lower, high, &pb)
+        && lb > best_lower
+        && lb <= high + 1
+        && sudriter_cert::verify(t, lb - 1, &step).is_ok()
+    {
+        best_lower = lb;
+        best = Some((lb, step));
+        if best_lower > high {
+            return best;
         }
     }
 
