@@ -20,6 +20,7 @@ use sudriter_cert::{
 
 const MAX_SEARCH_A: usize = 10;
 const MAX_WALL: Duration = Duration::from_millis(500);
+const MAX_FRONTIER_WALL: Duration = Duration::from_millis(2);
 
 pub struct SkewAugmentation;
 
@@ -152,6 +153,11 @@ fn to_u16_mat(m: &[Vec<u32>]) -> Vec<Vec<u16>> {
 }
 
 fn bounded_budget(b: &Budget) -> Budget {
+    if b.frontier {
+        let mut sb = b.clone();
+        sb.until = sb.until.min(Instant::now() + MAX_FRONTIER_WALL);
+        return sb;
+    }
     let remaining = b.until.saturating_duration_since(Instant::now());
     let slice = (remaining / 4).min(MAX_WALL);
     let mut sb = b.clone();
@@ -166,6 +172,19 @@ fn eligible_shape(dims: [usize; 3]) -> bool {
     })
 }
 
+fn is_frontier_a(a: usize) -> bool {
+    matches!(a, 6 | 8 | 9 | 10)
+}
+
+fn eligible_frontier_perm(dims: [usize; 3], perm: [u8; 3]) -> bool {
+    let [a, b, c] = perm.map(|i| dims[usize::from(i)]);
+    is_frontier_a(a) && (2..=MAX_B.min(14)).contains(&b) && (3..=MAX_C.min(32)).contains(&c)
+}
+
+fn eligible_frontier_shape(dims: [usize; 3]) -> bool {
+    PERMS.iter().any(|&p| eligible_frontier_perm(dims, p))
+}
+
 fn search_internal(
     t: &TensorF2,
     target_cap: Option<usize>,
@@ -178,6 +197,9 @@ fn search_internal(
     for perm in PERMS {
         if sb.expired() {
             break;
+        }
+        if b.frontier && !eligible_frontier_perm(t.dims, perm) {
+            continue;
         }
         let r = t.permute(perm.map(usize::from));
         let [a, dim_b, c] = r.dims;
@@ -320,7 +342,11 @@ impl Rule for SkewAugmentation {
 
     fn probe_with_budget(&self, s: &NodeState, e: EventMask, b: &Budget) -> Applicability {
         if b.frontier {
-            return Applicability::Skip;
+            return app(
+                e.has(EventMask::ROOT)
+                    && s.cap < s.tensor.bits.len()
+                    && eligible_frontier_shape(s.tensor.dims),
+            );
         }
         self.probe(s, e)
     }
@@ -338,19 +364,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frontier_nodes_strictly_skip_skew_augmentation() {
+    fn frontier_gate_allows_only_composite_axes_with_bounded_dims() {
+        let mut b = Budget::new(500_000, Duration::from_secs(5));
         let t = generate::mm(2, 3, 6).unwrap();
         let node = NodeState::new(t.clone(), 29);
-        let mut b = Budget::new(500_000, Duration::from_secs(5));
         assert_eq!(
             SkewAugmentation.probe_with_budget(&node, EventMask::ROOT, &b),
             Applicability::Run
         );
         b.frontier = true;
+        // MM 2x3x6 has composite axis 6 with b=6<=14, c=12<=32 -> allowed on frontier.
         assert_eq!(
             SkewAugmentation.probe_with_budget(&node, EventMask::ROOT, &b),
-            Applicability::Skip
+            Applicability::Run
         );
+        // probe_lower remains strictly root-only.
         assert!(probe_lower(&t, 0, &b).is_none());
+        // Prime-only axes (no a in {6,8,9,10}) and oversized b/c skip in O(1).
+        for dims in [[3, 5, 7], [4, 4, 4], [5, 7, 11], [6, 15, 33]] {
+            let other = NodeState::new(TensorF2::zero(dims), 5);
+            assert_eq!(
+                SkewAugmentation.probe_with_budget(&other, EventMask::ROOT, &b),
+                Applicability::Skip,
+                "dims {dims:?} should skip SkewAugmentation on frontier"
+            );
+        }
     }
 }

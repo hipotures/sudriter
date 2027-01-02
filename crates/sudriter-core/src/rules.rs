@@ -155,10 +155,10 @@ const ROOTS: [&dyn Rule; 35] = [
     &quotient::Quotient,
     &restricted_rq::RestrictedRQ,
     &shared_products::SharedProducts,
+    &output_transfer::OutputTransfer,
     &orbit_transport::OrbitTransport,
     &subspace_conflict::SubspaceConflict,
     &hyperedge_conflict::HyperedgeConflict,
-    &output_transfer::OutputTransfer,
     // Tier 2
     &mixed_grid::MixedGrid,
 ];
@@ -501,6 +501,28 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
         best = Some((best_lower, step));
         if best_lower > high {
             return best;
+        }
+    }
+
+    // 1e. Certified OutputTransfer (closes MM 3x3x3 >= 21 in ~150 ms) with a tight slice.
+    let ot_rem = b.until.saturating_duration_since(Instant::now());
+    let ot_slice = (ot_rem / 4).min(Duration::from_millis(500));
+    if best_lower <= high && !ot_slice.is_zero() {
+        let mut otb = b.clone();
+        otb.frontier = false;
+        otb.skip_rules = 0;
+        otb.stats = Arc::default();
+        otb.until = otb.until.min(Instant::now() + ot_slice);
+        if let Some((lb, step)) = output_transfer::probe_lower(t, best_lower, high, &otb)
+            && lb > best_lower
+            && lb <= high + 1
+            && sudriter_cert::verify(t, lb - 1, &step).is_ok()
+        {
+            best_lower = lb;
+            best = Some((lb, step));
+            if best_lower > high {
+                return best;
+            }
         }
     }
 

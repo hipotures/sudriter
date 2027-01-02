@@ -1126,6 +1126,41 @@ fn search_at_cap(t: &TensorF2, cap: usize, b: &Budget) -> Option<Step> {
     None
 }
 
+/// Probe `OutputTransfer` at the closed-form maximum Rule-C eligible caps in
+/// `low..=high` (root-only). Returns the strongest certified `(lb, step)`.
+pub fn probe_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Option<(usize, Step)> {
+    if low > high
+        || b.frontier
+        || b.expired()
+        || !t.dims.iter().any(|&n| (2..=MAX_SEARCH_A).contains(&n))
+    {
+        return None;
+    }
+    let mut caps: Vec<usize> = t
+        .dims
+        .into_iter()
+        .filter(|&c| c > 0 && c <= MAX_MODE1_C)
+        .map(|c| ((3 * c + 13) / 2).min(c + 11).min(2 * c + 2))
+        .filter(|&r| r >= low && r <= high)
+        .collect();
+    caps.sort_unstable_by(|a, b| b.cmp(a));
+    caps.dedup();
+    if caps.is_empty() {
+        caps.push(low);
+    }
+    for cap in caps {
+        if b.expired() {
+            break;
+        }
+        if let Some(step) = search_at_cap(t, cap, b)
+            && sudriter_cert::verify(t, cap, &step).is_ok()
+        {
+            return Some((cap + 1, step));
+        }
+    }
+    None
+}
+
 impl Rule for OutputTransfer {
     fn id(&self) -> RuleId {
         RuleId::OutputTransfer

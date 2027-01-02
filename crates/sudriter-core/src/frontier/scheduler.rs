@@ -2050,8 +2050,13 @@ impl<'a> Scheduler<'a> {
                         self.graph.metrics.lift_hits += 1;
                     }
                 }
+                let max_offset = match origin {
+                    Origin::Device => 1u64 << 20,
+                    Origin::Local => 1u64 << 16,
+                };
                 if let Some(offset) = chunk.next
                     && !skip
+                    && offset < max_offset
                 {
                     job.offset = offset;
                     self.graph.lifts.push_back(job);

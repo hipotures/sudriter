@@ -14,6 +14,7 @@ use sudriter_cert::simultaneous_lifts::{
 };
 
 const MAX_SEARCH_A: usize = 10;
+const MAX_FRONTIER_WALL: Duration = Duration::from_millis(1);
 const PERMS: [[usize; 3]; 6] = [
     [0, 1, 2],
     [0, 2, 1],
@@ -215,13 +216,36 @@ fn arcs(t: &TensorF2, k: Gf2Ext) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<Ve
 
 type Pattern = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<Vec<u32>>);
 
-fn patterns(r: &TensorF2, k: Gf2Ext) -> Vec<Pattern> {
+fn is_frontier_a(a: usize) -> bool {
+    matches!(a, 4 | 6 | 8 | 9 | 10)
+}
+
+fn eligible_frontier_perm(dims: [usize; 3], perm: [usize; 3]) -> bool {
+    let [a, b, c] = perm.map(|i| dims[i]);
+    is_frontier_a(a) && b > 0 && b <= MAX_B && c > 0
+}
+
+fn eligible_frontier_shape(dims: [usize; 3]) -> bool {
+    PERMS.iter().any(|&p| eligible_frontier_perm(dims, p))
+}
+
+fn patterns(
+    r: &TensorF2,
+    k: Gf2Ext,
+    g_opt: Option<&Vec<Vec<usize>>>,
+    frontier: bool,
+) -> Vec<Pattern> {
     let a = r.dims[0];
     let deg = k.deg() as usize;
     let mut out = Vec::new();
-    if let Some(g) = grid(r)
-        && g[0].len() >= 2
-    {
+    let computed_grid;
+    let g_ref = if frontier {
+        g_opt
+    } else {
+        computed_grid = grid(r).filter(|g| g[0].len() >= 2);
+        computed_grid.as_ref()
+    };
+    if let Some(g) = g_ref {
         let n = g.len();
         let cols = g[0].len();
         let mut power_lists: Vec<Vec<usize>> = Vec::new();
@@ -282,22 +306,26 @@ fn patterns(r: &TensorF2, k: Gf2Ext) -> Vec<Pattern> {
             out.push((l_mask, p_mask, q_mask, zs));
         }
     }
-    if let Some(pat) = arcs(r, k) {
+    if (!frontier || matches!(a, 6 | 10))
+        && let Some(pat) = arcs(r, k)
+    {
         out.push(pat);
     }
-    let l_mask: Vec<u32> = (0..a).map(|j| 1u32 << j).collect();
-    let mut p_mask = vec![0u32; a];
-    p_mask[0] = 1;
-    let mut q_mask = vec![0u32; a];
-    q_mask[1] = 1;
-    let zs: Vec<Vec<u32>> = (2..a.min(5))
-        .map(|i| {
-            let mut z = vec![0u32; a];
-            z[i] = 1;
-            z
-        })
-        .collect();
-    out.push((l_mask, p_mask, q_mask, zs));
+    if !frontier {
+        let l_mask: Vec<u32> = (0..a).map(|j| 1u32 << j).collect();
+        let mut p_mask = vec![0u32; a];
+        p_mask[0] = 1;
+        let mut q_mask = vec![0u32; a];
+        q_mask[1] = 1;
+        let zs: Vec<Vec<u32>> = (2..a.min(5))
+            .map(|i| {
+                let mut z = vec![0u32; a];
+                z[i] = 1;
+                z
+            })
+            .collect();
+        out.push((l_mask, p_mask, q_mask, zs));
+    }
     out
 }
 
@@ -307,24 +335,47 @@ fn search_internal(
     floor_lower: usize,
     b: &Budget,
 ) -> Option<(usize, Step)> {
+    let capped;
+    let b = if b.frontier {
+        let mut s = b.clone();
+        s.until = s.until.min(Instant::now() + MAX_FRONTIER_WALL);
+        capped = s;
+        &capped
+    } else {
+        b
+    };
     let mut best_lower = floor_lower;
     let mut best_step: Option<Step> = None;
     for perm in PERMS {
         if b.expired() {
             break;
         }
+        if b.frontier && !eligible_frontier_perm(t.dims, perm) {
+            continue;
+        }
         let r = t.permute(perm);
         let [a, dim_b, c] = r.dims;
         if !(3..=MAX_SEARCH_A).contains(&a) || dim_b == 0 || dim_b > MAX_B || c == 0 {
             continue;
         }
+        // On frontier descendants, pre-check grid structure before initializing GF(2^a)
+        // and only allow arcs when a in {6, 10}.
+        let g_opt = if b.frontier {
+            let g = grid(&r).filter(|g| g[0].len() >= 2);
+            if g.is_none() && !matches!(a, 6 | 10) {
+                continue;
+            }
+            g
+        } else {
+            None
+        };
         let Some(poly) = first_irreducible_poly(a as u8) else {
             continue;
         };
         let Ok(k) = Gf2Ext::new(a as u8, poly) else {
             continue;
         };
-        for (l_mask, p_mask, q_mask, zs) in patterns(&r, k) {
+        for (l_mask, p_mask, q_mask, zs) in patterns(&r, k, g_opt.as_ref(), b.frontier) {
             if b.expired() {
                 break;
             }
@@ -490,6 +541,9 @@ fn search_internal(
 /// Search for the strongest certified `SimultaneousLifts` lower bound strictly
 /// above `floor_lower` (stopping immediately if `target_cap` is provided and beaten).
 pub fn probe_lower(t: &TensorF2, floor_lower: usize, b: &Budget) -> Option<(usize, Step)> {
+    if b.frontier || b.expired() {
+        return None;
+    }
     search_internal(t, None, floor_lower, b)
 }
 
@@ -506,7 +560,11 @@ impl Rule for SimultaneousLifts {
 
     fn probe_with_budget(&self, s: &NodeState, e: EventMask, b: &Budget) -> Applicability {
         if b.frontier {
-            return Applicability::Skip;
+            return app(
+                e.has(EventMask::ROOT)
+                    && s.cap < s.tensor.bits.len()
+                    && eligible_frontier_shape(s.tensor.dims),
+            );
         }
         self.probe(s, e)
     }
@@ -516,5 +574,35 @@ impl Rule for SimultaneousLifts {
             Some((lb, step)) if lb > s.cap() => Excluded(step),
             _ => Open,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontier_gate_allows_only_composite_axes_and_skips_generic_fallback() {
+        let mut b = Budget::new(500_000, Duration::from_secs(5));
+        b.frontier = true;
+        for dims in [[4, 4, 4], [6, 6, 9], [8, 10, 12], [10, 10, 12]] {
+            let node = NodeState::new(TensorF2::zero(dims), 5);
+            assert_eq!(
+                SimultaneousLifts.probe_with_budget(&node, EventMask::ROOT, &b),
+                Applicability::Run
+            );
+        }
+        for dims in [[3, 5, 7], [5, 7, 11], [11, 12, 13]] {
+            let node = NodeState::new(TensorF2::zero(dims), 5);
+            assert_eq!(
+                SimultaneousLifts.probe_with_budget(&node, EventMask::ROOT, &b),
+                Applicability::Skip
+            );
+        }
+        // On a frontier call with a=4 and no grid, patterns() returns empty (no generic fallback).
+        let t = TensorF2::zero([4, 4, 4]);
+        let k = Gf2Ext::new(4, first_irreducible_poly(4).unwrap()).unwrap();
+        assert!(patterns(&t, k, None, true).is_empty());
+        assert!(!patterns(&t, k, None, false).is_empty());
     }
 }

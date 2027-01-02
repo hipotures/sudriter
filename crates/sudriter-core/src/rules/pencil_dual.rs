@@ -23,6 +23,8 @@ use sudriter_cert::{
 
 pub const MAX_SEARCH_DIM: usize = 6;
 const MAX_SIMPLEX_ITERS: usize = 2000;
+const MAX_FRONTIER_SIMPLEX_ITERS: usize = 250;
+const MAX_FRONTIER_WALL: Duration = Duration::from_millis(2);
 
 pub struct PencilDual;
 
@@ -133,6 +135,7 @@ fn block_load_vec(a: usize, p: usize, q: usize, phi: &[u32]) -> Vec<u8> {
 fn solve_dual_lp(
     candidates: &[Candidate],
     n_vars: usize,
+    max_iters: usize,
     stop: &dyn Fn() -> bool,
 ) -> Option<(f64, Vec<f64>)> {
     let m = n_vars;
@@ -157,7 +160,7 @@ fn solve_dual_lp(
     let mut basic: Vec<usize> = (0..m).map(|j| n + j).collect();
     let mut nonbasic: Vec<usize> = (0..n).collect();
 
-    for iter in 0..MAX_SIMPLEX_ITERS {
+    for iter in 0..max_iters {
         if iter & 63 == 0 && stop() {
             return None;
         }
@@ -359,6 +362,14 @@ fn push_dedup(
 }
 
 pub(crate) fn collect_candidates(ot: &TensorF2, stop: &dyn Fn() -> bool) -> Option<Vec<Candidate>> {
+    collect_candidates_filtered(ot, false, stop)
+}
+
+fn collect_candidates_filtered(
+    ot: &TensorF2,
+    skip_pencils: bool,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<Candidate>> {
     let [a, b, c] = ot.dims;
     if !(2..=MAX_SEARCH_DIM).contains(&a) {
         return None;
@@ -400,88 +411,92 @@ pub(crate) fn collect_candidates(ot: &TensorF2, stop: &dyn Fn() -> bool) -> Opti
 
     // 2. All 2-slice subspaces: pick best of 3 pencil anchors or 1x2 / 2x1 flattening.
     //    Keep strictly undominated cuts (2 * D > r0 + r1 + r2).
-    let can_flat1 = b <= MAX_BLOCK_SIZE && 2 * c <= MAX_BLOCK_SIZE;
-    let can_flat2 = 2 * b <= MAX_BLOCK_SIZE && c <= MAX_BLOCK_SIZE;
-    let mut flat1_buf = if can_flat1 {
-        vec![0u64; b]
-    } else {
-        Vec::new()
-    };
-    for h1 in 1..n_vecs {
-        if stop() {
-            return None;
-        }
-        for h2 in (h1 + 1)..n_vecs {
-            let h3 = h1 ^ h2;
-            if h3 < h2 {
-                continue;
+    if !skip_pencils {
+        let can_flat1 = b <= MAX_BLOCK_SIZE && 2 * c <= MAX_BLOCK_SIZE;
+        let can_flat2 = 2 * b <= MAX_BLOCK_SIZE && c <= MAX_BLOCK_SIZE;
+        let mut flat1_buf = if can_flat1 {
+            vec![0u64; b]
+        } else {
+            Vec::new()
+        };
+        for h1 in 1..n_vecs {
+            if stop() {
+                return None;
             }
-            let r1 = contr_rks[h1];
-            let r2 = contr_rks[h2];
-            let r3 = contr_rks[h3];
-            let sum_r = r1 + r2 + r3;
-            let mut best_d = r1.max(r2).max(r3);
-            let mut best_cut: Option<Cut> = None;
-
-            if can_flat1 {
-                for i in 0..b {
-                    flat1_buf[i] = u64::from(contr_mats[h1][i]) | (u64::from(contr_mats[h2][i]) << c);
-                }
-                let f1 = sudriter_cert::wide::rank(flat1_buf.iter().map(|&v| u128::from(v)));
-                if f1 > best_d {
-                    best_d = f1;
-                    best_cut = Some(Cut::Block {
-                        p: 1,
-                        q: 2,
-                        phi: vec![h1 as u32, h2 as u32],
-                    });
-                }
-            }
-            if can_flat2 {
-                let f2 = rank(
-                    contr_mats[h1]
-                        .iter()
-                        .copied()
-                        .chain(contr_mats[h2].iter().copied()),
-                );
-                if f2 > best_d {
-                    best_d = f2;
-                    best_cut = Some(Cut::Block {
-                        p: 2,
-                        q: 1,
-                        phi: vec![h1 as u32, h2 as u32],
-                    });
-                }
-            }
-
-            for (u0, u1) in [(h1, h2), (h2, h1), (h3, h1)] {
-                if contr_rks[u0] == 0 {
+            for h2 in (h1 + 1)..n_vecs {
+                let h3 = h1 ^ h2;
+                if h3 < h2 {
                     continue;
                 }
-                if let Some((d, l, r)) = eval_pencil_anchor(&contr_mats[u0], &contr_mats[u1])
-                    && d > best_d
-                {
-                    best_d = d;
-                    best_cut = Some(Cut::Pencil {
-                        u0: u0 as u32,
-                        u1: u1 as u32,
-                        l,
-                        r,
-                    });
-                }
-            }
+                let r1 = contr_rks[h1];
+                let r2 = contr_rks[h2];
+                let r3 = contr_rks[h3];
+                let sum_r = r1 + r2 + r3;
+                let mut best_d = r1.max(r2).max(r3);
+                let mut best_cut: Option<Cut> = None;
 
-            if 2 * best_d > sum_r
-                && let Some(cut) = best_cut
-            {
-                let load: Vec<u8> = (1..n_vecs)
-                    .map(|x| {
-                        u8::from(
-                            parity(h1 as u32, x as u32) != 0 || parity(h2 as u32, x as u32) != 0,
-                        )
-                    })
-                    .collect();
-                push_dedup(&mut candidates, &mut seen, best_d, load, cut);
+                if can_flat1 {
+                    for i in 0..b {
+                        flat1_buf[i] =
+                            u64::from(contr_mats[h1][i]) | (u64::from(contr_mats[h2][i]) << c);
+                    }
+                    let f1 = sudriter_cert::wide::rank(flat1_buf.iter().map(|&v| u128::from(v)));
+                    if f1 > best_d {
+                        best_d = f1;
+                        best_cut = Some(Cut::Block {
+                            p: 1,
+                            q: 2,
+                            phi: vec![h1 as u32, h2 as u32],
+                        });
+                    }
+                }
+                if can_flat2 {
+                    let f2 = rank(
+                        contr_mats[h1]
+                            .iter()
+                            .copied()
+                            .chain(contr_mats[h2].iter().copied()),
+                    );
+                    if f2 > best_d {
+                        best_d = f2;
+                        best_cut = Some(Cut::Block {
+                            p: 2,
+                            q: 1,
+                            phi: vec![h1 as u32, h2 as u32],
+                        });
+                    }
+                }
+
+                for (u0, u1) in [(h1, h2), (h2, h1), (h3, h1)] {
+                    if contr_rks[u0] == 0 {
+                        continue;
+                    }
+                    if let Some((d, l, r)) = eval_pencil_anchor(&contr_mats[u0], &contr_mats[u1])
+                        && d > best_d
+                    {
+                        best_d = d;
+                        best_cut = Some(Cut::Pencil {
+                            u0: u0 as u32,
+                            u1: u1 as u32,
+                            l,
+                            r,
+                        });
+                    }
+                }
+
+                if 2 * best_d > sum_r
+                    && let Some(cut) = best_cut
+                {
+                    let load: Vec<u8> = (1..n_vecs)
+                        .map(|x| {
+                            u8::from(
+                                parity(h1 as u32, x as u32) != 0
+                                    || parity(h2 as u32, x as u32) != 0,
+                            )
+                        })
+                        .collect();
+                    push_dedup(&mut candidates, &mut seen, best_d, load, cut);
+                }
             }
         }
     }
@@ -572,12 +587,18 @@ pub(crate) fn collect_candidates(ot: &TensorF2, stop: &dyn Fn() -> bool) -> Opti
     Some(candidates)
 }
 
-fn solve_axis(t: &TensorF2, axis: usize, stop: &dyn Fn() -> bool) -> Option<(usize, Box<Witness>)> {
+fn solve_axis(
+    t: &TensorF2,
+    axis: usize,
+    skip_pencils: bool,
+    max_iters: usize,
+    stop: &dyn Fn() -> bool,
+) -> Option<(usize, Box<Witness>)> {
     let ot = oriented(t, axis);
     let a = ot.dims[0];
     let n_vars = (1usize << a) - 1;
-    let candidates = collect_candidates(&ot, stop)?;
-    let (lp_val, y) = solve_dual_lp(&candidates, n_vars, stop)?;
+    let candidates = collect_candidates_filtered(&ot, skip_pencils, stop)?;
+    let (lp_val, y) = solve_dual_lp(&candidates, n_vars, max_iters, stop)?;
     let (lb, witness) = round_dual_to_witness(&candidates, n_vars, lp_val, &y)?;
     let step = Step::PencilDual(axis as u8, witness.clone());
     sudriter_cert::verify(t, lb - 1, &step).ok()?;
@@ -591,14 +612,31 @@ pub fn lower_bound_until(
     stop_gt: Option<usize>,
     b: &Budget,
 ) -> Option<(usize, u8, Box<Witness>)> {
+    let capped;
+    let budget = if b.frontier {
+        let mut s = b.clone();
+        s.until = s.until.min(Instant::now() + MAX_FRONTIER_WALL);
+        capped = s;
+        &capped
+    } else {
+        b
+    };
+    let max_iters = if budget.frontier {
+        MAX_FRONTIER_SIMPLEX_ITERS
+    } else {
+        MAX_SIMPLEX_ITERS
+    };
     let mut axes = [0usize, 1, 2];
     axes.sort_by_key(|&a| t.dims[a]);
     let mut best: Option<(usize, u8, Box<Witness>)> = None;
     for a in axes {
-        if !(2..=MAX_SEARCH_DIM).contains(&t.dims[a]) || b.expired() {
+        if !(2..=MAX_SEARCH_DIM).contains(&t.dims[a]) || budget.expired() {
             continue;
         }
-        if let Some((lb, w)) = solve_axis(t, a, &|| b.expired()) {
+        // On frontier descendants, skip expensive 2-slice pencil scans at a == 6
+        // (up to 651 pencils) while keeping contractions, grids, Koszul, and a <= 5 pencils.
+        let skip_pencils = budget.frontier && t.dims[a] == MAX_SEARCH_DIM;
+        if let Some((lb, w)) = solve_axis(t, a, skip_pencils, max_iters, &|| budget.expired()) {
             if stop_gt.is_some_and(|cap| lb > cap) {
                 return Some((lb, a as u8, w));
             }
