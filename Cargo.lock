@@ -642,6 +642,7 @@ dependencies = [
  "cudarc",
  "rayon",
  "serde",
+ "sha2",
  "sudriter-cert",
  "sudriter-core",
 ]

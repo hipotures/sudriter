@@ -449,8 +449,8 @@ impl Live {
     // A separate measurement leaves heartbeat rate baselines and rule
     // timelines intact even when the requested interval is below five seconds.
     pub fn publish_profile(&self) -> Result<()> {
-        if let Some(v) = &self.view
-            && let Some(row) = self.profile_row(self.started.elapsed().as_secs_f64())
+        if let Some(row) = self.profile_row(self.started.elapsed().as_secs_f64())
+            && let Some(v) = &self.view
         {
             v.sample("running", json!({"analysis_profile":[row]}))?;
         }
@@ -458,7 +458,12 @@ impl Live {
     }
 
     pub fn publish(&mut self, status: &str, event: &str) -> Result<()> {
-        let Some(v) = &self.view else { return Ok(()) };
+        let Some(v) = &self.view else {
+            if !self.profile_started && let Some(guide) = &self.activity.analysis {
+                self.profile_started = guide.profile().is_some();
+            }
+            return Ok(());
+        };
         let c = &self.stats;
         let a = &self.activity;
         // These counters describe one target, including work restored for it.

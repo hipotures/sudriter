@@ -131,6 +131,48 @@ rank first. The final JSON exposes the counts and sample sizes under
 `analysis.profile`. Counts can rise or fall and give no completion percentage
 or time estimate.
 
+For SS4 the contraction ranks are fixed. A nonzero factor on an axis of
+dimension d activates exactly 2^(d-1) masks, by pairing each mask with one
+whose dot product differs by one. Thus removing one term from the verified
+length reduces total excess by 512 + 512 + 32,768 = 33,792 across all three
+axes. A fixed-length rewrite redistributes excess. The number of masks
+in any individual bucket can increase or decrease in either case.
+
+### Search dynamics
+
+The four charts in **Search dynamics** refresh with the tensor profile.
+Counters start fresh on each invocation, including a resume. The last
+profile is also in the exported snapshot and checkpoint.
+
+* **Verified decompositions this run** counts the initial model, shortenings
+  and verified CUDA samples at the best length. The 128-bit fingerprints
+  ignore term order and preserve multiplicity. Symmetry-related models may
+  count separately. After 262,144 distinct fingerprints, an unseen model
+  makes the distinct count and novelty rates unavailable to bound memory.
+* **New and repeated verified models** reports discoveries per minute and
+  the percentage of observations already seen, both over the last interval.
+  Samples can include the saved best of a walk and come from different
+  walks. A high percentage alone cannot establish a cycle.
+* **Masks with changed active counts** compares each mask with the first
+  and previous profiles. It can detect changes even if the bucket totals
+  stay constant. Only masks present in both profiles enter the comparison.
+* **Returns within the same CUDA walk** compares the current terms after
+  each full or local CUDA batch, including paired launches. It samples 32
+  fixed warps from the first cohort across the four policies of the narrow
+  CUDA backend. Each warp has its own eight-endpoint history, cleared on
+  population replacement. The comparison ignores term order. An immediate
+  repeat counts as **Same endpoint**. A change back to a recent endpoint
+  counts as a return. A-B-A and A-B-A-B-A are nested subsets of returns.
+  Each percentage uses all comparisons during the interval. With no
+  comparisons the percentages are null. The exported `walk_*` counts are
+  cumulative for the run.
+
+These observations do not alter move selection or proof rules. Endpoint
+sampling incurs an extra device read per tracked batch. It misses moves
+inside the batch, including some returns. A walk can intentionally reload
+its best model after a stall. A repeated decomposition alone does not
+establish a repeated random state or an endless loop.
+
 ## Sessions and continuation
 
 Set `VISUALIS_SPOOL` once per shell to publish to the local Visualis source.

@@ -10,6 +10,7 @@ cuda = ["dep:cudarc"]
 
 [dependencies]
 serde.workspace = true
+sha2.workspace = true
 crossbeam-queue = "0.3"
 anyhow.workspace = true
 cudarc = { version = "0.19.3", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-12000", "dynamic-loading"] }

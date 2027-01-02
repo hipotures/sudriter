@@ -23,7 +23,9 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
     let dimensions = fields
         .split_ascii_whitespace()
         .map(|name| {
+            let percent = name.ends_with("_pct");
             let ty = match name {
+                _ if percent || name == "new_per_min" => "number",
                 "time" => "time",
                 "shape" | "basis" | "phase" | "gpu" | "check" | "event" | "kind" | "rule"
                 | "verdict" | "stage" | "residual_rank" | "engine" | "flips" | "total_flips"
@@ -163,7 +165,10 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                     | "verify_ms"
                     | "solve_ms"
                     | "depth_limit"
-            ) {
+                    | "changed_masks"
+                    | "unique_structures"
+                    | "new_per_min"
+            ) || percent {
                 d["nullable"] = json!(true)
             }
             let unit = match name {
@@ -171,6 +176,8 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 "solve_ms" | "verify_ms" | "time_ms" => "ms",
                 "raw" | "zstd" => "kB",
                 "share" | "lean" => "%",
+                _ if percent => "%",
+                "new_per_min" => "/min",
                 "yield_sec" => "cuts/s",
                 "flip_rate" => "flips/s",
                 "cpu" | "cuda" => "M/s",
@@ -325,6 +332,36 @@ pub fn definition(cadence: u64, seconds: u64) -> Value {
     definition_for(cadence, seconds, true)
 }
 
+fn motion_chart(
+    id: &str,
+    title: &str,
+    description: &str,
+    axes: (&str, &str),
+    fields: &[(&str, &str, bool)],
+    denominator: Option<&str>,
+) -> Value {
+    let ys: Vec<_> = fields.iter().map(|x| x.0).collect();
+    let mut widget = chart(id, title, "analysis_profile", "wall", axes.0, axes.1, &ys);
+    widget["description"] = json!(description);
+    let opt = &mut widget["option"];
+    if axes.1 == "%" {
+        opt["yAxis"][1]["max"] = json!(100);
+    }
+    for (i, &(field, name, visible)) in fields.iter().enumerate() {
+        opt["legend"]["selected"][name] = json!(visible);
+        let line = &mut opt["series"][i];
+        line["name"] = json!(name);
+        line["step"] = json!(if denominator.is_some() { "start" } else { "end" });
+        line["connectNulls"] = json!(false);
+        line["symbolSize"] = json!(4);
+        line["encode"]["tooltip"] = match denominator {
+            Some(n) if i == 0 => json!(["wall", n, field]),
+            _ => json!(["wall", field]),
+        };
+    }
+    widget
+}
+
 pub fn add_analysis_panel(def: &mut Value, seconds: u64) {
     def["datasets"].as_array_mut().unwrap().push(dataset(
         "analysis",
@@ -339,7 +376,9 @@ pub fn add_analysis_panel(def: &mut Value, seconds: u64) {
     def["datasets"].as_array_mut().unwrap().push(dataset(
         "analysis_profile",
         "append",
-        "wall sample_terms plateau_s profiled tight one_extra two_extra tight_a tight_b tight_c minimum_masks minimum_tight minimum_one_extra",
+        "wall sample_terms plateau_s profiled tight one_extra two_extra tight_a tight_b tight_c minimum_masks minimum_tight minimum_one_extra \
+         observations unique_structures new_per_min revisit_pct distance_from_start changed_masks \
+         walk_comparisons walk_unchanged walk_returns walk_aba walk_ababa interval_comparisons interval_observations same_pct return_pct aba_pct ababa_pct",
     ));
     let lines = [
         ("tight", "Zero excess", true),
@@ -381,9 +420,41 @@ pub fn add_analysis_panel(def: &mut Value, seconds: u64) {
         json!({"id":"plateau","kind":"kpi","title":"Seconds at best length this run",
             "datasets":["analysis_profile"],"field":"plateau_s","reduce":"last"}),
     ]);
-    def["layout"][1]["panels"].as_array_mut().unwrap().push(json!({
-        "title":"Tensor analysis","columns":2,"widgets":["analysis","plateau","activation_counts"]
-    }));
+    def["widgets"].as_array_mut().unwrap().extend([
+        motion_chart(
+            "structure_count", "Verified decompositions this run",
+            "Initial model, improvements and verified CUDA samples at the best length. Reordering terms counts as the same decomposition.",
+            ("Models", ""),
+            &[("unique_structures", "Unique models", true), ("observations", "All samples", false)],
+            None,
+        ),
+        motion_chart(
+            "structure_novelty", "New and repeated verified models",
+            "Each interval compares candidates across all sampled walks. Several walks can report the same best model.",
+            ("New/min", "%"),
+            &[("new_per_min", "New models/min", true), ("revisit_pct", "Seen before", true)],
+            Some("interval_observations"),
+        ),
+        motion_chart(
+            "structure_distance", "Masks with changed active counts",
+            "Each point compares the latest verified model with the first or previous profile of this run. Only masks common to both profiles count.",
+            ("Masks", ""),
+            &[("distance_from_start", "Since start", true), ("changed_masks", "Since previous profile", true)],
+            None,
+        ),
+        motion_chart(
+            "walk_returns", "Returns within the same CUDA walk",
+            "32 warps per full or local population. A return revisits a different batch endpoint among the last eight in that walk. A-B-A includes A-B-A-B-A. Replacing a walk clears its history.",
+            ("%", ""),
+            &[("return_pct", "Return within 8", true), ("same_pct", "Same endpoint", true),
+              ("aba_pct", "A-B-A", true), ("ababa_pct", "A-B-A-B-A", true)],
+            Some("interval_comparisons"),
+        ),
+    ]);
+    def["layout"][1]["panels"].as_array_mut().unwrap().extend([
+        json!({"title":"Tensor analysis","columns":2,"widgets":["analysis","plateau","activation_counts"]}),
+        json!({"title":"Search dynamics","columns":2,"widgets":["structure_count","structure_novelty","structure_distance","walk_returns"]}),
+    ]);
 }
 
 pub fn add_revalidation_panel(def: &mut Value) {

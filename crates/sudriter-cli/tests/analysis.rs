@@ -210,12 +210,25 @@ fn profiles_have_a_separate_clock_and_toggleable_series() {
         }
         assert_eq!(selected["Zero excess"], true);
         assert_eq!(selected["Two extra"], false);
+        let dynamics = def["widgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == "walk_returns")
+            .unwrap();
+        assert_eq!(dynamics["option"]["series"].as_array().unwrap().len(), 4);
         let mut samples = 0;
         for entry in fs::read_dir(base.join("pending")).unwrap() {
             let item = read(entry.unwrap().path());
             if let Some(rows) = item["datasets"]["analysis_profile"].as_array() {
                 for row in rows {
                     assert_eq!(row["profiled"], 67581);
+                    assert_eq!(row["unique_structures"], 1);
+                    assert_eq!(row["observations"], 1);
+                    assert_eq!(row["walk_comparisons"], 0);
+                    assert_eq!(row["distance_from_start"], 0);
+                    assert!(row["return_pct"].is_null());
+                    assert!(row["revisit_pct"].is_null());
                     assert_eq!(row["minimum_masks"], 256);
                     let total: u64 = ["tight_a", "tight_b", "tight_c"]
                         .map(|k| row[k].as_u64().unwrap())

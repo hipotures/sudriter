@@ -342,7 +342,7 @@ impl Export {
     pub fn finish(&self, dir: &Path, id: &str, verdict: &Value, guide: &Guide) -> Value {
         let mut summary = json!(guide.stats());
         summary["interval_s"] = json!(self.interval_s);
-        summary["profile"] = json!(guide.profile());
+        summary["profile"] = json!(guide.finish_profile());
         let folder = dir.join("analysis");
         let path = folder.join(format!("{id}.json"));
         // Export failures must not discard a resumable frontier or a proof.

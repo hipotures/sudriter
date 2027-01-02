@@ -1,9 +1,15 @@
 //! Optional constructive hints. No proof rule reads this data.
+mod motion;
 use crate::rng::Rng;
 use anyhow::{Result, ensure};
+#[cfg(feature = "cuda")]
+pub(crate) use motion::WalkCounts;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::{sync::Mutex, time::Instant};
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Instant,
+};
 use sudriter_core::wide;
 
 pub struct Guide {
@@ -13,7 +19,9 @@ pub struct Guide {
     axes: [Vec<(u128, u8)>; 3],
     low: [usize; 3],
     families: [Vec<Vec<u128>>; 3],
-    latest: Mutex<Option<Sample>>,
+    latest: Mutex<motion::Tracker>,
+    baseline: Mutex<motion::Baseline>,
+    terminal: OnceLock<Option<Profile>>,
     cpu_residuals: AtomicU64,
     cuda_windows: AtomicU64,
     sat_windows: AtomicU64,
@@ -33,7 +41,7 @@ struct Sample {
     since: Instant,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Profile {
     sample_terms: usize,
     plateau_s: f64,
@@ -47,6 +55,23 @@ pub struct Profile {
     minimum_masks: usize,
     minimum_tight: usize,
     minimum_one_extra: usize,
+    observations: u64,
+    unique_structures: Option<usize>,
+    new_per_min: Option<f64>,
+    revisit_pct: Option<f64>,
+    distance_from_start: usize,
+    changed_masks: Option<usize>,
+    walk_comparisons: u64,
+    walk_unchanged: u64,
+    walk_returns: u64,
+    walk_aba: u64,
+    walk_ababa: u64,
+    interval_comparisons: u64,
+    interval_observations: u64,
+    same_pct: Option<f64>,
+    return_pct: Option<f64>,
+    aba_pct: Option<f64>,
+    ababa_pct: Option<f64>,
 }
 
 impl Guide {
@@ -83,6 +108,8 @@ impl Guide {
             axes,
             families,
             latest: Mutex::default(),
+            baseline: Mutex::default(),
+            terminal: OnceLock::new(),
             cpu_residuals: AtomicU64::new(0),
             cuda_windows: AtomicU64::new(0),
             sat_windows: AtomicU64::new(0),
@@ -101,13 +128,29 @@ impl Guide {
     /// Sample verified decompositions of the original tensor only. Keeping
     /// the latest tie lets the dashboard show motion at constant rank.
     pub fn observe<W: Copy + Into<u128>>(&self, terms: &[[W; 3]]) {
+        self.record(terms, false);
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn observe_cuda(&self, terms: &[crate::Term]) {
+        self.record(terms, true);
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn add_walks(&self, batch: WalkCounts) {
+        self.latest.lock().unwrap().add_walks(batch);
+    }
+
+    fn record<W: Copy + Into<u128>>(&self, terms: &[[W; 3]], include_ties: bool) {
         let mut current = self.latest.lock().unwrap();
-        let since = match current.as_ref() {
+        let since = match current.sample.as_ref() {
             Some(s) if s.terms.len() < terms.len() => return,
+            // Re-publishing the seed at each boundary is not a GPU visit.
+            Some(s) if s.terms.len() == terms.len() && !include_ties => return,
             Some(s) if s.terms.len() == terms.len() => s.since,
             _ => Instant::now(),
         };
-        *current = Some(Sample {
+        current.record(Sample {
             terms: terms.iter().map(|w| w.map(Into::into)).collect(),
             since,
         });
@@ -118,6 +161,7 @@ impl Guide {
         self.latest
             .lock()
             .unwrap()
+            .sample
             .as_ref()
             .map(|s| s.terms.clone())
     }
@@ -125,7 +169,12 @@ impl Guide {
     /// Recompute only at reporting time, outside the sample lock. Bound the
     /// cost for wide inputs and expose the actual sample sizes.
     pub fn profile(&self) -> Option<Profile> {
-        let sample = self.latest.lock().unwrap().clone()?;
+        if let Some(p) = self.terminal.get() {
+            return p.clone();
+        }
+        let (sample, counts) = self.latest.lock().unwrap().snapshot()?;
+        let now = Instant::now();
+        let mut activations = motion::Activations::default();
         let mut p = Profile {
             sample_terms: sample.terms.len(),
             plateau_s: sample.since.elapsed().as_secs_f64(),
@@ -140,6 +189,7 @@ impl Guide {
                     .iter()
                     .filter(|&&x| (x & h).count_ones() & 1 != 0)
                     .count();
+                activations[axis].push(active as u32);
                 let tight = usize::from(active == usize::from(rank));
                 let one = usize::from(active == usize::from(rank) + 1);
                 p.profiled += 1;
@@ -155,7 +205,16 @@ impl Guide {
             }
         }
         [p.tight_a, p.tight_b, p.tight_c] = per_axis;
+        self.baseline
+            .lock()
+            .unwrap()
+            .update(&mut p, now, counts, activations);
         Some(p)
+    }
+
+    // The manifest and the final Visualis measurement share one interval.
+    pub fn finish_profile(&self) -> &Option<Profile> {
+        self.terminal.get_or_init(|| self.profile())
     }
 
     /// Pick one active neighbourhood with excess terms. The contraction
@@ -253,6 +312,56 @@ impl Guide {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn novelty_ignores_term_order_but_compares_masks_individually() {
+        let t = wide::Tensor {
+            dims: [2, 1, 1],
+            bits: vec![1, 1],
+        };
+        let g = Guide::new(
+            &t,
+            t.terms(),
+            [vec![(1, 1), (2, 1)], vec![], vec![]],
+            Default::default(),
+        )
+        .unwrap();
+        // Both models have one tight mask, on opposite coordinates.
+        let a: Vec<wide::Term> = vec![[1, 1, 1], [2, 1, 1], [2, 1, 1], [2, 1, 1]];
+        let b: Vec<wide::Term> = vec![[2, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1]];
+        assert!(t.verified(&a) && t.verified(&b));
+        g.observe(&a);
+        g.observe(&a);
+        let p = g.profile().unwrap();
+        assert_eq!(
+            (
+                p.observations,
+                p.unique_structures,
+                p.tight,
+                p.changed_masks
+            ),
+            (1, Some(1), 1, None)
+        );
+        g.record(&[a[2], a[1], a[0], a[3]], true);
+        g.record(&b, true);
+        let p = g.profile().unwrap();
+        assert_eq!(
+            (p.observations, p.unique_structures, p.tight),
+            (3, Some(2), 1)
+        );
+        assert_eq!(
+            (p.distance_from_start, p.changed_masks, p.revisit_pct),
+            (2, Some(2), Some(50.))
+        );
+        g.record(&a, true);
+        let p = g.finish_profile().as_ref().unwrap();
+        assert_eq!(
+            (p.distance_from_start, p.changed_masks, p.revisit_pct),
+            (0, Some(2), Some(100.))
+        );
+        assert_eq!(g.profile().unwrap().changed_masks, Some(2));
+        assert_eq!(p.return_pct, None);
+    }
 
     #[test]
     fn guided_selection_uses_shared_activations_and_retains_random_exploration() {

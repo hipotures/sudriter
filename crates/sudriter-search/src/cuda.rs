@@ -21,6 +21,7 @@ use std::{
 use sudriter_core::Term;
 mod large;
 mod persistence;
+mod recurrence;
 mod sym;
 mod verify;
 
@@ -108,6 +109,7 @@ fn unpack(row: &[u32], length: usize) -> Result<Vec<Term>> {
 }
 
 struct Population {
+    trails: recurrence::Trails,
     current: CudaSlice<u32>,
     best: CudaSlice<u32>,
     state: CudaSlice<u32>,
@@ -181,6 +183,7 @@ impl Population {
         let state = stream.clone_htod(&records)?;
         let history = persistence::allocate(stream, warps)?;
         Ok(Self {
+            trails: Default::default(),
             current,
             best,
             state,
@@ -207,6 +210,7 @@ impl Population {
                 && starts.iter().all(|v| v.len() <= self.width),
             "incompatible CUDA restart"
         );
+        self.trails.reset(range.clone());
         persistence::reset(stream, &mut self.history, range.clone())?;
         let words = range.start * self.width * 3..range.end * self.width * 3;
         let state = range.start * RECORD..range.end * RECORD;
@@ -1091,6 +1095,9 @@ impl Cuda {
             if req.budget.stop.load(Acquire) {
                 break;
             }
+            if full && let Some(guide) = &req.activity.analysis {
+                pop.trace_endpoints(&stream, guide)?;
+            }
             let records = pop.records.as_chunks::<RECORD>().0;
             let (index, row) = records
                 .iter()
@@ -1143,7 +1150,7 @@ impl Cuda {
                     if let Some(guide) = &req.activity.analysis
                         && v.len() == best.len()
                     {
-                        guide.observe(&v);
+                        guide.observe_cuda(&v);
                     }
                     if anchors.insert(v.clone()) && active {
                         bridge.submit(kind, v);
@@ -1276,6 +1283,7 @@ mod tests {
             let state = stream.clone_htod(&records)?;
             let history = persistence::allocate(&stream, warps)?;
             let mut pop = Population {
+                trails: Default::default(),
                 current,
                 best,
                 state,
