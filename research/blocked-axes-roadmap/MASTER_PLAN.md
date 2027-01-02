@@ -169,5 +169,43 @@ Design 2 concrete, GPU-friendly move families (low register footprint, O(1) warp
   - `lean/Sudriter/{OrbitTransport,PencilDual,SubspaceConflict}{,Bridge}.lean` — pełne dowody Lean 4 (0 `sorry`)
 - **Artefakty z dzisiejszej sesji (`/home/user/.gemini/antigravity-cli/brain/2eae3872-fa0f-4e23-8067-a0501946ba8c/scratch/`):**
   - `math/PROPOSAL.md` + `math/final_benchmark_suite.py` — pełna analiza matematyczna i prototypy Python
-  - `arch/design.md`, `arch/phase2a3_orbit_dag.md`, `arch/phase2b2_subspace_conflict.md` — specyfikacje architektury i `BranchKey::Subspace`
-  - `bench/FINAL_2B.md`, `bench/bench_harness.py`, `bench/baseline_8t.json` — powtarzalny harness i kompletne benchmarki porównawcze
+  - `arch/design.md`, `arch/phase2a3_orbit_dag.md`, `arch/phase2b2_subspace_conflict.md`, `arch/round3_blueprint.md` — specyfikacje architektury, `BranchKey::Subspace` i blueprint Rundy 3
+  - `bench/FINAL_2B.md`, `bench/ROUND2_FINAL.md`, `bench/bench_harness.py`, `bench/baseline_8t.json` — powtarzalny harness i kompletne benchmarki porównawcze
+
+---
+
+## 6. Aktualizacja po zakończeniu Rundy 2 (`origin/main` = `6b99e5f`, 2027-01-02 05:35Z)
+
+### Co zostało w pełni wdrożone i zweryfikowane w Rundzie 1–2 (`6b9deee..6b99e5f`)
+- **Wszystkie 6 nowych uniwersalnych opkodów SDT v2 (35–40)** — **100% Rust + 100% Lean 4 (0 `sorry`, 4 018 zadań `lake build`, wyłącznie standardowe aksjomaty) + 385/385 testów Rust + binarka CUDA**:
+  - Opkod 35: `PencilDual` (pęki 2-warstwowe + blokowy Koszul)
+  - Opkod 36: `SubspaceConflict` + `BranchKey::Subspace` w wielopoziomowym frontier DAG
+  - Opkod 37: `SimultaneousLifts` (Finite Support Lemma nad $K = \mathbb{F}_{2^d}$ + dwa rangi jednoczesnych podniesień)
+  - Opkod 38: `HyperedgeConflict` (ogólne hiperkrawędzie $u_S \ge 1$ + `OrbitSymmetry` + certyfikowane cięcia Chvátala–Gomory'ego)
+  - Opkod 39: `OutputTransfer` (Rule B + C1–C4: transfery testów wyjściowych, sprzężone podstawienia, 16-prostokątne ograniczenie Hamminga)
+  - Opkod 40: `SkewAugmentation` (uniwersalne skośne rozszerzenia dla $k \in \{2, 3\}$ nad $K = \mathbb{F}_{2^d}$)
+  - `6b99e5f`: naprawiony bug zakończenia `rank` / `solve --resume` (natychmiastowe `EXACT` / `UNSAT` z emisją `--cert`, gdy `probe_lower` lub `lower_cert` zamknie próg).
+- **Zweryfikowane wyniki końcowe Rundy 2 (`target/release/sudriter` `6b99e5f`, 9/9 `sudriter verify` PASS):**
+  - `MM 2×2×5 = 18`, `MM 2×2×6 = 21`, `MM 2×2×7 = 25` — **EXACT** w `0,67–0,74 ms` (`256–265 B` zstd)
+  - `MM 2×3×4 = 20` — **EXACT** w `8,80 ms` (`150 B` zstd; `rank` z GPU: `1,012 s`)
+  - `MM 2×3×5 = 25` — **EXACT** w `9,26 ms` (`154 B` zstd; `rank` z GPU: `1,012 s`)
+  - `MM 2×3×6 = 30` — **EXACT** w `8,31 ms` (`196 B` zstd; `rank` z GPU: `1,014 s`)
+  - `MM 2×4×4 ≥ 25` — `3,05 ms` (`172 B` zstd)
+  - `MM 3×3×3 ≥ 21` — `4,46 s` (`314 B` zstd; po przestawieniu kolejności przed `OrbitTransport` cel `~0,15 s`)
+  - `SS4 ≥ 27` — `1,24 s` (`92 B` zstd); czysto kodowy Terwilliger SDP na `cap=27` wykazany jako NO-GO przez jawny kod `[27,16,5]` (`split27.json`).
+
+### Plan na Rundę 3 (podział 50% / 50% — nocny bieg autonomiczny + cron co 10 min)
+1. **50% Górne ograniczenia GPU + `nodus` (ucieczka z zamkniętych składowych flip-graphu):**
+   - **Krytyczny fix `crates/sudriter-search/device/walk.rs:212` (`Walk::reshuffle`):** dodanie mieszania lane'ów **między slotami** (dotąd 50% krawędzi w `walk64` i 75% w `walk128` było permanentnie niewidoczne dla `SS4`, `MM 3×3×5`, `MM 3×4×4`, `MM 4×4×4`!).
+   - Sprzężone sąsiedztwa BFS w `local_population`, dywersyfikacja `Anchors` ($\ge 4$), perturbacje sprzężone z `Aut(T)`, włączenie `lns/lahc` w CPU walkerze.
+   - Następnie: asynchroniczny **SAT-LNS polisher w `../nodus`** na podschematach 7–12 składników do przeskakiwania między zamkniętymi składowymi flip-graphu.
+2. **50% Dolny silnik DAG dla średnich/dużych tensorów + unifikacja reguł nad $\mathbb{F}_{2^d}$:**
+   - Usunięcie 3 największych wąskich gardeł zmierzonych w `ROUND2_FINAL.md`: (a) `Lift` spalający 93% CPU na `MM 3×3×4`, (b) `PencilDual` spalający 39 s na `MM 3×3×3 cap=21` (`2 ms` cap + pomijanie 2-plastrów przy `a == 6`), (c) kolejność `OutputTransfer` przed `OrbitTransport` + wpięcie w `probe_root_lower` (`rank MM 3×3×3` od razu `≥ 21`).
+   - Wpięcie szybkich, ostro bramkowanych (`<5 µs` pre-check, `1–2 ms` cap, `DescendantGate`) wywołań `SkewAugmentation` (Op 40) i `SimultaneousLifts` (Op 37) w **potomkach DAG-u** (`b.frontier`).
+   - Unifikacja algebry nad $\mathbb{F}_{2^d}$ (wyższe rzędy $k$, wielomodalne podniesienia, szukanie praw parametrycznych dla rodzin tensorów).
+   - Ewentualny SDT Opkod 41: `../nodus` strukturalny CNF/LRAT dla hiperkrawędzi i profili z `G7`.
+
+### Plan na Rundę 4 (≥50% zupełnie nowa matematyka — „Finite $\mathbb{F}_2$ Tensor Geometry”)
+- Badanie **Euclidean / Arithmetic Tensor Geometry** (`openai/math`, koniec 2026) i **Metric Diversity Theory** (Bryant–Tupper, Eto) pod kątem stworzenia **nie-asymptotycznego ($N = 1$), dyskretnego / skwantowanego nad $\mathbb{F}_2$ odpowiednika geometrii tensorowej** (wykraczającego ponad sufit asymptotyczny $n^\omega$ dzięki równaniom Frobeniusa $x^2 = x$, dyskretnej metryce Hamminga i geometrii incydencji sprzężonej z czynnikami rangi 1).
+- Twardy filtr Go/No-Go dla każdego pomysłu: 100% uniwersalność, 0 fałszywych UNSAT na losowych tensorach, realna przewaga nad obecnym zestawem opkodów 1–40, i formalizacja w Lean 4 dla zwycięzców.
+- **Tryb nocny:** ustawiony 10-minutowy watchdog cron wybudzający koordynatora; swarm pracuje autonomicznie do wyczerpania puli tokenów (wznowienie przez użytkownika ok. 10:00 komendą „kontynuuj”).
