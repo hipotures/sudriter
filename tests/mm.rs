@@ -103,6 +103,10 @@ fn damage(t: &TensorF2, r: usize, bytes: &[u8]) {
             assert!(verify_bytes(t, r + 1, bytes).is_err());
             w.a_polys[0][0] = 0;
         }
+        Step::CoupledConductors(w) => {
+            assert!(verify_bytes(t, r + 1, bytes).is_err());
+            w.a_masks[0] = 0;
+        }
         Step::AnisotropicKrawtchouk(_, w) => {
             assert!(verify_bytes(t, r + 1, bytes).is_err());
             match w.as_mut() {

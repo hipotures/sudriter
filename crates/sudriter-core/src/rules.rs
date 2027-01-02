@@ -98,6 +98,8 @@ pub mod moving_skew;
 pub mod moving_products;
 #[path = "rules/anisotropic_krawtchouk.rs"]
 pub mod anisotropic_krawtchouk;
+#[path = "rules/coupled_conductors.rs"]
+pub mod coupled_conductors;
 
 // Ordered in three cost tiers while keeping RuleId discriminants 0..37 and
 // rule_slots untouched for checkpoint compatibility:
@@ -128,7 +130,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 38] = [
+const ROOTS: [&dyn Rule; 39] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -165,6 +167,7 @@ const ROOTS: [&dyn Rule; 38] = [
     &restricted_rq::RestrictedRQ,
     &shared_products::SharedProducts,
     &output_transfer::OutputTransfer,
+    &coupled_conductors::CoupledConductors,
     &orbit_transport::OrbitTransport,
     &subspace_conflict::SubspaceConflict,
     &hyperedge_conflict::HyperedgeConflict,
@@ -217,7 +220,8 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::OrbitTransport
         | RuleId::SubspaceConflict
         | RuleId::HyperedgeConflict
-        | RuleId::OutputTransfer => RuleTier::One,
+        | RuleId::OutputTransfer
+        | RuleId::CoupledConductors => RuleTier::One,
         RuleId::MixedGrid => RuleTier::Two,
         _ => RuleTier::One,
     }
@@ -277,6 +281,9 @@ fn root_slice(id: RuleId, b: &Budget) -> Budget {
         }
         RuleTier::One if id == RuleId::OutputTransfer => {
             (remaining / 2).min(Duration::from_secs(2))
+        }
+        RuleTier::One if id == RuleId::CoupledConductors => {
+            (remaining / 4).min(Duration::from_millis(400))
         }
         RuleTier::One | RuleTier::Two => (remaining / 6).min(Duration::from_millis(500)),
     };
@@ -586,6 +593,28 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
         best = Some((lb, step));
         if best_lower > high {
             return best;
+        }
+    }
+
+    // 1h. Certified CoupledConductors (SDT v2 opcode 44, budgeted <= 400ms).
+    let cc_rem = b.until.saturating_duration_since(Instant::now());
+    let cc_slice = (cc_rem / 4).min(Duration::from_millis(400));
+    if best_lower <= high && !cc_slice.is_zero() {
+        let mut ccb = b.clone();
+        ccb.frontier = false;
+        ccb.skip_rules = 0;
+        ccb.stats = Arc::default();
+        ccb.until = ccb.until.min(Instant::now() + cc_slice);
+        if let Some((lb, step)) = coupled_conductors::probe_lower(t, best_lower, &ccb)
+            && lb > best_lower
+            && lb <= high + 1
+            && sudriter_cert::verify(t, lb - 1, &step).is_ok()
+        {
+            best_lower = lb;
+            best = Some((lb, step));
+            if best_lower > high {
+                return best;
+            }
         }
     }
 

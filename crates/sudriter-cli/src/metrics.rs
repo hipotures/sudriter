@@ -99,6 +99,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         RuleId::AnisotropicKrawtchouk => format!(
             "No eligible anisotropic-krawtchouk axis (dim 2…12, target 1…128) among {a}, {b}, {c} at target {cap}"
         ),
+        RuleId::CoupledConductors => format!(
+            "No eligible coupled-conductors orientation (P in 2…7, n in 3…6, t in 2…10) among {a}, {b}, {c} at target {cap}"
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

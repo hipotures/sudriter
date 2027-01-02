@@ -211,6 +211,14 @@ impl<W: Write> Output<W> {
                 self.put(&[43, *a])?;
                 self.list(&w.pack()?)?;
             }
+            Step::CoupledConductors(w) => {
+                let pidx = crate::output_transfer::perm_index(w.perm)?;
+                self.put(&[44, pidx])?;
+                self.list(&w.pack_meta()?)?;
+                for child in &w.children {
+                    self.node(child, d + 1)?;
+                }
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -611,6 +619,32 @@ impl<'a> Input<'a> {
                     a,
                     crate::anisotropic_krawtchouk::Witness::unpack(self.take(len as usize)?)?,
                 )
+            }
+            44 => {
+                let pidx = self.byte()?;
+                let perm = crate::output_transfer::perm_from_index(pidx)?;
+                let len = self.int(crate::coupled_conductors::MAX_BYTES as u32)?;
+                let buf = self.take(len as usize)?;
+                let (meta, num_children) =
+                    crate::coupled_conductors::Witness::unpack_meta(perm, buf)?;
+                ensure!(
+                    num_children <= crate::coupled_conductors::MAX_TOTAL_PROOFS,
+                    "coupled conductors child count exceeds limit"
+                );
+                let mut children = Vec::with_capacity(num_children);
+                for _ in 0..num_children {
+                    children.push(self.node(d + 1)?);
+                }
+                Step::CoupledConductors(Box::new(crate::coupled_conductors::Witness {
+                    perm: meta.perm,
+                    p_blocks: meta.p_blocks,
+                    n: meta.n,
+                    t: meta.t,
+                    a_masks: meta.a_masks,
+                    b_masks: meta.b_masks,
+                    groups: meta.groups,
+                    children,
+                }))
             }
             16 => {
                 let a = self.byte()?;

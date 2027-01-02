@@ -59,6 +59,7 @@ pub enum Step {
     MovingSkew(Box<crate::moving_skew::Witness>),
     MovingProducts(Box<crate::moving_products::Witness>),
     AnisotropicKrawtchouk(u8, Box<crate::anisotropic_krawtchouk::Witness>),
+    CoupledConductors(Box<crate::coupled_conductors::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -70,6 +71,7 @@ impl Step {
             Self::HyperedgeConflict(_, w) => w.reps.iter().map(|r| 1 + r.proof.cells()).sum(),
             Self::OutputTransfer(w) => w.children.iter().map(|c| 1 + c.cells()).sum(),
             Self::MovingProducts(w) => w.children.iter().map(|c| 1 + c.cells()).sum(),
+            Self::CoupledConductors(w) => w.children.iter().map(|c| 1 + c.cells()).sum(),
             Self::Swap(_, p) | Self::Project(_, _, p) => p.cells(),
             Self::Cover(_, _, v) => v.iter().map(|p| 1 + p.cells()).sum(),
             Self::Grid(g) => g.cells.iter().flatten().map(|p| 1 + p.cells()).sum(),
@@ -115,6 +117,7 @@ impl Step {
             Self::MovingSkew(..) => "MovingSkew",
             Self::MovingProducts(..) => "MovingProducts",
             Self::AnisotropicKrawtchouk(..) => "AnisotropicKrawtchouk",
+            Self::CoupledConductors(..) => "CoupledConductors",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -241,6 +244,9 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         }
         Step::AnisotropicKrawtchouk(a, w) => {
             crate::anisotropic_krawtchouk::verify(t, axis(a)?, r, w)?
+        }
+        Step::CoupledConductors(w) => {
+            crate::coupled_conductors::verify(t, r, w, depth, check)?
         }
         Step::Packing(a, k) => {
             let a = axis(a)?;
