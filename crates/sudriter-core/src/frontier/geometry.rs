@@ -233,10 +233,12 @@ pub(super) enum CoverChoice {
     Orbit(OrbitPlan),
 }
 
-fn has_repeated_unit_ranks(t: &TensorF2) -> bool {
+const DESCENDANT_MAX_ORBIT_DIM: usize = 12;
+
+fn has_repeated_unit_ranks(t: &TensorF2, max_dim: usize) -> bool {
     use sudriter_cert::orbit_transport::MAX_AXIS_DIM;
     t.dims.into_iter().enumerate().any(|(a, n)| {
-        if !(4..=MAX_AXIS_DIM).contains(&n) {
+        if !(4..=max_dim).contains(&n) {
             return false;
         }
         let mut seen = [0usize; MAX_AXIS_DIM];
@@ -323,31 +325,49 @@ pub(super) fn choose_cover_or_orbit(
     use std::collections::HashMap;
     use sudriter_cert::orbit_transport::{Action, MAX_AXIS_DIM, MAX_BYTES, MAX_REPS, meta_bytes};
 
+    let max_orbit_dim = if depth == 0 {
+        MAX_AXIS_DIM
+    } else {
+        DESCENDANT_MAX_ORBIT_DIM
+    };
     let (plain_axis, plain_h) = choose_cover(t, cap, excluded, blocked)?;
     let raw_width = 1usize
         .checked_shl((t.dims[plain_axis] - 1) as u32)
         .unwrap_or(usize::MAX);
     let plain = CoverChoice::Plain(plain_axis, plain_h);
-    if raw_width < 8 || b.expired() || !t.dims.iter().any(|&n| (4..=MAX_AXIS_DIM).contains(&n)) {
+    if raw_width < 8 || b.expired() || !t.dims.iter().any(|&n| (4..=max_orbit_dim).contains(&n)) {
         return Some(plain);
     }
 
-    let repeated = has_repeated_unit_ranks(t);
-    if depth > 4 && !repeated {
+    let orbit_limit = if depth == 0 {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_micros(500)
+    };
+    let mut orbit_b = b.clone();
+    orbit_b.until = orbit_b.until.min(Instant::now() + orbit_limit);
+    if orbit_b.expired() {
         return Some(plain);
     }
 
-    let fast_ms = if depth == 0 { 10 } else { 2 };
-    let mut fast_b = b.clone();
-    fast_b.until = fast_b.until.min(Instant::now() + Duration::from_millis(fast_ms));
+    let repeated = has_repeated_unit_ranks(t, max_orbit_dim);
+    if (depth > 4 && !repeated) || orbit_b.expired() {
+        return Some(plain);
+    }
+
+    let fast_limit = if depth == 0 {
+        Duration::from_millis(5)
+    } else {
+        Duration::from_micros(250)
+    };
+    let mut fast_b = orbit_b.clone();
+    fast_b.until = fast_b.until.min(Instant::now() + fast_limit);
     let mut actions = discover_fast_actions(t, &fast_b);
-    if actions.is_empty() && (depth <= 2 || (raw_width >= 64 && repeated)) {
-        let full_ms = if depth == 0 { 20 } else { 3 };
-        let mut full_b = b.clone();
-        full_b.until = full_b.until.min(Instant::now() + Duration::from_millis(full_ms));
-        actions = discover_actions(t, &full_b);
+    if actions.is_empty() && (depth == 0 || (depth <= 2 && raw_width <= 512)) && !orbit_b.expired()
+    {
+        actions = discover_actions(t, &orbit_b);
     }
-    if actions.is_empty() || b.expired() {
+    if actions.is_empty() || orbit_b.expired() {
         return Some(plain);
     }
 
@@ -377,15 +397,18 @@ pub(super) fn choose_cover_or_orbit(
         Vec<(u8, u32)>,
     )> = None;
 
-    for axis in 0..3 {
+    let mut axes = [0usize, 1, 2];
+    axes.sort_by_key(|&a| t.dims[a]);
+    for axis in axes {
         let n = t.dims[axis];
-        if !(3..=MAX_AXIS_DIM).contains(&n) || b.expired() {
+        if !(3..=max_orbit_dim).contains(&n) || orbit_b.expired() {
             continue;
         }
         if !orbits_by_dim.contains_key(&n) {
-            let Some(orbits) = decompose_orbits_marked(t, n, &actions, excluded, blocked, Some(b))
+            let Some(orbits) =
+                decompose_orbits_marked(t, n, &actions, excluded, blocked, Some(&orbit_b))
             else {
-                return Some(plain);
+                break;
             };
             orbits_by_dim.insert(n, orbits);
         }
@@ -409,13 +432,14 @@ pub(super) fn choose_cover_or_orbit(
             .filter(|o| !o.blocked && !o.span_basis[axis].is_empty())
             .count();
         let axis_width = 1usize << (n - 1);
-        if axis_orbits >= axis_width && raw_width <= super::graph::MAX_COVER_CHILDREN {
+        if axis_orbits >= axis_width && (depth >= 1 || raw_width <= super::graph::MAX_COVER_CHILDREN)
+        {
             continue;
         }
         let shape = shape_order(t.dims, axis, if avoid_trivial { cap } else { 0 }, balance);
-        let masks = orbit_candidate_masks(t, axis, orbits, &eff_blocked, b);
+        let masks = orbit_candidate_masks(t, axis, orbits, &eff_blocked, &orbit_b);
         for h in masks {
-            if b.expired() {
+            if orbit_b.expired() {
                 break;
             }
             let mut hit_orbits = Vec::new();
@@ -482,10 +506,16 @@ pub(super) fn choose_cover_or_orbit(
         return Some(plain);
     }
 
-    let accept = raw_width > super::graph::MAX_COVER_CHILDREN
-        || (total_reps < raw_width
+    let accept = if depth == 0 {
+        raw_width > super::graph::MAX_COVER_CHILDREN
+            || (total_reps < raw_width
+                && open_orbits < raw_open
+                && (total_reps * 4 <= raw_width * 3 || raw_width - total_reps >= 4))
+    } else {
+        total_reps <= super::graph::MAX_COVER_CHILDREN
+            && total_reps * 2 <= raw_width
             && open_orbits < raw_open
-            && (total_reps * 4 <= raw_width * 3 || raw_width - total_reps >= 4));
+    };
     if accept {
         Some(CoverChoice::Orbit(OrbitPlan {
             axis,
