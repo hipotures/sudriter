@@ -476,6 +476,84 @@ fn snapshot_v5_v6_preserved_legacy_v6_decodes_and_v7_roundtrips_with_gc() {
 }
 
 #[test]
+fn v7_dropping_v7_nodes_keeps_version_7_for_sealed_format1_closed_blocks() {
+    const A: &str = "cccccccccccccccccccccccccccccccc";
+    const B: &str = "dddddddddddddddddddddddddddddddd";
+    const LIMIT: usize = 1 << 20;
+
+    let t = diag3();
+    let mut s = Scheduler::new(Snapshot::new(t.clone(), 2), LIMIT, None);
+    s.set_phase(0, Phase::Revisit);
+    let e = s.connect(0, 0, 1).unwrap();
+    let leaf_t = s.graph.nodes[e.to].tensor.clone();
+    let leaf_cap = s.graph.nodes[e.to].cap;
+    let proof = Recipe::local(&leaf_t, leaf_cap, &Step::Flat(0)).unwrap();
+    s.settle(e.to, Phase::Refuted(proof));
+    s.set_phase(
+        0,
+        Phase::GenerateSplit(Box::new(SubspaceSplitState {
+            axis: 0,
+            actions: vec![],
+            phi: None,
+            candidates: vec![BranchKey::Subspace {
+                axis: 0,
+                basis: vec![2],
+                delta: 1,
+            }],
+            next: 0,
+        })),
+    );
+    let g = s.into_checkpoint();
+    assert!(g.uses_v7());
+    g.validate(&t, 2, LIMIT).unwrap();
+
+    // First pack writes both Open and sealed Closed blocks with format = 1 (version = 7).
+    let mut pack_a = Vec::new();
+    let manifest_a = g
+        .pack(A, |chunk| {
+            pack_a.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(manifest_a.version, 7);
+
+    // Resume and clear the only v7 node (GenerateSplit -> Waiting), keeping sealed format = 1 leaf.
+    let mut resumed: Snapshot =
+        serde_json::from_slice(&serde_json::to_vec(&manifest_a).unwrap()).unwrap();
+    resumed
+        .unpack(LIMIT, |id, off, n| {
+            assert_eq!(id, A);
+            Ok(pack_a[off as usize..][..n].to_vec())
+        })
+        .unwrap();
+    let old_b = resumed.nodes[0].bytes();
+    resumed.nodes[0].phase = Phase::Waiting;
+    let new_b = resumed.nodes[0].bytes();
+    resumed.metrics.bytes = resumed.metrics.bytes + new_b as u64 - old_b as u64;
+    assert!(!resumed.uses_v7());
+    resumed.validate(&t, 2, LIMIT).unwrap();
+
+    // Second pack carries forward the sealed format = 1 block, so manifest MUST stay version 7.
+    let mut pack_b = Vec::new();
+    let manifest_b = resumed
+        .pack(B, |chunk| {
+            pack_b.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(manifest_b.version, 7);
+
+    let mut back: Snapshot =
+        serde_json::from_slice(&serde_json::to_vec(&manifest_b).unwrap()).unwrap();
+    back.unpack(LIMIT, |id, off, n| {
+        let src = if id == A { &pack_a } else { &pack_b };
+        Ok(src[off as usize..][..n].to_vec())
+    })
+    .unwrap();
+    back.validate(&t, 2, LIMIT).unwrap();
+}
+
+#[test]
 fn feasible_branch_invalidates_dead_mode_b_and_mode_a_plans_preserving_bytes() {
     // Mode B invalidation: on MM 2x2x2 cap=4 with phi=2x2 (F=8, deficit=4):
     //   c0 = span(2,4,8), delta=2 (annihilator E_11 => [1,4,4], rank 2 <= 2 Witness! Covers 6 with u=1)

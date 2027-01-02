@@ -359,9 +359,10 @@ impl Snapshot {
         self.deferred = Default::default();
         self.nodes = Vec::new();
         self.lifts = Default::default();
+        let has_v7_block = writer.index.0.iter().any(|b| b.format == 1);
         // A v4 reader assumes the old charges even when all proofs fit inline.
-        // Preserve v5/v6 when no node uses Subspace branches / GenerateSplit / Recipe::Split.
-        self.version = if uses_v7 {
+        // Keep v7 whenever any node OR any carried-forward sealed block uses format 1.
+        self.version = if uses_v7 || has_v7_block {
             7
         } else if uses_v6 {
             6
