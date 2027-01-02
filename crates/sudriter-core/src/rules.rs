@@ -102,6 +102,8 @@ pub mod anisotropic_krawtchouk;
 pub mod coupled_conductors;
 #[path = "rules/projection_moments.rs"]
 pub mod projection_moments;
+#[path = "rules/orbit_residual.rs"]
+pub mod orbit_residual;
 
 // Ordered in three cost tiers while keeping RuleId discriminants 0..37 and
 // rule_slots untouched for checkpoint compatibility:
@@ -132,7 +134,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 40] = [
+const ROOTS: [&dyn Rule; 41] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -176,6 +178,7 @@ const ROOTS: [&dyn Rule; 40] = [
     &hyperedge_conflict::HyperedgeConflict,
     // Tier 2
     &mixed_grid::MixedGrid,
+    &orbit_residual::OrbitResidual,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,7 +229,7 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::OutputTransfer
         | RuleId::CoupledConductors
         | RuleId::ProjectionMoments => RuleTier::One,
-        RuleId::MixedGrid => RuleTier::Two,
+        RuleId::MixedGrid | RuleId::OrbitResidual => RuleTier::Two,
         _ => RuleTier::One,
     }
 }
@@ -291,6 +294,13 @@ fn root_slice(id: RuleId, b: &Budget) -> Budget {
         }
         RuleTier::One if id == RuleId::ProjectionMoments => {
             (remaining / 4).min(Duration::from_millis(250))
+        }
+        RuleTier::Two if id == RuleId::OrbitResidual => {
+            if remaining >= Duration::from_secs(30) {
+                (remaining * 3 / 4).min(Duration::from_secs(300))
+            } else {
+                (remaining / 6).min(Duration::from_millis(250))
+            }
         }
         RuleTier::One | RuleTier::Two => (remaining / 6).min(Duration::from_millis(500)),
     };

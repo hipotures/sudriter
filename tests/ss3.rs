@@ -250,6 +250,10 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
             w.a_masks[0] = 0;
             assert!(verify(t, 14, &Step::ProjectionMoments(w)).is_err());
         }
+        Step::OrbitResidual(mut w) => {
+            w.targets[0] = 0;
+            assert!(verify(t, 14, &Step::OrbitResidual(w)).is_err());
+        }
         Step::AnisotropicKrawtchouk(a, mut w) => {
             match w.as_mut() {
                 sudriter_cert::anisotropic_krawtchouk::Witness::CutParity { score } => {

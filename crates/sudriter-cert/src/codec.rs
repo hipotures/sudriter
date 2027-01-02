@@ -224,6 +224,11 @@ impl<W: Write> Output<W> {
                 self.put(&[45, pidx])?;
                 self.list(&w.pack()?)?;
             }
+            Step::OrbitResidual(w) => {
+                let pidx = crate::output_transfer::perm_index(w.perm)?;
+                self.put(&[46, pidx])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -656,6 +661,15 @@ impl<'a> Input<'a> {
                 let perm = crate::output_transfer::perm_from_index(pidx)?;
                 let len = self.int(crate::projection_moments::MAX_BYTES as u32)?;
                 Step::ProjectionMoments(crate::projection_moments::Witness::unpack(
+                    perm,
+                    self.take(len as usize)?,
+                )?)
+            }
+            46 => {
+                let pidx = self.byte()?;
+                let perm = crate::output_transfer::perm_from_index(pidx)?;
+                let len = self.int(crate::orbit_residual::MAX_BYTES as u32)?;
+                Step::OrbitResidual(crate::orbit_residual::Witness::unpack(
                     perm,
                     self.take(len as usize)?,
                 )?)

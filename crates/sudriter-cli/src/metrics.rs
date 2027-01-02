@@ -105,6 +105,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         RuleId::ProjectionMoments => format!(
             "No eligible projection-moments orientation (x, y, z in 2…7, dims 4…32) among {a}, {b}, {c} at target {cap}"
         ),
+        RuleId::OrbitResidual => format!(
+            "No eligible orbit-residual orientation (concise dims 1…9, cap ≤ 40) among {a}, {b}, {c} at target {cap}"
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

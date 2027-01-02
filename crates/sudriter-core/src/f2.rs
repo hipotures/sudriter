@@ -70,8 +70,9 @@ pub enum RuleId {
     AnisotropicKrawtchouk,
     CoupledConductors,
     ProjectionMoments,
+    OrbitResidual,
 }
-pub const N: usize = 45;
+pub const N: usize = 46;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -118,6 +119,7 @@ pub const NAMES: [&str; N] = [
     "AnisotropicKrawtchouk",
     "CoupledConductors",
     "ProjectionMoments",
+    "OrbitResidual",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);
