@@ -21,6 +21,7 @@ use std::{
 use sudriter_core::Term;
 mod large;
 mod persistence;
+mod sym;
 mod verify;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/walk.ptx"));
@@ -300,8 +301,36 @@ impl Population {
     }
 }
 
-// Distinct verified anchors. Sorting the terms identifies a walk independently
-// of the random permutation chosen for its next launch.
+// Distinct, diverse verified anchors. Sorting identifies a scheme regardless
+// of lane ordering, and equal-rank entries must differ in at least four terms
+// on each side (sym_diff >= 8 for rank >= 8, rejecting 1-flip clones).
+const MIN_ANCHOR_TERM_DIFF: usize = 4;
+
+fn sym_diff(a: &[Term], b: &[Term]) -> usize {
+    let (mut i, mut j, mut diff) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                diff += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                diff += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    diff + (a.len() - i) + (b.len() - j)
+}
+
+fn scheme_weight(terms: &[Term]) -> u32 {
+    terms.iter().flatten().map(|x| x.count_ones()).sum()
+}
+
 #[derive(Default)]
 struct Anchors {
     schemes: Vec<Vec<Term>>,
@@ -312,6 +341,18 @@ impl Anchors {
     fn insert(&mut self, mut terms: Vec<Term>) -> bool {
         terms.sort_unstable();
         if self.schemes.contains(&terms) {
+            return false;
+        }
+        let min_sym = if terms.len() >= 2 * MIN_ANCHOR_TERM_DIFF {
+            2 * MIN_ANCHOR_TERM_DIFF
+        } else {
+            MIN_ANCHOR_TERM_DIFF
+        };
+        if self
+            .schemes
+            .iter()
+            .any(|v| v.len() == terms.len() && sym_diff(v, &terms) < min_sym)
+        {
             return false;
         }
         self.schemes.push(terms);
@@ -327,8 +368,7 @@ impl Anchors {
                 || v.iter().any(|w| {
                     (0..3).any(|axis| self.excluded[axis].binary_search(&w[axis]).is_ok())
                 });
-            let weight: u32 = v.iter().flatten().map(|x| x.count_ones()).sum();
-            (conflict, v.len(), weight)
+            (conflict, v.len(), scheme_weight(v))
         });
         self.schemes.truncate(ELITES);
         let mut starts = self.schemes.clone();
@@ -337,6 +377,226 @@ impl Anchors {
         }
         starts
     }
+}
+
+fn expand_coupled_window(
+    terms: &[Term],
+    k: usize,
+    chosen: &mut [bool],
+    selected: &mut Vec<usize>,
+    allowed_pool: Option<&[usize]>,
+    rng: &mut Rng,
+) {
+    let n = terms.len();
+    let mut cursor = 0usize;
+    let pool_len = allowed_pool.map_or(n, <[usize]>::len);
+    let pick_seed = |chosen: &[bool], rng: &mut Rng| -> Option<usize> {
+        for _ in 0..4 {
+            let cand = match allowed_pool {
+                Some(p) => p[rng.below(pool_len)],
+                None => rng.below(n),
+            };
+            if !chosen[cand]
+                && (0..3).any(|a| {
+                    terms
+                        .iter()
+                        .enumerate()
+                        .any(|(j, w)| j != cand && w[a] == terms[cand][a])
+                })
+            {
+                return Some(cand);
+            }
+        }
+        let start = rng.below(pool_len);
+        (0..pool_len)
+            .map(|off| {
+                let idx = (start + off) % pool_len;
+                allowed_pool.map_or(idx, |p| p[idx])
+            })
+            .find(|&cand| !chosen[cand])
+    };
+    while selected.len() < k {
+        // Close two-factor overlaps against the current cluster first.
+        let mut closed = false;
+        let scan_len = pool_len;
+        let offset = rng.below(scan_len);
+        for off in 0..scan_len {
+            if selected.len() == k {
+                break;
+            }
+            let pos = (offset + off) % scan_len;
+            let j = allowed_pool.map_or(pos, |p| p[pos]);
+            if chosen[j] {
+                continue;
+            }
+            let w = terms[j];
+            let shared = (0..3)
+                .filter(|&a| selected.iter().any(|&i| terms[i][a] == w[a]))
+                .count();
+            if shared >= 2 {
+                chosen[j] = true;
+                selected.push(j);
+                closed = true;
+            }
+        }
+        if selected.len() == k {
+            break;
+        }
+        if cursor < selected.len() {
+            let u = selected[cursor];
+            cursor += 1;
+            let rot = rng.below(3);
+            for off in 0..3 {
+                if selected.len() == k {
+                    break;
+                }
+                let a = (rot + off) % 3;
+                let key = terms[u][a];
+                let mut added = 0usize;
+                let start = rng.below(scan_len);
+                for s in 0..scan_len {
+                    let pos = (start + s) % scan_len;
+                    let j = allowed_pool.map_or(pos, |p| p[pos]);
+                    if !chosen[j] && terms[j][a] == key {
+                        chosen[j] = true;
+                        selected.push(j);
+                        added += 1;
+                        if selected.len() == k || added >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if !closed {
+            let Some(seed) = pick_seed(chosen, rng) else {
+                break;
+            };
+            chosen[seed] = true;
+            selected.push(seed);
+        }
+    }
+}
+
+/// Partition `terms` into a `k`-term local window and its complement using
+/// 50% factor-coupled BFS, 30% single-contraction-slice neighborhood, and 20%
+/// uniform random sampling for diversity.
+fn select_local_window(terms: &[Term], k: usize, rng: &mut Rng) -> (Vec<Term>, Vec<Term>) {
+    let n = terms.len();
+    if n <= k {
+        return (terms.to_vec(), Vec::new());
+    }
+    let mode = rng.below(10);
+    if mode >= 8 {
+        let mut sample = terms.to_vec();
+        for i in 0..k {
+            let j = i + rng.below(sample.len() - i);
+            sample.swap(i, j);
+        }
+        let rest = sample.split_off(k);
+        return (sample, rest);
+    }
+    let mut chosen = vec![false; n];
+    let mut selected = Vec::with_capacity(k);
+    if mode >= 5 {
+        // Single-contraction-slice neighborhood along an active coordinate bit.
+        let axis = rng.below(3);
+        let active = terms.iter().fold(0u32, |acc, t| acc | t[axis]);
+        if active != 0 {
+            let count = active.count_ones() as usize;
+            let pick = rng.below(count);
+            let mut rem = active;
+            for _ in 0..pick {
+                rem &= rem - 1;
+            }
+            let bit = 1u32 << rem.trailing_zeros();
+            let slice: Vec<usize> = (0..n).filter(|&i| terms[i][axis] & bit != 0).collect();
+            if slice.len() >= k {
+                expand_coupled_window(terms, k, &mut chosen, &mut selected, Some(&slice), rng);
+            } else {
+                for &i in &slice {
+                    chosen[i] = true;
+                    selected.push(i);
+                }
+            }
+        }
+    }
+    if selected.len() < k {
+        expand_coupled_window(terms, k, &mut chosen, &mut selected, None, rng);
+    }
+    let mut sample = Vec::with_capacity(selected.len());
+    let mut rest = Vec::with_capacity(n - selected.len());
+    for (i, &t) in terms.iter().enumerate() {
+        if chosen[i] {
+            sample.push(t);
+        } else {
+            rest.push(t);
+        }
+    }
+    (sample, rest)
+}
+
+/// Apply 1..=3 controlled F2 `plus` splits and compress, staying at or below
+/// `max_len`. Preserves the exact tensor sum over F2.
+fn plus_perturb(terms: &[Term], max_len: usize, rng: &mut Rng) -> Option<Vec<Term>> {
+    if terms.len() < 2 || terms.len() >= max_len {
+        return None;
+    }
+    let mut cur = terms.to_vec();
+    let splits = 1 + rng.below(3);
+    let mut applied = 0usize;
+    for _ in 0..splits {
+        if cur.len() >= max_len || cur.len() < 2 {
+            break;
+        }
+        let mut found = None;
+        for _ in 0..32 {
+            let x = rng.below(cur.len());
+            let y = rng.below(cur.len());
+            if x != y && (0..3).all(|d| cur[x][d] != cur[y][d]) {
+                found = Some((x, y));
+                break;
+            }
+        }
+        let Some((x, y)) = found else {
+            break;
+        };
+        let d = rng.below(3);
+        let (e, f) = if rng.coin() {
+            ((d + 1) % 3, (d + 2) % 3)
+        } else {
+            ((d + 2) % 3, (d + 1) % 3)
+        };
+        let a = cur[x];
+        let b = cur[y];
+        let mut left = a;
+        left[d] ^= b[d];
+        let mut mid = a;
+        mid[d] = b[d];
+        mid[e] ^= b[e];
+        let mut right = b;
+        right[f] ^= a[f];
+        let (hi, lo) = if x > y { (x, y) } else { (y, x) };
+        cur.swap_remove(hi);
+        cur.swap_remove(lo);
+        for t in [left, mid, right] {
+            if !t.contains(&0) {
+                cur.push(t);
+            }
+        }
+        applied += 1;
+    }
+    if applied == 0 {
+        return None;
+    }
+    let cur = crate::seeds::compress(cur);
+    if cur.len() > max_len {
+        return None;
+    }
+    let mut sorted_new = cur.clone();
+    sorted_new.sort_unstable();
+    let mut sorted_old = terms.to_vec();
+    sorted_old.sort_unstable();
+    (sorted_new != sorted_old).then_some(cur)
 }
 
 // ATS retains independent resident populations and migrates a lagging
@@ -536,6 +796,7 @@ impl Cuda {
         };
         let mut anchors = Anchors::default();
         anchors.insert(req.input.terms());
+        let mut sym_actions = Vec::new();
         // A post-hit boost may have only milliseconds left. Never spend its
         // entire budget rebuilding a contraction basis or preparing children.
         if req.budget.until.saturating_duration_since(Instant::now()) >= Duration::from_millis(100)
@@ -547,6 +808,7 @@ impl Cuda {
                 }
                 anchors.insert(v);
             }
+            sym_actions = sym::fast_actions(req.input);
         }
         checks.collect(best)?;
         if best.len() <= req.target || expired(last) {
@@ -635,6 +897,45 @@ impl Cuda {
                         checks.submit(v.clone())?;
                     }
                 }
+                // Once `best` is well below the from-scratch portfolio rank,
+                // keep 3/4 of refreshes anchored near `best` via verified
+                // Aut(T) conjugations and controlled plus perturbations, while
+                // keeping 1/4 fresh from scratch for long-range diversity.
+                let min_fresh = fresh.iter().map(Vec::len).min().unwrap_or(usize::MAX);
+                if explorer % 4 != 3 && best.len() + 2 < min_fresh {
+                    let cap = (best.len() + 3).min(root.width);
+                    let mut blended = Vec::new();
+                    for _ in 0..4 {
+                        if let Some(c) = sym::conjugate(&sym_actions, best, &mut rng)
+                            && c.len() <= root.width
+                            && req.input.verified(&c)
+                        {
+                            blended.push(c);
+                        }
+                    }
+                    for _ in 0..6 {
+                        let base = if !blended.is_empty() && rng.coin() {
+                            blended[rng.below(blended.len())].as_slice()
+                        } else {
+                            best.as_slice()
+                        };
+                        if let Some(p) = plus_perturb(base, cap, &mut rng)
+                            && req.input.verified(&p)
+                        {
+                            if p.len() < best.len() {
+                                checks.submit(p.clone())?;
+                            }
+                            blended.push(p);
+                        }
+                    }
+                    if let Some(p) = fresh.first().filter(|v| v.len() <= best.len() + 8) {
+                        blended.push(p.clone());
+                    }
+                    if !blended.is_empty() {
+                        blended.sort_by_cached_key(|v| (v.len(), scheme_weight(v)));
+                        fresh = blended;
+                    }
+                }
                 if !fresh.is_empty() {
                     let group = explorer % GROUPS;
                     let count = WARPS / GROUPS;
@@ -669,12 +970,7 @@ impl Cuda {
                 subtask.is_none() && slot >= start && last.elapsed() >= Duration::from_millis(160);
             let (pop, kind, target) = if local {
                 if slot == start || local_population.is_none() {
-                    let mut sample = best.clone();
-                    for i in 0..LOCAL_TERMS {
-                        let j = i + rng.below(sample.len() - i);
-                        sample.swap(i, j);
-                    }
-                    let rest = sample.split_off(LOCAL_TERMS);
+                    let (sample, rest) = select_local_window(best, LOCAL_TERMS, &mut rng);
                     if let Some(pop) = &mut local_population {
                         // Replace all walks and the complementary terms
                         // together. The register width is unchanged.
@@ -813,6 +1109,154 @@ mod tests {
         }
         assert_eq!(local_start(LOCAL_TERMS + 1), CYCLE / 4);
         assert_eq!(local_start(LOCAL_TERMS * 2), CYCLE / 2);
+    }
+
+    #[test]
+    fn local_window_preserves_multiset_and_couples_factors() {
+        let mut rng = Rng::new(0x1234_5678);
+        for t in [generate::mm(3, 3, 4).unwrap(), generate::ss(4).unwrap()] {
+            let terms = t.terms();
+            let mut expected = terms.clone();
+            expected.sort_unstable();
+            let mut shared_pairs = 0usize;
+            for _ in 0..32 {
+                let (sample, rest) = select_local_window(&terms, LOCAL_TERMS, &mut rng);
+                assert_eq!(sample.len(), LOCAL_TERMS);
+                assert_eq!(sample.len() + rest.len(), terms.len());
+                let mut combined = sample.clone();
+                combined.extend_from_slice(&rest);
+                combined.sort_unstable();
+                assert_eq!(combined, expected);
+                for i in 0..sample.len() {
+                    for j in (i + 1)..sample.len() {
+                        if (0..3).any(|a| sample[i][a] == sample[j][a]) {
+                            shared_pairs += 1;
+                        }
+                    }
+                }
+            }
+            assert!(shared_pairs > 0);
+        }
+    }
+
+    #[test]
+    fn anchors_enforces_diversity_without_blocking_better_rank() {
+        let mut anchors = Anchors::default();
+        let base: Vec<Term> = (0..10).map(|i| [1 << i, 1, i + 1]).collect();
+        assert!(anchors.insert(base.clone()));
+        assert!(!anchors.insert(base.iter().copied().rev().collect()));
+        // 1-flip neighbor differs in 2 terms on each side (sym_diff == 4 < 8).
+        let mut one_flip = base.clone();
+        one_flip[0][1] = 2;
+        one_flip[1][1] = 2;
+        assert_eq!(sym_diff(&sorted_copy(&base), &sorted_copy(&one_flip)), 4);
+        assert!(!anchors.insert(one_flip));
+        // Distant equal-rank scheme differs in 4 terms on each side (sym_diff == 8).
+        let mut distant = base.clone();
+        for item in distant.iter_mut().take(4) {
+            item[1] = 3;
+        }
+        assert_eq!(sym_diff(&sorted_copy(&base), &sorted_copy(&distant)), 8);
+        assert!(anchors.insert(distant));
+        // Strictly lower rank is always admitted even when close to a higher rank.
+        let lower = base[..9].to_vec();
+        assert!(anchors.insert(lower));
+    }
+
+    fn sorted_copy(v: &[Term]) -> Vec<Term> {
+        let mut s = v.to_vec();
+        s.sort_unstable();
+        s
+    }
+
+    #[test]
+    fn plus_perturb_preserves_tensor_and_respects_bound() {
+        let mut rng = Rng::new(0xfeed_face);
+        for t in [generate::mm(3, 3, 3).unwrap(), generate::ss(4).unwrap()] {
+            let base = t.terms();
+            let mut produced = 0usize;
+            for _ in 0..16 {
+                if let Some(p) = plus_perturb(&base, base.len() + 3, &mut rng) {
+                    assert!(p.len() <= base.len() + 3);
+                    assert!(check_entries(&t, &p));
+                    produced += 1;
+                }
+            }
+            assert!(produced > 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cross_slot_reshuffle_moves_terms_and_preserves_multiset() -> Result<()> {
+        let gpu = Cuda::open(0)?;
+        let stream = gpu.ctx.new_stream()?;
+        let mut rng = Rng::new(0x5107);
+        for (width, slots, steps) in [(64usize, 2usize, 512u32), (128usize, 4usize, 1024u32)] {
+            // Full capacity with all factors distinct in every mode: flips
+            // always miss, group_reduce cannot fire, and plus is blocked by
+            // `rank == S * 32`. Only `Walk::reshuffle` can move any term.
+            let initial: Vec<Term> = (1..=width as u32).map(|k| [k, k, k]).collect();
+            let mut expected = initial.clone();
+            expected.sort_unstable();
+            let warps = 32usize;
+            let mut records = vec![0u32; warps * RECORD];
+            let mut rows = vec![0u32; warps * width * 3];
+            initialize(&mut rows, &mut records, width, &mut [initial], &mut rng);
+            let current = stream.clone_htod(&rows)?;
+            let best = stream.clone_dtod(&current)?;
+            let state = stream.clone_htod(&records)?;
+            let history = persistence::allocate(&stream, warps)?;
+            let mut pop = Population {
+                current,
+                best,
+                state,
+                history,
+                records,
+                staging: rows,
+                width,
+                complement: Vec::new(),
+            };
+            assert_eq!(pop.width, width);
+            let before = stream.clone_dtoh(&pop.current)?;
+            // Warp 3 has plateau = 2048 (> steps), so it never reloads `best`
+            // on stall during this launch; all movement is purely `reshuffle`.
+            const TRACK_WARP: usize = 3;
+            let mut start_slot = std::collections::HashMap::<Term, usize>::new();
+            let track_before = &before[TRACK_WARP * width * 3..(TRACK_WARP + 1) * width * 3];
+            for (slot, chunk) in track_before.as_chunks::<96>().0.iter().enumerate() {
+                for lane in 0..32 {
+                    start_slot.insert([chunk[lane], chunk[32 + lane], chunk[64 + lane]], slot);
+                }
+            }
+            pop.launch(&stream, &gpu, steps, rng.next_u64() as u32, 0)?;
+            stream.memcpy_dtoh(&pop.state, &mut pop.records)?;
+            let after = stream.clone_dtoh(&pop.current)?;
+            let mut seen_dest_slots = vec![false; slots];
+            for (w, row) in after.chunks_exact(width * 3).enumerate() {
+                let rec = &pop.records[w * RECORD..];
+                assert_eq!(rec[0] as usize, width, "rank corrupted in warp {w}");
+                assert_eq!(rec[3], 0, "unexpected flip in warp {w}");
+                let mut got = unpack(row, width)?;
+                got.sort_unstable();
+                assert_eq!(got, expected, "term multiset corrupted in warp {w}");
+                if w == TRACK_WARP {
+                    for (slot, chunk) in row.as_chunks::<96>().0.iter().enumerate() {
+                        for lane in 0..32 {
+                            let term = [chunk[lane], chunk[32 + lane], chunk[64 + lane]];
+                            if start_slot[&term] == 0 {
+                                seen_dest_slots[slot] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                seen_dest_slots.iter().all(|&s| s),
+                "width {width}: terms from slot 0 did not reach all slots: {seen_dest_slots:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

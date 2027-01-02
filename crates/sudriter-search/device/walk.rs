@@ -203,14 +203,37 @@ impl<const S: usize> Walk<S> {
         if live == 0 { 0 } else { pick(live, rand) }
     }
     // Change which pairs are visible to match.any without moving terms
-    // through global memory. The XOR permutation is its own inverse.
+    // through global memory. Permute slot s0 across lanes with a warp-uniform
+    // XOR involution, then exchange s0 <-> s1 on ~half the lanes so terms
+    // migrate across every slot pair while preserving the exact term multiset.
     #[inline(always)]
-    fn reshuffle(&mut self, random: u32) {
+    fn reshuffle(&mut self, random: u32, swap: bool) {
         let partner = self.lane ^ (1 + (((random >> 16) * 31) >> 16));
-        let slot = (random as usize) & (S - 1);
+        let s0 = (random as usize) & (S - 1);
+        let step = 1 + ((((random >> 2) & 0x3fff) * (S as u32 - 1)) >> 14) as usize;
+        let s1 = (s0 + step) & (S - 1);
+        let mut a = EMPTY;
+        let mut b = EMPTY;
+        for (i, t) in self.terms.iter().enumerate() {
+            if i == s0 {
+                a = *t;
+            }
+            if i == s1 {
+                b = *t;
+            }
+        }
+        // Keep shfl.sync warp-uniform; the cross-slot swap is lane-local.
+        a = a.from_lane(partner);
+        if swap {
+            let tmp = a;
+            a = b;
+            b = tmp;
+        }
         for (i, t) in self.terms.iter_mut().enumerate() {
-            if i == slot {
-                *t = t.from_lane(partner);
+            if i == s0 {
+                *t = a;
+            } else if i == s1 {
+                *t = b;
             }
         }
     }
@@ -697,8 +720,8 @@ unsafe fn walk<const S: usize>(
             break;
         }
         sequence = sequence.wrapping_add(1);
-        if S > 1 && sequence & 1023 == 0 {
-            walk.reshuffle(draw(&mut warp));
+        if S > 1 && sequence & 127 == 64 {
+            walk.reshuffle(draw(&mut warp), (draw(&mut lane_rng) >> 31) != 0);
             inverse = 0;
         }
         let before = walk.rank;
