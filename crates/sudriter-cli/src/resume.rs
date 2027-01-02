@@ -1015,6 +1015,8 @@ mod tests {
         };
         save_checkpoint(&dir.join(format!("{id}.json")), &mut saved)?;
         let req = Experiment {
+            analysis: None,
+            analysis_secs: 60,
             revalidate_secs: 0,
             orbit_propagate: None,
             name: None,
@@ -1057,6 +1059,7 @@ mod tests {
                 cap,
                 revalidate_secs: 0,
                 orbit_propagate: false,
+                analysis_secs: None,
             },
             30,
             Some(&history),
@@ -1112,6 +1115,8 @@ mod tests {
 
             history.finish(&mut problem.lock(), 30, &mut out)?;
             let req = Experiment {
+                analysis: None,
+                analysis_secs: 60,
                 revalidate_secs: 0,
                 orbit_propagate: None,
                 name: None,

@@ -152,6 +152,7 @@ pub struct Live {
     pub lower_cert: Option<crate::resume::LowerCert>,
     previous_lower: usize,
     proof_reported: bool,
+    profile_started: bool,
     pub raw: Option<usize>,
     pub bytes: Option<usize>,
     pub solve: Option<f64>,
@@ -177,6 +178,7 @@ pub struct Display<'a> {
     pub cap: Option<usize>,
     pub revalidate_secs: u64,
     pub orbit_propagate: bool,
+    pub analysis_secs: Option<u64>,
 }
 
 fn milestone(wall: f64, field: &str, value: usize) -> Value {
@@ -208,6 +210,9 @@ impl Live {
             if display.orbit_propagate {
                 sudriter_telemetry::add_orbit_propagate_panel(&mut def);
             }
+            if let Some(seconds) = display.analysis_secs {
+                sudriter_telemetry::add_analysis_panel(&mut def, seconds);
+            }
             if let Some(h) = history {
                 h.annotate(&mut def);
             }
@@ -220,6 +225,7 @@ impl Live {
         let mut live = Self {
             problem: display.problem,
             proof_reported: false,
+            profile_started: false,
             id: match &view {
                 Some(v) => v.id.clone(),
                 None => sudriter_telemetry::uid()?,
@@ -434,6 +440,23 @@ impl Live {
             memory_indicator(tree)
         )
     }
+    fn profile_row(&self, wall: f64) -> Option<Value> {
+        let mut row = json!(self.activity.analysis.as_ref()?.profile()?);
+        row["wall"] = json!(wall);
+        Some(row)
+    }
+
+    // A separate measurement leaves heartbeat rate baselines and rule
+    // timelines intact even when the requested interval is below five seconds.
+    pub fn publish_profile(&self) -> Result<()> {
+        if let Some(v) = &self.view
+            && let Some(row) = self.profile_row(self.started.elapsed().as_secs_f64())
+        {
+            v.sample("running", json!({"analysis_profile":[row]}))?;
+        }
+        Ok(())
+    }
+
     pub fn publish(&mut self, status: &str, event: &str) -> Result<()> {
         let Some(v) = &self.view else { return Ok(()) };
         let c = &self.stats;
@@ -616,6 +639,15 @@ impl Live {
         }
         if let Some(stats) = a.frontier.orbit_propagate() {
             datasets["orbit_propagate"] = json!([stats]);
+        }
+        if let Some(guide) = &a.analysis {
+            datasets["analysis"] = json!([guide.stats()]);
+            if (!self.profile_started || event == "end")
+                && let Some(row) = self.profile_row(wall)
+            {
+                datasets["analysis_profile"] = json!([row]);
+                self.profile_started = true;
+            }
         }
         if status == "running" {
             self.snapshots.omit_unchanged(&mut datasets);

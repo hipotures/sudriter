@@ -351,30 +351,44 @@ fn verify_full(t: &TensorF2, wide_t: &wide::Tensor, cand: &[Term]) -> bool {
 
 /// Choose a `k`-term factor-coupled cluster minimizing active coordinate span
 /// so the resulting concise sub-tensor stays compact for CDCL.
-fn select_coupled_window(terms: &[Term], k: usize, rng: &mut Rng) -> Vec<usize> {
+fn select_coupled_window(
+    terms: &[Term],
+    k: usize,
+    rng: &mut Rng,
+    guide: Option<&crate::analysis::Guide>,
+) -> Vec<usize> {
     let n = terms.len();
     if n <= k {
         return (0..n).collect();
     }
     let mut chosen = vec![false; n];
-    let mut selected = Vec::with_capacity(k);
-    // Prefer starting at a term that shares at least one factor with another term.
-    let mut start = rng.below(n);
-    for _ in 0..8 {
-        let cand = rng.below(n);
-        if (0..3).any(|a| {
-            terms
-                .iter()
-                .enumerate()
-                .any(|(j, w)| j != cand && w[a] == terms[cand][a])
-        }) {
-            start = cand;
-            break;
+    let mut selected = guide
+        .and_then(|g| g.window(terms, k, rng, true))
+        .unwrap_or_else(|| Vec::with_capacity(k));
+    if selected.is_empty() {
+        // Prefer starting at a term that shares at least one factor with another term.
+        let mut start = rng.below(n);
+        for _ in 0..8 {
+            let cand = rng.below(n);
+            if (0..3).any(|a| {
+                terms
+                    .iter()
+                    .enumerate()
+                    .any(|(j, w)| j != cand && w[a] == terms[cand][a])
+            }) {
+                start = cand;
+                break;
+            }
+        }
+        selected.push(start);
+    }
+    let mut active = [0; 3];
+    for &i in &selected {
+        chosen[i] = true;
+        for (x, y) in active.iter_mut().zip(terms[i]) {
+            *x |= y;
         }
     }
-    chosen[start] = true;
-    selected.push(start);
-    let mut active = terms[start];
     let sample_mode = rng.below(10);
 
     while selected.len() < k {
@@ -1122,7 +1136,7 @@ fn scoped_worker_loop(
 
         let mut picked = None;
         for _ in 0..16 {
-            let indices = select_coupled_window(&best, k, &mut rng);
+            let indices = select_coupled_window(&best, k, &mut rng, activity.analysis.as_ref());
             let h = sub_hash(&best, &indices);
             if seen.contains(&h) {
                 continue;
@@ -1326,7 +1340,7 @@ mod tests {
                 if base.len() < k {
                     continue;
                 }
-                let indices = select_coupled_window(&base, k, &mut rng);
+                let indices = select_coupled_window(&base, k, &mut rng, None);
                 assert_eq!(indices.len(), k);
                 let sub = SubProblem::project(&base, &indices);
                 assert!(sub.compact.verified(&sub.orig_compact));

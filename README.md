@@ -31,6 +31,86 @@ A generator refuses to replace an input. Use a fresh directory for a new example
 * `--pin physical` prefers one thread per physical core. `--pin cache` prefers the largest last-level cache group. Both respect the Linux cpuset. `cargo native --locked` builds the entire workspace with host-specific instructions under `target/native/release`.
 * `bench INPUT --cap N --rounds 2` requires a refutable target. It reports separate search, emission and verification timings for alternating pipeline variants.
 
+## Reusable tensor analysis
+
+`analyze` (aliases `analyse` and `research`) writes a deterministic JSON map of
+a binary tensor in its input basis. Generate it once and use it with either
+command, across caps and sessions. The default destination is stdout.
+`--out` creates a new file atomically and refuses to replace an existing file.
+
+```sh
+bin=target/release/sudriter
+"$bin" generate ss 4 --out ss4.json
+"$bin" analyze ss4.json --out ss4.analysis.json
+"$bin" solve ss4.json --cap 27 --analysis ss4.analysis.json --cert ss4-cap27.sdt.zst
+"$bin" rank ss4.json --analysis ss4.analysis.json --cert ss4-rank.sdt.zst
+# After an unfinished solve, keep the same cap and state directory.
+"$bin" solve ss4.json --cap 27 --resume --analysis ss4.analysis.json --analysis-secs 60 --cert ss4-cap27.sdt.zst
+```
+
+The version 1 map contains the dimensions, flattening ranks, coefficient
+fingerprint, three `axes` in A/B/C order and a verified decomposition in
+`seed`. Use an arbitrary-precision reader for masks up to 128 bits.
+For each axis the remaining two axes in input order index matrix rows and
+columns. The contraction at mask h sums the slices selected by the bits of h
+over F2.
+
+* `contractions` contains [mask, rank] pairs. `rank_counts[r]` counts
+  sampled masks of rank r. Axes of dimension at most 16 cover every nonzero
+  mask. Larger axes cover unit masks and all two-bit masks and set
+  `exhaustive` to false. `minimum_basis` minimizes the sum of ranks among
+  bases drawn from the listed masks.
+* `column_spaces` and `row_spaces` group contractions of the smallest
+  positive observed rank by identical support. Each group gives a reduced
+  support basis, its masks, their span basis and whether including zero
+  yields the full span. Each side lists up to 128 largest groups.
+  `total` counts all groups in the first `supports_scanned` eligible
+  masks (up to 4096). SS4 covers all 67,581 directions and all 226
+  minimum-rank output contractions.
+* For example, inspect the output spectrum and the sizes of the families
+  sharing a column space with
+  `jq '.axes[2] | {rank_counts, sizes: [.column_spaces.groups[].masks | length]}' ss4.analysis.json`.
+
+`--analysis` is optional and applies to one invocation. You can add or omit it
+on resume. Loading checks the version, tensor identity, file checksum, mask
+ranges and the seed against the original coefficients. The map seed competes
+with the coordinate decomposition, any explicit seed and the restored model.
+A shorter seed in rank mode changes the target and resets the old proof
+frontier. A fixed solve cap keeps its frontier. With `--no-flips` only the
+verified seed is used. Contraction scores never certify a bound.
+
+During constructive search, about one third of eligible CPU residual choices,
+CUDA local windows and SAT-LNS proposals try the map. The selector samples
+eight directions, favors a large excess of active terms over contraction
+rank and can prioritize terms shared by two masks in the same family.
+The map stores fixed properties of the input tensor. Each guided selection
+recounts active terms in the current decomposition for the sampled masks.
+A quotient or residual has its own tensor and never inherits the parent ranks.
+Other choices retain the usual exploration. The Visualis **Tensor map usage**
+table and final JSON `analysis` object report the map seed length and local
+selection counts. SAT proposals are counted before size and duplicate checks.
+These counts measure use. A speedup or a better decomposition is not guaranteed.
+
+### Reading the Visualis chart
+
+With `--analysis FILE`, **Tensor analysis** samples the latest verified
+decomposition at the best length on startup, every 60 seconds and at the end.
+Set `--analysis-secs N` to change this interval independently of the ordinary
+heartbeat. Zero keeps just the initial and final samples. The timer for
+**Seconds at best length this run** restarts on resume and on each shortening.
+CUDA can supply different verified decompositions of the same length.
+
+Click any legend entry to show or hide its line. For each mask the excess is
+the number of active terms minus the matrix rank recorded in the map.
+The eight lines count masks with zero, one or two extra terms, zero excess
+on each of A, B and C, and zero or one extra term among masks of the lowest
+positive rank on their axis. SS4 covers all 67,581 masks, including 256
+of minimum rank. For large inputs the profile takes up to
+`floor(2^22 / max(1, sample_terms))` positive-rank masks per axis, lowest
+rank first. The final JSON exposes the counts and sample sizes under
+`analysis.profile`. Counts can rise or fall and give no completion percentage
+or time estimate.
+
 ## Sessions and continuation
 
 Set `VISUALIS_SPOOL` once per shell to publish to the local Visualis source.

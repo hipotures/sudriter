@@ -1,5 +1,6 @@
 //! CPU reduction and construction share only validated positive witnesses
 //! and search hints. Proof rules never assume a particular decomposition.
+pub mod analysis;
 mod bridge;
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -28,6 +29,7 @@ use walk::{WalkParams, Walker};
 
 #[derive(Default)]
 pub struct Activity {
+    pub analysis: Option<analysis::Guide>,
     pub frontier: frontier::FrontierState,
     bridge: bridge::Bridge,
     running: AtomicBool,
@@ -101,6 +103,9 @@ impl Activity {
         let mut history = self.descent.lock().unwrap();
         if current.is_some() {
             history.push((Instant::now(), v.len()));
+        }
+        if let Some(guide) = &self.analysis {
+            guide.observe(v);
         }
         *current = Some(v.to_vec());
         self.best.store(v.len() as u64, Release);
@@ -281,7 +286,12 @@ fn task(t: &TensorF2, k: usize, base: &[Term], r: usize, act: &Activity) -> (Job
     }
     if k % 8 == 7 && r > 1 && !base.is_empty() {
         act.residuals.fetch_add(1, Relaxed);
-        let term = base[(k / 8) % base.len()];
+        let index = act
+            .analysis
+            .as_ref()
+            .and_then(|guide| guide.residual(base, &mut rng::Rng::new(act.walk_salt ^ k as u64)))
+            .unwrap_or_else(|| (k / 8) % base.len());
+        let term = base[index];
         let mut sub = t.clone();
         sub.add(term);
         return (Job::Residual(term), sub, r - 1);
@@ -321,7 +331,10 @@ impl ConstructiveBackend for Cpu {
                         {
                             break;
                         }
-                        let incumbent = (k % 8 == 6).then(|| req.activity.best_model()).flatten();
+                        // Guided residuals must score the current decomposition,
+                        // even after another worker has reduced the initial seed.
+                        let use_latest = k % 8 == 6 || (k % 8 == 7 && req.activity.analysis.is_some());
+                        let incumbent = use_latest.then(|| req.activity.best_model()).flatten();
                         let base = incumbent.as_deref().unwrap_or(first);
                         let (kind, job, target) = task(t, k, base, req.target, req.activity);
                         let salt = (0xa44b10u64

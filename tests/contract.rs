@@ -65,13 +65,23 @@ fn top_level_examples_run_in_order() {
                 assert_eq!(out["rank"], 7);
                 assert_eq!(out["name"], "MM222");
             }
-            "solve" => assert_eq!(out["verdict"], "UNSAT"),
+            "analyze" => {
+                assert_eq!(out["directions"], serde_json::json!([15, 15, 15]));
+                assert!(dir.join(out["analysis"].as_str().unwrap()).is_file());
+            }
+            "solve" => {
+                assert_eq!(out["verdict"], "UNSAT");
+                assert!(out["analysis"]["seed_terms"].is_number());
+            }
             "verify" => assert_eq!(out["verdict"], "OK"),
             "bench" => assert!(!out["samples"].as_array().unwrap().is_empty()),
             _ => panic!("unexpected command in help"),
         }
     }
-    assert_eq!(commands, ["generate", "rank", "solve", "verify", "bench"]);
+    assert_eq!(
+        commands,
+        ["generate", "rank", "analyze", "solve", "verify", "bench"]
+    );
 }
 fn job(dir: &Path) -> Command {
     rank_job(dir, "off")

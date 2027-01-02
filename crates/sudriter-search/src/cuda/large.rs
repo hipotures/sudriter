@@ -37,14 +37,19 @@ struct Window {
     terms: Vec<Term>,
 }
 impl Window {
-    fn select(terms: &[wide::Term], rng: &mut Rng) -> Self {
+    fn select(terms: &[wide::Term], rng: &mut Rng, guide: Option<&crate::analysis::Guide>) -> Self {
         let n = terms.len();
-        let start = rng.below(n);
-        let mut indices = vec![start];
+        let mut indices = guide
+            .and_then(|g| g.window(terms, 32, rng, false))
+            .unwrap_or_else(|| vec![rng.below(n)]);
+        let start = indices[0];
         // Grow a connected neighbourhood using equality of factors only.
         // Close two-factor overlaps before sampling unrelated terms.
         if n > 32 {
             for axis in 0..3 {
+                if indices.len() == 32 {
+                    break;
+                }
                 let mut next = None;
                 let mut seen = 0;
                 for (j, w) in terms.iter().enumerate() {
@@ -134,7 +139,7 @@ pub(super) fn search(gpu: &Cuda, req: WideRequest<'_>) -> Result<Vec<wide::Term>
                 if best.len() < previous {
                     last = Instant::now();
                 }
-                let window = Window::select(best, &mut rng);
+                let window = Window::select(best, &mut rng, req.activity.analysis.as_ref());
                 let n = window.terms.len();
                 if n == best.len() {
                     req.activity.full.fetch_add(1, Relaxed);
@@ -188,7 +193,7 @@ fn compression_preserves_dependence_and_all_high_bits() {
     let initial = t.terms();
     let mut rng = Rng::new(1);
     for _ in 0..32 {
-        let w = Window::select(&initial, &mut rng);
+        let w = Window::select(&initial, &mut rng, None);
         let restored = w.restore(&initial, &w.terms).unwrap();
         assert!(wide::check_entries(&t, &restored));
     }

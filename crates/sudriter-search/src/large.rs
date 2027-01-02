@@ -26,6 +26,9 @@ impl WideRequest<'_> {
             if prior > 0 {
                 history.push((Instant::now(), w.len()));
             }
+            if let Some(guide) = &self.activity.analysis {
+                guide.observe(w);
+            }
             self.activity.best.store(w.len() as u64, Release);
         }
         Ok(())

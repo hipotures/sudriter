@@ -32,7 +32,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 | "yield_sec" | "emit_rate" | "verify_rate" | "ratio" | "flip_rate" | "lean"
                 | "budget_used" | "page_ram" | "read_mib" | "cpu" | "cuda" | "memory"
                 | "expanded_s" | "refuted_s" | "exclusions_s"
-                | "total_s" | "last_s" | "drain_s" | "worker_s" => "number",
+                | "total_s" | "last_s" | "drain_s" | "worker_s" | "plateau_s" => "number",
                 _ => "integer",
             };
             let mut d = json!({"id":name,"type":ty});
@@ -66,6 +66,14 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
             } else if id == "exchange" {
                 let (_, label) = EXCHANGE.iter().find(|(field, _)| *field == name).unwrap();
                 d["label"] = json!(label);
+            } else if id == "analysis" {
+                d["label"] = json!(match name {
+                    "seed_terms" => "Map seed terms",
+                    "cpu_residuals" => "CPU residuals",
+                    "cuda_windows" => "CUDA windows",
+                    "sat_windows" => "SAT proposals",
+                    _ => name,
+                });
             } else if id == "revalidation" {
                 d["label"] = json!(match name {
                     "interval_s" => "Interval (s)",
@@ -159,7 +167,7 @@ fn dataset(id: &str, mode: &str, fields: &str) -> Value {
                 d["nullable"] = json!(true)
             }
             let unit = match name {
-                "wall" => "s",
+                "wall" | "plateau_s" => "s",
                 "solve_ms" | "verify_ms" | "time_ms" => "ms",
                 "raw" | "zstd" => "kB",
                 "share" | "lean" => "%",
@@ -315,6 +323,67 @@ fn timeline() -> Value {
 }
 pub fn definition(cadence: u64, seconds: u64) -> Value {
     definition_for(cadence, seconds, true)
+}
+
+pub fn add_analysis_panel(def: &mut Value, seconds: u64) {
+    def["datasets"].as_array_mut().unwrap().push(dataset(
+        "analysis",
+        "snapshot",
+        "seed_terms cpu_residuals cuda_windows sat_windows",
+    ));
+    def["widgets"].as_array_mut().unwrap().push(json!({
+        "id":"analysis","kind":"table","title":"Tensor map usage",
+        "datasets":["analysis"],
+        "description":"Map seed length and selections guided by contraction ranks in this run. SAT proposals are counted before size and duplicate checks. Counts measure use, not improvements."
+    }));
+    def["datasets"].as_array_mut().unwrap().push(dataset(
+        "analysis_profile",
+        "append",
+        "wall sample_terms plateau_s profiled tight one_extra two_extra tight_a tight_b tight_c minimum_masks minimum_tight minimum_one_extra",
+    ));
+    let lines = [
+        ("tight", "Zero excess", true),
+        ("one_extra", "One extra", false),
+        ("two_extra", "Two extra", false),
+        ("tight_a", "Zero on A", false),
+        ("tight_b", "Zero on B", false),
+        ("tight_c", "Zero on C", false),
+        ("minimum_tight", "Zero at minimum rank", true),
+        ("minimum_one_extra", "One at minimum rank", true),
+    ];
+    let mut profile = chart(
+        "activation_counts",
+        "Excess active terms in verified decompositions",
+        "analysis_profile",
+        "wall",
+        "Masks",
+        "",
+        &lines.map(|(field, _, _)| field),
+    );
+    let cadence = if seconds == 0 {
+        "First and final samples only.".to_string()
+    } else {
+        format!("Sampled every {seconds} s and at start and finish.")
+    };
+    profile["description"] = json!(format!("{cadence} Latest verified sample at the best length. Minimum refers to the lowest positive rank on each axis. These counts can move in either direction."));
+    let option = &mut profile["option"];
+    option["yAxis"][0]["minInterval"] = json!(1);
+    for (i, (field, name, visible)) in lines.into_iter().enumerate() {
+        option["legend"]["selected"][name] = json!(visible);
+        let series = &mut option["series"][i];
+        series["name"] = json!(name);
+        series["step"] = json!("end");
+        series["showSymbol"] = json!(false);
+        series["encode"]["tooltip"] = json!(["wall","sample_terms","profiled","minimum_masks",field]);
+    }
+    def["widgets"].as_array_mut().unwrap().extend([
+        profile,
+        json!({"id":"plateau","kind":"kpi","title":"Seconds at best length this run",
+            "datasets":["analysis_profile"],"field":"plateau_s","reduce":"last"}),
+    ]);
+    def["layout"][1]["panels"].as_array_mut().unwrap().push(json!({
+        "title":"Tensor analysis","columns":2,"widgets":["analysis","plateau","activation_counts"]
+    }));
 }
 
 pub fn add_revalidation_panel(def: &mut Value) {

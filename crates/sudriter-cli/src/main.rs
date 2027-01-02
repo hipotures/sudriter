@@ -12,6 +12,7 @@ use sudriter_core::*;
 use sudriter_search::{Activity, ConstructiveBackend, Cpu, Decision, Disabled, Race};
 use sudriter_telemetry::{Control, atomic};
 use wide::check_entries;
+mod analysis;
 mod debug;
 mod live;
 mod metrics;
@@ -29,11 +30,13 @@ use live::Live;
   sudriter rank mm222.json --session Demo --experiment MM222 --warmup-secs 1
 
 Other commands
-  sudriter solve mm222.json --cap 6 --time-limit 30 --cert lower.sdt.zst
+  sudriter analyze mm222.json --out mm222.analysis.json
+  sudriter solve mm222.json --analysis mm222.analysis.json --cap 6 --time-limit 30 --cert lower.sdt.zst
   sudriter verify mm222.json --cap 6 --cert lower.sdt.zst
   sudriter bench mm222.json --cap 6
 
 Search options (rank and solve)
+  --analysis FILE   Use a map from analyze. --analysis-secs sets the chart interval (default 60).
   --session NAME    Create or reuse a session by name, or pass its ID.
   --experiment NAME Name the experiment in that session (alias --name).
   --time-limit SEC  Total search time, including warmup (120 s by default).
@@ -149,6 +152,12 @@ struct Options {
 }
 #[derive(Args)]
 struct Experiment {
+    /// Use a tensor map from analyze for verified seeding and local search, including on resume.
+    #[arg(long, value_name = "FILE")]
+    analysis: Option<PathBuf>,
+    /// Seconds between Visualis tensor profiles. Zero keeps only the first and final samples.
+    #[arg(long, value_name="SECONDS", requires="analysis", default_value_t=60, value_parser=clap::value_parser!(u64).range(0..=31536000))]
+    analysis_secs: u64,
     /// Seconds of frontier search between in-memory revalidation passes.
     /// Zero disables periodic revalidation, including on resume.
     #[arg(long, value_name = "SECONDS", default_value_t = 0)]
@@ -173,6 +182,9 @@ struct Experiment {
 enum Action {
     /// Create a tensor from matrix dimensions or raw data
     Generate(generator::Generator),
+    /// Map contraction ranks, low-rank supports and bases to reusable JSON
+    #[command(visible_aliases = ["analyse", "research"])]
+    Analyze(analysis::Analyze),
     /// Find a decomposition and try to prove its rank is optimal
     Rank {
         #[command(flatten)]
@@ -492,6 +504,20 @@ impl Problem {
                 best = seed
             }
         }
+        if let Some(guide) = &activity.analysis
+            && guide.seed.len() < best.len()
+        {
+            validate_witness(&self.t, &self.meta, &guide.seed)?;
+            // A better rank incumbent changes the decision target. A fixed
+            // solve cap can still use its restored proof graph.
+            if direct.is_none() && restored.is_some() {
+                activity.frontier.reset();
+            }
+            best.clone_from(&guide.seed);
+        }
+        if let Some(guide) = &activity.analysis {
+            guide.observe(&best);
+        }
         self.lock().upper = Some(best.len());
         if warm > 0 && direct.is_none_or(|cap| best.len() > cap) {
             self.stage("WARMUP", direct, "start")?;
@@ -712,6 +738,7 @@ fn main() -> Result<()> {
     let cmd = cli.command;
     let (o, cap, warm, task, rounds, experiment) = match cmd {
         Action::Generate(g) => return g.run(),
+        Action::Analyze(a) => return a.run(),
         Action::Rank {
             o,
             warmup_secs,
@@ -731,8 +758,13 @@ fn main() -> Result<()> {
             threads,
         } => return verify_file(tensor, cap, cert, threads),
     };
+    let analysis_path = experiment.as_ref().and_then(|e| e.analysis.as_deref());
+    let analysis_secs = experiment.as_ref().and_then(|e| e.analysis.as_ref().map(|_| e.analysis_secs));
     {
         let mut paths = vec![o.tensor.canonicalize()?];
+        if let Some(input) = analysis_path {
+            paths.push(input.canonicalize().context("analysis input")?);
+        }
         if let Some(input) = &o.seed {
             paths.push(input.canonicalize()?)
         }
@@ -780,6 +812,9 @@ fn main() -> Result<()> {
     let meta: Value = serde_json::from_slice(&fs::read(&o.tensor).context("tensor input")?)?;
     let t: wide::Tensor = serde_json::from_value(meta.clone())?;
     t.validate()?;
+    let guide = analysis_path
+        .map(|path| analysis::load(path, &t))
+        .transpose()?;
     ensure!(
         cap.is_none_or(|r| r <= u32::MAX as usize),
         "cap out of range"
@@ -882,14 +917,16 @@ fn main() -> Result<()> {
             cap,
             revalidate_secs,
             orbit_propagate: orbit_propagate.is_some(),
+            analysis_secs,
         },
         o.time_limit,
         history.as_ref(),
         backend.as_ref(),
     )?;
-    Arc::get_mut(&mut live.activity)
-        .context("search activity is already shared")?
-        .frontier = frontier;
+    let activity = Arc::get_mut(&mut live.activity)
+        .context("search activity is already shared")?;
+    activity.frontier = frontier;
+    activity.analysis = guide;
     let p = Problem {
         t,
         meta,
@@ -921,6 +958,10 @@ fn main() -> Result<()> {
         });
         let mut stop_announced = false;
         let mut next = Instant::now() + Duration::from_secs(5);
+        let mut profile_timer = analysis_secs.filter(|&s| s > 0).map(|s| {
+            let interval = Duration::from_secs(s);
+            (Instant::now() + interval, interval)
+        });
         while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
             rx.recv_timeout(Duration::from_millis(100))
         {
@@ -933,6 +974,18 @@ fn main() -> Result<()> {
             } else {
                 p.control.check_markers()
             };
+            let update = update.and_then(|_| {
+                if let Some((due, interval)) = &mut profile_timer
+                    && Instant::now() >= *due
+                {
+                    p.lock().publish_profile()?;
+                    *due += *interval;
+                    if *due <= Instant::now() {
+                        *due = Instant::now() + *interval;
+                    }
+                }
+                Ok(())
+            });
             if let Err(err) = update {
                 // A failed heartbeat must not discard the worker's checkpoint.
                 p.control.interrupted.store(true, Relaxed);
@@ -992,6 +1045,12 @@ fn main() -> Result<()> {
         && let Some(stats) = p.lock().activity.frontier.orbit_propagate()
     {
         out["orbit_propagate"] = json!(stats);
+    }
+    if let Ok(out) = &mut result
+        && let Some(guide) = &p.lock().activity.analysis
+    {
+        out["analysis"] = json!(guide.stats());
+        out["analysis"]["profile"] = json!(guide.profile());
     }
     checkpoint?;
     let stopped = p.control.finish(&p.lock().summary())?;

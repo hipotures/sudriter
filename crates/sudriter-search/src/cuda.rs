@@ -477,16 +477,22 @@ fn expand_coupled_window(
     }
 }
 
-/// Partition `terms` into a `k`-term local window and its complement using
+/// Without a guide, partition `terms` into a `k`-term local window and its complement using
 /// 50% factor-coupled BFS, 30% single-contraction-slice neighborhood, and 20%
 /// uniform random sampling for diversity.
-fn select_local_window(terms: &[Term], k: usize, rng: &mut Rng) -> (Vec<Term>, Vec<Term>) {
+fn select_local_window(
+    terms: &[Term],
+    k: usize,
+    rng: &mut Rng,
+    guide: Option<&crate::analysis::Guide>,
+) -> (Vec<Term>, Vec<Term>) {
     let n = terms.len();
     if n <= k {
         return (terms.to_vec(), Vec::new());
     }
+    let guided = guide.and_then(|g| g.window(terms, k, rng, false));
     let mode = rng.below(10);
-    if mode >= 8 {
+    if guided.is_none() && mode >= 8 {
         let mut sample = terms.to_vec();
         for i in 0..k {
             let j = i + rng.below(sample.len() - i);
@@ -497,7 +503,12 @@ fn select_local_window(terms: &[Term], k: usize, rng: &mut Rng) -> (Vec<Term>, V
     }
     let mut chosen = vec![false; n];
     let mut selected = Vec::with_capacity(k);
-    if mode >= 5 {
+    if let Some(indices) = guided {
+        for i in indices {
+            chosen[i] = true;
+            selected.push(i);
+        }
+    } else if mode >= 5 {
         // Single-contraction-slice neighborhood along an active coordinate bit.
         let axis = rng.below(3);
         let active = terms.iter().fold(0u32, |acc, t| acc | t[axis]);
@@ -1019,7 +1030,9 @@ impl Cuda {
                 subtask.is_none() && slot >= start && last.elapsed() >= Duration::from_millis(160);
             let (pop, kind, target) = if local {
                 if slot == start || local_population.is_none() {
-                    let (sample, rest) = select_local_window(best, LOCAL_TERMS, &mut rng);
+                    let (sample, rest) = select_local_window(
+                        best, LOCAL_TERMS, &mut rng, req.activity.analysis.as_ref(),
+                    );
                     if let Some(pop) = &mut local_population {
                         // Replace all walks and the complementary terms
                         // together. The register width is unchanged.
@@ -1127,6 +1140,11 @@ impl Cuda {
                         req.input.verified(&v),
                         "invalid intermediate CUDA decomposition"
                     );
+                    if let Some(guide) = &req.activity.analysis
+                        && v.len() == best.len()
+                    {
+                        guide.observe(&v);
+                    }
                     if anchors.insert(v.clone()) && active {
                         bridge.submit(kind, v);
                     }
@@ -1170,7 +1188,7 @@ mod tests {
             expected.sort_unstable();
             let mut shared_pairs = 0usize;
             for _ in 0..32 {
-                let (sample, rest) = select_local_window(&terms, LOCAL_TERMS, &mut rng);
+                let (sample, rest) = select_local_window(&terms, LOCAL_TERMS, &mut rng, None);
                 assert_eq!(sample.len(), LOCAL_TERMS);
                 assert_eq!(sample.len() + rest.len(), terms.len());
                 let mut combined = sample.clone();
