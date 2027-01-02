@@ -63,8 +63,9 @@ pub enum RuleId {
     SubspaceConflict,
     SimultaneousLifts,
     HyperedgeConflict,
+    OutputTransfer,
 }
-pub const N: usize = 38;
+pub const N: usize = 39;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -104,6 +105,7 @@ pub const NAMES: [&str; N] = [
     "SubspaceConflict",
     "SimultaneousLifts",
     "HyperedgeConflict",
+    "OutputTransfer",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);

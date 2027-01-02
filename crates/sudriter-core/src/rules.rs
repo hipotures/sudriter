@@ -88,6 +88,8 @@ pub mod subspace_conflict;
 pub mod simultaneous_lifts;
 #[path = "rules/hyperedge_conflict.rs"]
 pub mod hyperedge_conflict;
+#[path = "rules/output_transfer.rs"]
+pub mod output_transfer;
 
 // Ordered in three cost tiers while keeping RuleId discriminants 0..37 and
 // rule_slots untouched for checkpoint compatibility:
@@ -118,7 +120,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 33] = [
+const ROOTS: [&dyn Rule; 34] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -153,6 +155,7 @@ const ROOTS: [&dyn Rule; 33] = [
     &orbit_transport::OrbitTransport,
     &subspace_conflict::SubspaceConflict,
     &hyperedge_conflict::HyperedgeConflict,
+    &output_transfer::OutputTransfer,
     // Tier 2
     &mixed_grid::MixedGrid,
 ];
@@ -197,7 +200,8 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::SharedProducts
         | RuleId::OrbitTransport
         | RuleId::SubspaceConflict
-        | RuleId::HyperedgeConflict => RuleTier::One,
+        | RuleId::HyperedgeConflict
+        | RuleId::OutputTransfer => RuleTier::One,
         RuleId::MixedGrid => RuleTier::Two,
         _ => RuleTier::One,
     }
@@ -244,6 +248,9 @@ fn root_slice(id: RuleId, b: &Budget) -> Budget {
         }
         RuleTier::One if id == RuleId::SubspaceConflict || id == RuleId::HyperedgeConflict => {
             (remaining / 2).min(Duration::from_secs(3))
+        }
+        RuleTier::One if id == RuleId::OutputTransfer => {
+            (remaining / 2).min(Duration::from_secs(2))
         }
         RuleTier::One | RuleTier::Two => (remaining / 6).min(Duration::from_millis(500)),
     };

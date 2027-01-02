@@ -87,6 +87,10 @@ fn damage(t: &TensorF2, r: usize, bytes: &[u8]) {
                 *a = 3;
             }
         }
+        Step::OutputTransfer(w) => {
+            assert!(verify_bytes(t, r + 1, bytes).is_err());
+            w.masks[0][0] = 0;
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
     let z = encode(t, r, &step).unwrap().0;

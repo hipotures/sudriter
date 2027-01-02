@@ -623,7 +623,7 @@ fn large_root_reports_real_skips_and_rechecks_packing_on_resume() {
             .filter(|row| row["action"] == "Called")
             .map(|r| r["rule"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(called, ["Concision", "Capacity", "Packing", "SimultaneousLifts"]);
+        assert_eq!(called, ["Concision", "Capacity", "Packing", "SimultaneousLifts", "OutputTransfer"]);
         for row in rows {
             assert_eq!(row["shape"], "10×10×16");
             assert_eq!(row["target"], 32);

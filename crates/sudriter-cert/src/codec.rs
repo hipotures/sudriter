@@ -180,6 +180,14 @@ impl<W: Write> Output<W> {
                     self.node(&rep.proof, d + 1)?;
                 }
             }
+            Step::OutputTransfer(w) => {
+                let pidx = crate::output_transfer::perm_index(w.perm)?;
+                self.put(&[39, pidx])?;
+                self.list(&w.pack_meta()?)?;
+                for child in &w.children {
+                    self.node(child, d + 1)?;
+                }
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -504,6 +512,28 @@ impl<'a> Input<'a> {
                         root,
                     }),
                 )
+            }
+            39 => {
+                let pidx = self.byte()?;
+                let perm = crate::output_transfer::perm_from_index(pidx)?;
+                let len = self.int(crate::output_transfer::MAX_BYTES as u32)?;
+                let buf = self.take(len as usize)?;
+                let (meta, num_children) =
+                    crate::output_transfer::Witness::unpack_meta(perm, buf)?;
+                let mut children = Vec::with_capacity(num_children);
+                for _ in 0..num_children {
+                    children.push(self.node(d + 1)?);
+                }
+                Step::OutputTransfer(Box::new(crate::output_transfer::Witness {
+                    perm: meta.perm,
+                    degree: meta.degree,
+                    poly: meta.poly,
+                    masks: meta.masks,
+                    transfers: meta.transfers,
+                    free: meta.free,
+                    mode: meta.mode,
+                    children,
+                }))
             }
             16 => {
                 let a = self.byte()?;
