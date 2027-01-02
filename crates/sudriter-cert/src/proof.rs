@@ -53,6 +53,7 @@ pub enum Step {
     PencilDual(u8, Box<crate::pencil_dual::Witness>),
     SubspaceConflict(u8, Box<crate::subspace_conflict::Witness>),
     SimultaneousLifts(Box<crate::simultaneous_lifts::Witness>),
+    HyperedgeConflict(u8, Box<crate::hyperedge_conflict::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -61,6 +62,7 @@ impl Step {
             Self::FactorRankCoverage(_, w) => w.child.cells(),
             Self::OrbitTransport(_, w) => w.reps.iter().map(|r| 1 + r.proof.cells()).sum(),
             Self::SubspaceConflict(_, w) => w.reps.iter().map(|r| 1 + r.proof.cells()).sum(),
+            Self::HyperedgeConflict(_, w) => w.reps.iter().map(|r| 1 + r.proof.cells()).sum(),
             Self::Swap(_, p) | Self::Project(_, _, p) => p.cells(),
             Self::Cover(_, _, v) => v.iter().map(|p| 1 + p.cells()).sum(),
             Self::Grid(g) => g.cells.iter().flatten().map(|p| 1 + p.cells()).sum(),
@@ -100,6 +102,7 @@ impl Step {
             Self::PencilDual(..) => "PencilDual",
             Self::SubspaceConflict(..) => "SubspaceConflict",
             Self::SimultaneousLifts(..) => "SimultaneousLifts",
+            Self::HyperedgeConflict(..) => "HyperedgeConflict",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -209,6 +212,9 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
             crate::subspace_conflict::verify(t, axis(a)?, r, w, depth, check)?
         }
         Step::SimultaneousLifts(w) => crate::simultaneous_lifts::verify(t, r, w)?,
+        Step::HyperedgeConflict(a, w) => {
+            crate::hyperedge_conflict::verify(t, axis(a)?, r, w, depth, check)?
+        }
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

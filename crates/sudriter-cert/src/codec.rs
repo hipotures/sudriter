@@ -172,6 +172,14 @@ impl<W: Write> Output<W> {
                 self.put(&[37])?;
                 self.list(&w.pack()?)?;
             }
+            Step::HyperedgeConflict(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[38, *a])?;
+                self.list(&w.pack_meta()?)?;
+                for rep in &w.reps {
+                    self.node(&rep.proof, d + 1)?;
+                }
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -474,6 +482,28 @@ impl<'a> Input<'a> {
                 Step::SimultaneousLifts(crate::simultaneous_lifts::Witness::unpack(
                     self.take(len as usize)?,
                 )?)
+            }
+            38 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::hyperedge_conflict::MAX_BYTES as u32)?;
+                let buf = self.take(len as usize)?;
+                let (actions, headers, phi, root) =
+                    crate::hyperedge_conflict::Witness::unpack_meta(buf)?;
+                let mut reps = Vec::with_capacity(headers.len());
+                for meta in headers {
+                    let proof = self.node(d + 1)?;
+                    reps.push(crate::subspace_conflict::Rep { meta, proof });
+                }
+                Step::HyperedgeConflict(
+                    a,
+                    Box::new(crate::hyperedge_conflict::Witness {
+                        actions,
+                        reps,
+                        phi,
+                        root,
+                    }),
+                )
             }
             16 => {
                 let a = self.byte()?;

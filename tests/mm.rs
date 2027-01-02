@@ -79,6 +79,14 @@ fn damage(t: &TensorF2, r: usize, bytes: &[u8]) {
             assert!(verify_bytes(t, r + 1, bytes).is_err());
             w.masks[0][0] = 0;
         }
+        Step::HyperedgeConflict(a, w) => {
+            assert!(verify_bytes(t, r + 1, bytes).is_err());
+            if !w.reps.is_empty() {
+                w.reps.pop();
+            } else {
+                *a = 3;
+            }
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
     let z = encode(t, r, &step).unwrap().0;

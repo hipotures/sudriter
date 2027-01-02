@@ -86,8 +86,10 @@ pub mod pencil_dual;
 pub mod subspace_conflict;
 #[path = "rules/simultaneous_lifts.rs"]
 pub mod simultaneous_lifts;
+#[path = "rules/hyperedge_conflict.rs"]
+pub mod hyperedge_conflict;
 
-// Ordered in three cost tiers while keeping RuleId discriminants 0..36 and
+// Ordered in three cost tiers while keeping RuleId discriminants 0..37 and
 // rule_slots untouched for checkpoint compatibility:
 //   Tier 0: fast leaf / algebraic / coding / LP rules
 //   Tier 1: bounded combinatorial / symmetry reducers
@@ -116,7 +118,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 32] = [
+const ROOTS: [&dyn Rule; 33] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -150,6 +152,7 @@ const ROOTS: [&dyn Rule; 32] = [
     &shared_products::SharedProducts,
     &orbit_transport::OrbitTransport,
     &subspace_conflict::SubspaceConflict,
+    &hyperedge_conflict::HyperedgeConflict,
     // Tier 2
     &mixed_grid::MixedGrid,
 ];
@@ -193,7 +196,8 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::RestrictedRQ
         | RuleId::SharedProducts
         | RuleId::OrbitTransport
-        | RuleId::SubspaceConflict => RuleTier::One,
+        | RuleId::SubspaceConflict
+        | RuleId::HyperedgeConflict => RuleTier::One,
         RuleId::MixedGrid => RuleTier::Two,
         _ => RuleTier::One,
     }
@@ -220,6 +224,7 @@ fn skip_when_packing_done(id: RuleId) -> bool {
             | RuleId::IntegerCuts
             | RuleId::OrbitTransport
             | RuleId::SubspaceConflict
+            | RuleId::HyperedgeConflict
     )
 }
 
@@ -237,7 +242,7 @@ fn root_slice(id: RuleId, b: &Budget) -> Budget {
         RuleTier::One if id == RuleId::SharedProducts => {
             (remaining / 2).min(Duration::from_secs(10))
         }
-        RuleTier::One if id == RuleId::SubspaceConflict => {
+        RuleTier::One if id == RuleId::SubspaceConflict || id == RuleId::HyperedgeConflict => {
             (remaining / 2).min(Duration::from_secs(3))
         }
         RuleTier::One | RuleTier::Two => (remaining / 6).min(Duration::from_millis(500)),

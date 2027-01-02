@@ -21,6 +21,7 @@ pub mod orbit_transport;
 pub mod pencil_dual;
 pub mod subspace_conflict;
 pub mod simultaneous_lifts;
+pub mod hyperedge_conflict;
 mod pair_packing;
 pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;

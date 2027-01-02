@@ -81,6 +81,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         RuleId::SimultaneousLifts => format!(
             "No eligible simultaneous-lifts axis (dim 3…10) among {a}, {b}, {c} at target {cap}"
         ),
+        RuleId::HyperedgeConflict => format!(
+            "No eligible hyperedge-conflict axis among {a}, {b}, {c} at target {cap}"
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

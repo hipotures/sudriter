@@ -150,7 +150,7 @@ pub fn subspace_quotient_map(n: usize, basis: &[u32]) -> Vec<u32> {
 }
 
 /// Enumerate all nonzero vectors in `span(basis)` into `out` (reusing allocation).
-fn mark_span_nonzero(basis: &[u32], out: &mut Vec<usize>) {
+pub(crate) fn mark_span_nonzero(basis: &[u32], out: &mut Vec<usize>) {
     out.clear();
     let k = basis.len();
     let total = 1usize << k;
@@ -496,6 +496,16 @@ pub fn verify_subspace_closure(
     actions: &[Action],
     reps: &[RepMeta],
 ) -> Result<Vec<(Vec<u32>, usize)>> {
+    verify_subspace_closure_with_limit(t, axis, actions, reps, MAX_SUBSPACES)
+}
+
+pub(crate) fn verify_subspace_closure_with_limit(
+    t: &TensorF2,
+    axis: usize,
+    actions: &[Action],
+    reps: &[RepMeta],
+    max_subspaces: usize,
+) -> Result<Vec<(Vec<u32>, usize)>> {
     ensure!(axis < 3, "invalid subspace conflict axis");
     let n = t.dims[axis];
     ensure!(
@@ -564,7 +574,7 @@ pub fn verify_subspace_closure(
             continue;
         }
         ensure!(
-            visited.len() < MAX_SUBSPACES,
+            visited.len() < max_subspaces,
             "subspace orbit closure exceeded MAX_SUBSPACES"
         );
         visited.insert(key.clone(), l_s);
@@ -585,7 +595,7 @@ pub fn verify_subspace_closure(
                     continue;
                 }
                 ensure!(
-                    visited.len() < MAX_SUBSPACES,
+                    visited.len() < max_subspaces,
                     "subspace orbit closure exceeded MAX_SUBSPACES"
                 );
                 visited.insert(next_key.clone(), cur_l);
@@ -689,7 +699,7 @@ fn verify_bounded_dual(
     Ok(())
 }
 
-fn block_cost(p: usize, q: usize, phi: &[u32], x: u32) -> u16 {
+pub(crate) fn block_cost(p: usize, q: usize, phi: &[u32], x: u32) -> u16 {
     let mut rows = [0u32; MAX_BLOCK_DIM];
     for (i, slot) in rows[..p].iter_mut().enumerate() {
         let mut rm = 0u32;
