@@ -53,6 +53,20 @@ fn damage(t: &TensorF2, r: usize, bytes: &[u8]) {
             assert!(verify_bytes(t, r + 1, bytes).is_err());
             *a = 3;
         }
+        Step::PencilDual(a, w) => {
+            assert!(verify_bytes(t, r + 1, bytes).is_err());
+            if let Some(pos) = w
+                .cuts
+                .iter()
+                .position(|c| matches!(c.cut, sudriter_cert::pencil_dual::Cut::Pencil { .. }))
+            {
+                if let sudriter_cert::pencil_dual::Cut::Pencil { l, .. } = &mut w.cuts[pos].cut {
+                    l[0] ^= l[1];
+                }
+            } else {
+                *a = 3;
+            }
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
     let z = encode(t, r, &step).unwrap().0;

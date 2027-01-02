@@ -72,6 +72,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         RuleId::OrbitTransport => format!(
             "No eligible symmetry-cover axis among {a}, {b}, {c} at target {cap}"
         ),
+        RuleId::PencilDual => format!(
+            "No eligible pencil-dual axis (dim 2…6) among {a}, {b}, {c}"
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

@@ -155,6 +155,11 @@ impl<W: Write> Output<W> {
                     self.node(&rep.proof, d + 1)?;
                 }
             }
+            Step::PencilDual(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[35, *a])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -420,6 +425,15 @@ impl<'a> Input<'a> {
                         actions,
                         reps,
                     }),
+                )
+            }
+            35 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::pencil_dual::MAX_BYTES as u32)?;
+                Step::PencilDual(
+                    a,
+                    crate::pencil_dual::Witness::unpack(self.take(len as usize)?)?,
                 )
             }
             16 => {

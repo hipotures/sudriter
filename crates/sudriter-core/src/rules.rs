@@ -80,16 +80,19 @@ pub mod integer_cuts;
 pub mod shared_products;
 #[path = "rules/orbit_transport.rs"]
 pub mod orbit_transport;
+#[path = "rules/pencil_dual.rs"]
+pub mod pencil_dual;
 
-// Ordered in three cost tiers while keeping RuleId discriminants 0..34 and
+// Ordered in three cost tiers while keeping RuleId discriminants 0..35 and
 // rule_slots untouched for checkpoint compatibility:
 //   Tier 0: fast leaf / algebraic / coding / LP rules
 //   Tier 1: bounded combinatorial / symmetry reducers
 //   Tier 2: heavy grid search
-const TIER0_ROOTS: [&dyn Rule; 20] = [
+const TIER0_ROOTS: [&dyn Rule; 21] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
+    &pencil_dual::PencilDual,
     &span_cut::SpanCut,
     &weights_1c::Weights1C,
     &packing::Packing,
@@ -109,11 +112,12 @@ const TIER0_ROOTS: [&dyn Rule; 20] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 29] = [
+const ROOTS: [&dyn Rule; 30] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
+    &pencil_dual::PencilDual,
     &span_cut::SpanCut,
     &weights_1c::Weights1C,
     &packing::Packing,
@@ -156,6 +160,7 @@ fn rule_tier(id: RuleId) -> RuleTier {
         RuleId::Concision
         | RuleId::Contraction
         | RuleId::Capacity
+        | RuleId::PencilDual
         | RuleId::SpanCut
         | RuleId::Weights1C
         | RuleId::Packing
@@ -421,6 +426,20 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
             && lb > best_lower
             && lb <= high + 1
         {
+            best_lower = lb;
+            best = Some((lb, step));
+        }
+    }
+
+    // 1b. Certified PencilDual LP bound (closes all MM 2x2xn in a single shot).
+    if best_lower <= high
+        && !pb.expired()
+        && let Some((lb, axis, w)) = pencil_dual::lower_bound_until(t, None, &pb)
+        && lb > best_lower
+        && lb <= high + 1
+    {
+        let step = Step::PencilDual(axis, w);
+        if sudriter_cert::verify(t, lb - 1, &step).is_ok() {
             best_lower = lb;
             best = Some((lb, step));
         }

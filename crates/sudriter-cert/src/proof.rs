@@ -50,6 +50,7 @@ pub enum Step {
     IntegerCuts(u8, Box<crate::integer_cuts::Witness>),
     SharedProducts(u8, crate::shared_products::Witness),
     OrbitTransport(u8, Box<crate::orbit_transport::Witness>),
+    PencilDual(u8, Box<crate::pencil_dual::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -93,6 +94,7 @@ impl Step {
             Self::IntegerCuts(..) => "IntegerCuts",
             Self::SharedProducts(..) => "SharedProducts",
             Self::OrbitTransport(..) => "OrbitTransport",
+            Self::PencilDual(..) => "PencilDual",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -197,6 +199,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         Step::OrbitTransport(a, w) => {
             crate::orbit_transport::verify(t, axis(a)?, r, w, depth, check)?
         }
+        Step::PencilDual(a, w) => crate::pencil_dual::verify(t, axis(a)?, r, w)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

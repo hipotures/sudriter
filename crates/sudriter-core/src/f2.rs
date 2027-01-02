@@ -59,8 +59,9 @@ pub enum RuleId {
     IntegerCuts,
     SharedProducts,
     OrbitTransport,
+    PencilDual,
 }
-pub const N: usize = 34;
+pub const N: usize = 35;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -96,6 +97,7 @@ pub const NAMES: [&str; N] = [
     "IntegerCuts",
     "SharedProducts",
     "OrbitTransport",
+    "PencilDual",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);
