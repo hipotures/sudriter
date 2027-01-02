@@ -224,11 +224,19 @@ impl Snapshot {
         for chunk in self.deferred.make_contiguous().chunks(ROWS) {
             writer.emit(Kind::Deferred, chunk)?;
         }
+        let uses_v6 = self.uses_v6();
         self.deferred = Default::default();
         self.nodes = Vec::new();
         self.lifts = Default::default();
         // A v4 reader assumes the old charges even when all proofs fit inline.
-        self.version = if self.compact_charges { 5 } else { 4 };
+        // Preserve v5 when no node uses GenerateOrbit or OrbitCover.
+        self.version = if uses_v6 {
+            6
+        } else if self.compact_charges {
+            5
+        } else {
+            4
+        };
         std::mem::take(&mut self.pages).save(&mut writer)?;
         self.blocks = Some(writer.index);
         Ok(self)
@@ -274,7 +282,7 @@ impl Snapshot {
         directory: Option<&Path>,
         mut read: impl FnMut(&str, u64, usize) -> Result<Vec<u8>>,
     ) -> Result<()> {
-        if !matches!(self.version, 3..=5) {
+        if !matches!(self.version, 3..=6) {
             ensure!(self.blocks.is_none(), "unexpected block index");
             return Ok(());
         }
@@ -309,12 +317,12 @@ impl Snapshot {
         for b in &index.0 {
             ensure!(
                 b.rebase.is_empty()
-                    || (self.version == 5 && b.kind == Kind::Closed && b.rebase.len() <= ROWS / 8),
+                    || (self.version >= 5 && b.kind == Kind::Closed && b.rebase.len() <= ROWS / 8),
                 "invalid leaf mapping"
             );
             if b.kind == Kind::Proof {
                 ensure!(
-                    self.version == 5 && self.compact_charges && b.page.is_some(),
+                    self.version >= 5 && self.compact_charges && b.page.is_some(),
                     "bad proof page index"
                 );
                 proof_charge = proof_charge.saturating_add(pages::charge(b) as u64);
@@ -350,7 +358,7 @@ impl Snapshot {
             let compressed = read(&b.pack, b.offset, b.size)?;
             let bytes = b.decode(&compressed)?;
             let rows = decode::<(usize, Node)>(&bytes)?;
-            let leaves = self.version == 5
+            let leaves = self.version >= 5
                 && b.kind == Kind::Closed
                 && rows.iter().all(|(_, n)| n.closed() && n.edges.is_empty());
             ensure!(
@@ -404,7 +412,7 @@ impl Snapshot {
             .collect::<Option<_>>()
             .context("missing frontier node")?;
         // Load summaries once, after all handles have their final node IDs.
-        if self.version == 5 {
+        if self.version >= 5 {
             self.pages
                 .load(&self.nodes, &index, directory, limit, read)?;
         }

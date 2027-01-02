@@ -82,11 +82,12 @@ impl Scheduler<'_> {
     }
 
     pub(super) fn obsolete(node: &Node) -> usize {
-        match node.phase {
+        match &node.phase {
             Phase::Refuted(Recipe::Cover(a, _)) => node
                 .edges
                 .len()
-                .saturating_sub(1usize << (node.tensor.dims[a] - 1)),
+                .saturating_sub(1usize << (node.tensor.dims[*a] - 1)),
+            Phase::Refuted(Recipe::OrbitCover(d)) => node.edges.len().saturating_sub(d.reps.len()),
             Phase::Refuted(_) | Phase::Witness(..) => node.edges.len(),
             _ => 0,
         }
@@ -251,9 +252,14 @@ impl Scheduler<'_> {
                 continue;
             }
             first_change = first_change.min(id);
-            match n.phase {
+            match &n.phase {
                 Phase::Refuted(Recipe::Cover(a, h)) => {
+                    let (a, h) = (*a, *h);
                     n.edges.retain(|e| e.axis == a && parity(e.x, h) == 1)
+                }
+                Phase::Refuted(Recipe::OrbitCover(d)) => {
+                    let reps = &d.reps;
+                    n.edges.retain(|e| reps.contains(&(e.axis as u8, e.x)));
                 }
                 Phase::Refuted(_) | Phase::Witness(..) => n.edges.clear(),
                 _ => unreachable!(),

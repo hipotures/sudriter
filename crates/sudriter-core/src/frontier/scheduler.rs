@@ -139,6 +139,8 @@ fn slice_model(t: &TensorF2, cap: usize, b: &Budget) -> Option<Vec<Term>> {
 }
 
 #[cfg(test)]
+mod orbit_tests;
+#[cfg(test)]
 mod overflow_tests;
 
 // When the graph cannot admit a child, try to construct a parent model
@@ -420,6 +422,7 @@ impl Bucket {
 type Shard = HashMap<u64, Bucket>;
 
 struct Proposal {
+    axis: usize,
     x: u32,
     tensor: TensorF2,
     hash: u64,
@@ -429,6 +432,7 @@ enum Work {
     Explore {
         packing_done: bool,
         revision: u64,
+        depth: usize,
         fresh: bool,
         excluded: [Vec<u32>; 3],
         feasible: [Vec<u32>; 3],
@@ -467,7 +471,7 @@ enum Update {
     Local(
         u64,
         RuleOutcome<Refutation>,
-        Option<(usize, u32)>,
+        Option<geometry::CoverChoice>,
         bool,
         Vec<Proposal>,
     ),
@@ -513,6 +517,7 @@ impl Work {
             Self::Explore {
                 packing_done,
                 revision,
+                depth,
                 fresh,
                 excluded,
                 feasible,
@@ -532,24 +537,57 @@ impl Work {
                     }
                 };
                 let cover = if matches!(result, RuleOutcome::Open) && s.cap() > 0 {
-                    geometry::choose_cover(s.tensor(), s.cap(), &excluded, &feasible)
+                    geometry::choose_cover_or_orbit(
+                        s.tensor(),
+                        s.cap(),
+                        depth,
+                        &excluded,
+                        &feasible,
+                        &b,
+                    )
                 } else {
                     None
                 };
                 // Canonicalize a small prefix in worker-local storage. Only
                 // the coordinator can admit it, after checking the revision.
                 let mut proposals = Vec::new();
-                if fresh && let Some((axis, h)) = cover {
-                    let mut next = 1;
-                    while proposals.len() < 4 && !b.expired() {
-                        let Some(x) = geometry::next_direction(s.tensor().dims[axis], h, next)
-                        else {
-                            break;
-                        };
-                        let tensor = geometry::child(s.tensor(), axis, x).0;
-                        let hash = key(&tensor, s.cap() - 1);
-                        proposals.push(Proposal { x, tensor, hash });
-                        next = u64::from(x) + 1;
+                if fresh {
+                    match &cover {
+                        Some(geometry::CoverChoice::Plain(axis, h)) => {
+                            let mut next = 1;
+                            while proposals.len() < 4 && !b.expired() {
+                                let Some(x) =
+                                    geometry::next_direction(s.tensor().dims[*axis], *h, next)
+                                else {
+                                    break;
+                                };
+                                let tensor = geometry::child(s.tensor(), *axis, x).0;
+                                let hash = key(&tensor, s.cap() - 1);
+                                proposals.push(Proposal {
+                                    axis: *axis,
+                                    x,
+                                    tensor,
+                                    hash,
+                                });
+                                next = u64::from(x) + 1;
+                            }
+                        }
+                        Some(geometry::CoverChoice::Orbit(plan)) => {
+                            for &(ra, rx) in plan.reps.iter().take(4) {
+                                if b.expired() {
+                                    break;
+                                }
+                                let tensor = geometry::child(s.tensor(), ra as usize, rx).0;
+                                let hash = key(&tensor, s.cap() - 1);
+                                proposals.push(Proposal {
+                                    axis: ra as usize,
+                                    x: rx,
+                                    tensor,
+                                    hash,
+                                });
+                            }
+                        }
+                        None => (),
                     }
                 }
                 Update::Local(revision, result, cover, b.expired(), proposals)
@@ -743,6 +781,16 @@ impl<'a> Scheduler<'a> {
                     s.invalidate_cover(id, e);
                     s.schedule(id);
                 }
+            } else if let Phase::GenerateOrbit(ref data) = s.graph.nodes[id].phase {
+                let hit = s.graph.nodes[id].edges.iter().copied().find(|e| {
+                    matches!(s.graph.nodes[e.to].phase, Phase::Witness(..))
+                        && (data.reps.contains(&(e.axis as u8, e.x))
+                            || (e.axis == data.axis && parity(e.x, data.h) != 0))
+                });
+                if let Some(e) = hit {
+                    s.invalidate_cover(id, e);
+                    s.schedule(id);
+                }
             }
         }
         while let Some((parent, edge)) = s.graph.deferred.pop_front() {
@@ -796,7 +844,7 @@ impl<'a> Scheduler<'a> {
     fn queue_gap(root: &Node, node: &Node) -> usize {
         let dims = node.tensor.dims;
         let gap = node.cap.saturating_sub(dims.into_iter().max().unwrap());
-        if gap <= 5 || !matches!(node.phase, Phase::Generate { .. }) {
+        if gap <= 5 || !matches!(node.phase, Phase::Generate { .. } | Phase::GenerateOrbit(_)) {
             return gap;
         }
         let depth = root.cap.saturating_sub(node.cap);
@@ -882,6 +930,17 @@ impl<'a> Scheduler<'a> {
         (self.limit / 32).min(1 << 20)
     }
 
+    pub(super) fn set_phase(&mut self, id: Id, phase: Phase) {
+        let old = self.graph.nodes[id].bytes();
+        self.graph.nodes[id].phase = phase;
+        let new = self.graph.nodes[id].bytes();
+        if new > old {
+            self.graph.metrics.bytes += (new - old) as u64;
+        } else if old > new {
+            self.release(old - new);
+        }
+    }
+
     /// The hash is only a bucket selector. Full bits must agree, including
     /// on a cache hit that will be used to construct a certificate.
     pub(super) fn connect(&mut self, parent: Id, axis: usize, x: u32) -> Option<Edge> {
@@ -889,11 +948,24 @@ impl<'a> Scheduler<'a> {
         let cap = node.cap - 1;
         let (tensor, _) = geometry::child(&node.tensor, axis, x);
         let hash = key(&tensor, cap);
-        self.admit(parent, axis, Proposal { x, tensor, hash })
+        self.admit(
+            parent,
+            Proposal {
+                axis,
+                x,
+                tensor,
+                hash,
+            },
+        )
     }
 
-    fn admit(&mut self, parent: Id, axis: usize, proposal: Proposal) -> Option<Edge> {
-        let Proposal { x, tensor, hash } = proposal;
+    fn admit(&mut self, parent: Id, proposal: Proposal) -> Option<Edge> {
+        let Proposal {
+            axis,
+            x,
+            tensor,
+            hash,
+        } = proposal;
         let cap = self.graph.nodes[parent].cap - 1;
         let edge_bytes = Node::edge_bytes(cap);
         let found = self.index[hash as usize % SHARDS]
@@ -1034,9 +1106,8 @@ impl<'a> Scheduler<'a> {
             self.invalidate_cover(parent, e);
             self.enqueue_orbit(parent, e, witness);
         }
-        let p = &mut self.graph.nodes[parent];
-        p.revision = p.revision.wrapping_add(1);
-        p.phase = Phase::Revisit;
+        self.graph.nodes[parent].revision = self.graph.nodes[parent].revision.wrapping_add(1);
+        self.set_phase(parent, Phase::Revisit);
         self.schedule(parent);
     }
     pub(super) fn settle(&mut self, id: Id, phase: Phase) {
@@ -1155,6 +1226,72 @@ impl<'a> Scheduler<'a> {
         }
     }
 
+    fn generate_orbit(&mut self, id: Id, exchange: &dyn Exchange) {
+        let mut next_edge = None;
+        let mut finished = false;
+        {
+            let node = &self.graph.nodes[id];
+            let Phase::GenerateOrbit(ref data) = node.phase else {
+                return;
+            };
+            let mut next = data.next;
+            for _ in 0..64 {
+                let Some(&(ra, rx)) = data.reps.get(next) else {
+                    finished = true;
+                    break;
+                };
+                if node.edge(ra as usize, rx).is_some() {
+                    next += 1;
+                    continue;
+                }
+                next_edge = Some((ra as usize, rx, next));
+                break;
+            }
+            if next_edge.is_none() && !finished {
+                if let Phase::GenerateOrbit(ref mut data) = self.graph.nodes[id].phase {
+                    data.next = next;
+                }
+                self.schedule(id);
+                return;
+            }
+        }
+        if let Some((ra, rx, next)) = next_edge {
+            if let Phase::GenerateOrbit(ref mut data) = self.graph.nodes[id].phase {
+                data.next = next;
+            }
+            let Some(e) = self.connect(id, ra, rx) else {
+                return;
+            };
+            self.inspect_child(e, exchange);
+            if let Phase::GenerateOrbit(ref mut data) = self.graph.nodes[id].phase {
+                data.next = next + 1;
+            }
+            if matches!(self.graph.nodes[id].phase, Phase::GenerateOrbit(_)) {
+                self.schedule(id);
+            }
+            return;
+        }
+        if finished {
+            let data = match &self.graph.nodes[id].phase {
+                Phase::GenerateOrbit(d) => OrbitCoverData {
+                    axis: d.axis,
+                    h: d.h,
+                    actions: d.actions.clone(),
+                    reps: d.reps.clone(),
+                },
+                _ => return,
+            };
+            if self.graph.orbit_cover_refuted(id, &data.reps) {
+                if self.graph.orbit_cover_fits(id, &data) {
+                    self.settle(id, Phase::Refuted(Recipe::OrbitCover(Box::new(data))));
+                    return;
+                }
+                self.graph.metrics.proof_limits += 1;
+            }
+            self.set_phase(id, Phase::Waiting);
+        }
+    }
+
     fn inspect_child(&mut self, e: Edge, exchange: &dyn Exchange) {
         let child = &self.graph.nodes[e.to];
         if matches!(child.phase, Phase::Fresh)
@@ -1194,22 +1331,61 @@ impl<'a> Scheduler<'a> {
                 continue;
             }
             let node = &self.graph.nodes[id];
-            let Phase::Generate { axis, h, next } = node.phase else {
-                continue;
-            };
-            let mut cursor = next;
-            let mut xs = Vec::new();
-            for _ in 0..128 {
-                let Some(x) = geometry::next_direction(node.tensor.dims[axis], h, cursor) else {
-                    break;
-                };
-                if node.edge(axis, x).is_none() {
-                    xs.push(x);
+            match &node.phase {
+                Phase::Generate { axis, h, next } => {
+                    let mut cursor = *next;
+                    let mut xs = Vec::new();
+                    for _ in 0..128 {
+                        let Some(x) =
+                            geometry::next_direction(node.tensor.dims[*axis], *h, cursor)
+                        else {
+                            break;
+                        };
+                        if node.edge(*axis, x).is_none() {
+                            xs.push(x);
+                        }
+                        cursor = u64::from(x) + 1;
+                    }
+                    if !xs.is_empty() {
+                        return Some((id, Work::Trial { axis: *axis, xs }));
+                    }
                 }
-                cursor = u64::from(x) + 1;
-            }
-            if !xs.is_empty() {
-                return Some((id, Work::Trial { axis, xs }));
+                Phase::GenerateOrbit(data) => {
+                    let mut target_axis = data.axis;
+                    let mut xs: Vec<u32> = data.reps[data.next..]
+                        .iter()
+                        .filter(|&&(ra, rx)| {
+                            ra as usize == target_axis && node.edge(ra as usize, rx).is_none()
+                        })
+                        .take(128)
+                        .map(|&(_, rx)| rx)
+                        .collect();
+                    if xs.is_empty()
+                        && let Some(&(ra, _)) = data.reps[data.next..]
+                            .iter()
+                            .find(|&&(ra, rx)| node.edge(ra as usize, rx).is_none())
+                    {
+                        target_axis = ra as usize;
+                        xs = data.reps[data.next..]
+                            .iter()
+                            .filter(|&&(a, rx)| {
+                                a as usize == target_axis && node.edge(a as usize, rx).is_none()
+                            })
+                            .take(128)
+                            .map(|&(_, rx)| rx)
+                            .collect();
+                    }
+                    if !xs.is_empty() {
+                        return Some((
+                            id,
+                            Work::Trial {
+                                axis: target_axis,
+                                xs,
+                            },
+                        ));
+                    }
+                }
+                _ => continue,
             }
         }
         None
@@ -1307,8 +1483,13 @@ impl<'a> Scheduler<'a> {
             self.generate(id, axis, h, next, exchange);
             return Ok(None);
         }
+        if matches!(node.phase, Phase::GenerateOrbit(_)) {
+            self.generate_orbit(id, exchange);
+            return Ok(None);
+        }
         debug_assert!(!node.closed());
         let fresh = matches!(node.phase, Phase::Fresh);
+        let depth = self.graph.nodes[0].cap.saturating_sub(node.cap);
         let (excluded, feasible) = self.graph.masks(id);
         if id == 0 && exchange.enabled() {
             exchange.exclude(excluded.clone())
@@ -1341,6 +1522,7 @@ impl<'a> Scheduler<'a> {
             Work::Explore {
                 packing_done: self.links[id].packing_done,
                 revision: node.revision,
+                depth,
                 fresh,
                 excluded,
                 feasible,
@@ -1390,7 +1572,7 @@ impl<'a> Scheduler<'a> {
         let Some((recipe, summary)) = prepared else {
             self.graph.metrics.proof_limits += 1;
             if !optional {
-                self.graph.nodes[id].phase = Phase::Waiting;
+                self.set_phase(id, Phase::Waiting);
             }
             return Ok(());
         };
@@ -1490,40 +1672,96 @@ impl<'a> Scheduler<'a> {
                                 return Ok(());
                             }
                             let cursor = self.links[id].cursor();
-                            self.graph.nodes[id].phase =
-                                cover.map_or(Phase::Waiting, |(axis, h)| {
+                            match cover {
+                                None => {
+                                    self.set_phase(id, Phase::Waiting);
+                                }
+                                Some(geometry::CoverChoice::Plain(axis, h)) => {
                                     let next = match cursor {
                                         Some((a, mask, offset)) if (axis, h) == (a, mask) => offset,
                                         _ => 1,
                                     };
-                                    Phase::Generate { axis, h, next }
-                                });
-                            if let Some((axis, h)) = cover {
-                                if let Phase::Generate { next, .. } = self.graph.nodes[id].phase {
+                                    self.set_phase(id, Phase::Generate { axis, h, next });
                                     self.links[id].task_mut().cursor = Some((axis, h, next));
+                                    for proposal in proposals {
+                                        let x = proposal.x;
+                                        if !matches!(
+                                            self.graph.nodes[id].phase,
+                                            Phase::Generate { .. }
+                                        ) {
+                                            break;
+                                        }
+                                        if self.graph.nodes[id].revision != revision
+                                            || proposal.axis != axis
+                                            || self.graph.nodes[id].edge(axis, x).is_some()
+                                        {
+                                            break;
+                                        }
+                                        let Some(edge) = self.admit(id, proposal) else {
+                                            return Ok(());
+                                        };
+                                        self.inspect_child(edge, exchange);
+                                        if !matches!(
+                                            self.graph.nodes[id].phase,
+                                            Phase::Generate { .. }
+                                        ) {
+                                            break;
+                                        }
+                                        let next = u64::from(x) + 1;
+                                        self.links[id].task_mut().cursor = Some((axis, h, next));
+                                        self.graph.nodes[id].phase =
+                                            Phase::Generate { axis, h, next };
+                                    }
                                 }
-                                for proposal in proposals {
-                                    let x = proposal.x;
-                                    if !matches!(self.graph.nodes[id].phase, Phase::Generate { .. })
-                                    {
-                                        break;
-                                    }
-                                    if self.graph.nodes[id].revision != revision
-                                        || self.graph.nodes[id].edge(axis, x).is_some()
-                                    {
-                                        break;
-                                    }
-                                    let Some(edge) = self.admit(id, axis, proposal) else {
-                                        return Ok(());
+                                Some(geometry::CoverChoice::Orbit(plan)) => {
+                                    let old_charge = match &self.graph.nodes[id].phase {
+                                        Phase::GenerateOrbit(d) => orbit_charge(&d.actions, &d.reps),
+                                        _ => 0,
                                     };
-                                    self.inspect_child(edge, exchange);
-                                    if !matches!(self.graph.nodes[id].phase, Phase::Generate { .. })
-                                    {
-                                        break;
+                                    let new_charge = orbit_charge(&plan.actions, &plan.reps);
+                                    let delta = new_charge.saturating_sub(old_charge);
+                                    if !self.room(delta) {
+                                        self.postpone(id, delta);
+                                        return Ok(());
                                     }
-                                    let next = u64::from(x) + 1;
-                                    self.links[id].task_mut().cursor = Some((axis, h, next));
-                                    self.graph.nodes[id].phase = Phase::Generate { axis, h, next };
+                                    self.links[id].task_mut().cursor = None;
+                                    self.set_phase(
+                                        id,
+                                        Phase::GenerateOrbit(Box::new(OrbitState {
+                                            axis: plan.axis,
+                                            h: plan.h,
+                                            actions: plan.actions,
+                                            reps: plan.reps,
+                                            next: 0,
+                                        })),
+                                    );
+                                    for (idx, proposal) in proposals.into_iter().enumerate() {
+                                        let Phase::GenerateOrbit(ref data) =
+                                            self.graph.nodes[id].phase
+                                        else {
+                                            break;
+                                        };
+                                        if self.graph.nodes[id].revision != revision
+                                            || data.reps.get(idx)
+                                                != Some(&(proposal.axis as u8, proposal.x))
+                                            || self.graph.nodes[id]
+                                                .edge(proposal.axis, proposal.x)
+                                                .is_some()
+                                        {
+                                            break;
+                                        }
+                                        let Some(edge) = self.admit(id, proposal) else {
+                                            return Ok(());
+                                        };
+                                        self.inspect_child(edge, exchange);
+                                        if let Phase::GenerateOrbit(ref mut data) =
+                                            self.graph.nodes[id].phase
+                                        {
+                                            data.next = idx + 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1552,25 +1790,46 @@ impl<'a> Scheduler<'a> {
             return Ok(());
         }
         let (cuts, models) = self.graph.masks(0);
-        let cover = match root.phase {
-            Phase::Generate { axis, h, .. } => Some((axis, h)),
-            _ => geometry::choose_cover(&root.tensor, root.cap, &cuts, &models),
+        let cover = match &root.phase {
+            Phase::Generate { axis, h, .. } => Some(geometry::CoverChoice::Plain(*axis, *h)),
+            Phase::GenerateOrbit(d) => Some(geometry::CoverChoice::Orbit(geometry::OrbitPlan {
+                axis: d.axis,
+                h: d.h,
+                actions: d.actions.clone(),
+                reps: d.reps.clone(),
+            })),
+            _ => geometry::choose_cover_or_orbit(&root.tensor, root.cap, 0, &cuts, &models, b),
         };
-        let Some((axis, h)) = cover else {
+        let Some(cover) = cover else {
             return Ok(());
         };
-        let n = root.tensor.dims[axis];
-        if 1usize << (n - 1) > MAX_COVER_CHILDREN {
-            return Ok(());
-        }
-        let directions = sudriter_cert::directions(n, h);
-        for batch in directions.chunks(32) {
-            if b.expired() || self.graph.nodes[0].closed() {
+        let (targets, orbit_plan): (Vec<(usize, u32)>, Option<geometry::OrbitPlan>) = match cover {
+            geometry::CoverChoice::Plain(axis, h) => {
+                let n = root.tensor.dims[axis];
+                if 1usize << (n - 1) > MAX_COVER_CHILDREN {
+                    return Ok(());
+                }
+                (
+                    sudriter_cert::directions(n, h)
+                        .into_iter()
+                        .map(|x| (axis, x))
+                        .collect(),
+                    None,
+                )
+            }
+            geometry::CoverChoice::Orbit(plan) => {
+                let targets = plan.reps.iter().map(|&(a, x)| (a as usize, x)).collect();
+                (targets, Some(plan))
+            }
+        };
+        let mut saw_witness = false;
+        for batch in targets.chunks(32) {
+            if b.expired() || self.graph.nodes[0].closed() || saw_witness {
                 break;
             }
             let mut ids = BTreeSet::new();
             let mut full = false;
-            for &x in batch {
+            for &(axis, x) in batch {
                 let edge = self.graph.nodes[0]
                     .edge(axis, x)
                     .or_else(|| self.connect(0, axis, x));
@@ -1579,7 +1838,23 @@ impl<'a> Scheduler<'a> {
                     break;
                 };
                 self.inspect_child(e, exchange);
-                if matches!(self.graph.nodes[e.to].phase, Phase::Fresh)
+                if matches!(self.graph.nodes[e.to].phase, Phase::Witness(..)) {
+                    if let Some(ref plan) = orbit_plan {
+                        let span = rules::orbit_transport::orbit_span(
+                            self.graph.nodes[0].tensor.dims,
+                            &plan.actions,
+                            axis,
+                            x,
+                        );
+                        for (oa, xs) in span.into_iter().enumerate() {
+                            for ox in xs {
+                                self.record_blocker(0, oa, ox);
+                            }
+                        }
+                        saw_witness = true;
+                        break;
+                    }
+                } else if matches!(self.graph.nodes[e.to].phase, Phase::Fresh)
                     && !self.links[e.to].packing_done
                 {
                     ids.insert(e.to);
@@ -1625,11 +1900,55 @@ impl<'a> Scheduler<'a> {
                 match answer {
                     RuleOutcome::Open => self.links[id].packing_done = !b.expired(),
                     RuleOutcome::Excluded(p) => self.refute(id, p, false)?,
-                    RuleOutcome::Model(w) => self.candidate(id, w, Origin::Local)?,
+                    RuleOutcome::Model(w) => {
+                        self.candidate(id, w, Origin::Local)?;
+                        if let Some(ref plan) = orbit_plan
+                            && self.graph.nodes[id].closed()
+                        {
+                            let dims = self.graph.nodes[0].tensor.dims;
+                            let hits: Vec<(usize, u32)> = self.graph.nodes[0]
+                                .edges
+                                .iter()
+                                .filter(|e| e.to == id)
+                                .map(|e| (e.axis, e.x))
+                                .collect();
+                            for (a, x) in hits {
+                                let span = rules::orbit_transport::orbit_span(
+                                    dims,
+                                    &plan.actions,
+                                    a,
+                                    x,
+                                );
+                                for (oa, xs) in span.into_iter().enumerate() {
+                                    for ox in xs {
+                                        self.record_blocker(0, oa, ox);
+                                    }
+                                }
+                            }
+                            saw_witness = true;
+                        }
+                    }
                 }
             }
             if full {
                 break;
+            }
+        }
+        if !saw_witness
+            && !self.graph.nodes[0].closed()
+            && let Some(plan) = orbit_plan
+            && self.graph.orbit_cover_refuted(0, &plan.reps)
+        {
+            let data = OrbitCoverData {
+                axis: plan.axis,
+                h: plan.h,
+                actions: plan.actions,
+                reps: plan.reps,
+            };
+            if self.graph.orbit_cover_fits(0, &data) {
+                self.settle(0, Phase::Refuted(Recipe::OrbitCover(Box::new(data))));
+            } else {
+                self.graph.metrics.proof_limits += 1;
             }
         }
         Ok(())

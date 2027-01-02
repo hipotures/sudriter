@@ -4,7 +4,7 @@ use super::*;
 use rayon::prelude::*;
 
 impl Scheduler<'_> {
-    fn record_blocker(&mut self, parent: Id, axis: usize, x: u32) -> bool {
+    pub(super) fn record_blocker(&mut self, parent: Id, axis: usize, x: u32) -> bool {
         // Keep actual verified directions, never linear combinations
         // as models. Only their span matters to cover selection.
         let node = &mut self.graph.nodes[parent];
@@ -289,7 +289,7 @@ impl Scheduler<'_> {
                     let n = &self.graph.nodes[id];
                     if self.links[id].live > 0
                         && !n.closed()
-                        && (matches!(n.phase, Phase::Generate { .. })
+                        && (matches!(n.phase, Phase::Generate { .. } | Phase::GenerateOrbit(_))
                             || n.edges.iter().any(|e| !self.graph.nodes[e.to].closed()))
                         && n.edges
                             .iter()
@@ -311,14 +311,15 @@ impl Scheduler<'_> {
                 let node = &self.graph.nodes[id];
                 if node.closed()
                     || node.cap == 0
-                    || (!matches!(node.phase, Phase::Generate { .. })
+                    || (!matches!(node.phase, Phase::Generate { .. } | Phase::GenerateOrbit(_))
                         && !node.edges.iter().any(|e| !self.graph.nodes[e.to].closed()))
                 {
                     continue;
                 }
                 // A legacy Waiting or Revisit node may have lost its cursor.
                 // Keep a surviving cover's open prefix and all settled edges.
-                let unknown = self.links[id].cursor().is_none();
+                let unknown = self.links[id].cursor().is_none()
+                    && !matches!(node.phase, Phase::GenerateOrbit(_));
                 let mut basis = [[0; 32]; 3];
                 let anchors: Vec<_> = node
                     .edges
@@ -439,6 +440,27 @@ impl Scheduler<'_> {
     }
 
     fn invalidate_direction(&mut self, parent: Id, a: usize, x: u32) {
+        if let Phase::GenerateOrbit(ref data) = self.graph.nodes[parent].phase {
+            let axis = data.axis;
+            let h = data.h;
+            let actions = data.actions.clone();
+            let reps = data.reps.clone();
+            let dims = self.graph.nodes[parent].tensor.dims;
+            let span = rules::orbit_transport::orbit_span(dims, &actions, a, x);
+            for (oa, xs) in span.iter().enumerate() {
+                for &ox in xs {
+                    self.record_blocker(parent, oa, ox);
+                }
+            }
+            let hit = (a == axis && parity(h, x) != 0)
+                || reps.contains(&(a as u8, x))
+                || span[axis].iter().any(|&ox| parity(h, ox) != 0);
+            if hit {
+                self.discard_open(parent, |e| reps.contains(&(e.axis as u8, e.x)));
+                self.schedule(parent);
+            }
+            return;
+        }
         let (axis, h) = match self.graph.nodes[parent].phase {
             Phase::Generate { axis, h, .. } => (axis, h),
             _ => match self.links[parent].cursor() {
@@ -457,7 +479,7 @@ impl Scheduler<'_> {
         self.graph.metrics.invalidated_covers += 1;
         self.graph.nodes[parent].revision = self.graph.nodes[parent].revision.wrapping_add(1);
         self.links[parent].task_mut().cursor = None;
-        self.graph.nodes[parent].phase = Phase::Revisit;
+        self.set_phase(parent, Phase::Revisit);
         let mut edges = std::mem::take(&mut self.graph.nodes[parent].edges);
         let before = edges.len();
         edges.retain(|e| {

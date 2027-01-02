@@ -15,7 +15,7 @@ pub const MAX_AXIS_DIM: usize = 16;
 pub const MAX_ACTIONS: usize = 64;
 pub const MAX_REPS: usize = 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Action {
     /// Axis permutation of `[0, 1, 2]` matching `TensorF2::permute`:
     /// `t.permute(perm).map(0, &rows[0]).map(1, &rows[1]).map(2, &rows[2]) == *t`.
@@ -146,72 +146,70 @@ pub fn check_action(t: &TensorF2, action: &Action) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify(
+pub fn meta_bytes(actions: &[Action], reps: &[(u8, u32)]) -> usize {
+    4 + 1
+        + actions
+            .iter()
+            .map(|a| 3 + a.rows.iter().map(|r| 1 + 4 * r.len()).sum::<usize>())
+            .sum::<usize>()
+        + 2
+        + 5 * reps.len()
+}
+
+/// Validate that `actions` preserve `t`, `reps` are distinct valid directions
+/// of matching dimension, and forward closure from `reps` under `actions`
+/// covers every odd-parity direction in the hyperplane `(axis, mask)`.
+pub fn verify_cover_closure(
     t: &TensorF2,
     axis: usize,
-    r: usize,
-    w: &Witness,
-    depth: usize,
-    check_child: fn(&TensorF2, usize, &Step, usize) -> Result<()>,
+    mask: u32,
+    actions: &[Action],
+    reps: &[(u8, u32)],
 ) -> Result<()> {
     ensure!(axis < 3, "invalid orbit transport axis");
     let n = t.dims[axis];
     ensure!(
-        r > 0
-            && (2..=MAX_AXIS_DIM).contains(&n)
-            && valid(w.mask, n)
-            && rank(t.contraction(axis, w.mask)) > 0,
+        (2..=MAX_AXIS_DIM).contains(&n) && valid(mask, n) && rank(t.contraction(axis, mask)) > 0,
         "invalid orbit transport cover"
     );
-    ensure!(w.actions.len() <= MAX_ACTIONS, "too many orbit actions");
+    ensure!(actions.len() <= MAX_ACTIONS, "too many orbit actions");
     ensure!(
-        (1..=MAX_REPS).contains(&w.reps.len()),
+        (1..=MAX_REPS).contains(&reps.len()),
         "invalid orbit representative count"
     );
+    ensure!(
+        meta_bytes(actions, reps) <= MAX_BYTES,
+        "orbit transport metadata too large"
+    );
 
-    for action in &w.actions {
+    for action in actions {
         check_action(t, action)?;
     }
 
     let words = (1usize << n).div_ceil(64);
     let mut visited = [vec![0u64; words], vec![0u64; words], vec![0u64; words]];
-    let mut queue = VecDeque::with_capacity(w.reps.len());
+    let mut queue = VecDeque::with_capacity(reps.len());
 
-    for rep in &w.reps {
-        let ra = rep.axis as usize;
+    for &(ra_u8, rx) in reps {
+        let ra = ra_u8 as usize;
         ensure!(ra < 3, "invalid orbit representative axis");
         ensure!(t.dims[ra] == n, "orbit representative dimension mismatch");
-        ensure!(valid(rep.x, n), "invalid orbit representative direction");
-        let idx = rep.x as usize;
+        ensure!(valid(rx, n), "invalid orbit representative direction");
+        let idx = rx as usize;
         let bit = 1u64 << (idx & 63);
         ensure!(
             visited[ra][idx >> 6] & bit == 0,
             "duplicate orbit representative"
         );
         visited[ra][idx >> 6] |= bit;
-        queue.push_back((ra, rep.x));
-    }
-
-    // Verify all representative subproofs against their exact quotients.
-    let validate_rep = |rep: &Rep| -> Result<()> {
-        check_child(
-            &t.quotient(rep.axis as usize, rep.x),
-            r - 1,
-            &rep.proof,
-            depth + 1,
-        )
-    };
-    if depth == 0 && w.reps.len() > 1 {
-        w.reps.par_iter().try_for_each(validate_rep)?;
-    } else {
-        w.reps.iter().try_for_each(validate_rep)?;
+        queue.push_back((ra, rx));
     }
 
     // Forward closure under the certified invertible generators. Since every
     // generator is a bijection on the finite set of nonzero vectors, forward
     // iteration generates the full group including inverses.
     let mut transitions: [Vec<(usize, &[u32])>; 3] = Default::default();
-    for action in &w.actions {
+    for action in actions {
         for dst in 0..3 {
             if t.dims[dst] == n {
                 let src = action.perm[dst] as usize;
@@ -231,12 +229,41 @@ pub(crate) fn verify(
         }
     }
 
-    for x in directions(n, w.mask) {
+    for x in directions(n, mask) {
         let idx = x as usize;
         ensure!(
             visited[axis][idx >> 6] & (1u64 << (idx & 63)) != 0,
             "uncovered hyperplane direction in orbit transport"
         );
+    }
+    Ok(())
+}
+
+pub(crate) fn verify(
+    t: &TensorF2,
+    axis: usize,
+    r: usize,
+    w: &Witness,
+    depth: usize,
+    check_child: fn(&TensorF2, usize, &Step, usize) -> Result<()>,
+) -> Result<()> {
+    ensure!(r > 0, "invalid orbit transport cover");
+    let headers: Vec<(u8, u32)> = w.reps.iter().map(|rep| (rep.axis, rep.x)).collect();
+    verify_cover_closure(t, axis, w.mask, &w.actions, &headers)?;
+
+    // Verify all representative subproofs against their exact quotients.
+    let validate_rep = |rep: &Rep| -> Result<()> {
+        check_child(
+            &t.quotient(rep.axis as usize, rep.x),
+            r - 1,
+            &rep.proof,
+            depth + 1,
+        )
+    };
+    if depth == 0 && w.reps.len() > 1 {
+        w.reps.par_iter().try_for_each(validate_rep)?;
+    } else {
+        w.reps.iter().try_for_each(validate_rep)?;
     }
     Ok(())
 }
@@ -313,7 +340,23 @@ mod tests {
         assert!(crate::verify(&t, 2, &Step::OrbitTransport(0, Box::new(dup))).is_err());
 
         // Negative 5: wrong axis index rejected.
-        assert!(crate::verify(&t, 2, &Step::OrbitTransport(3, Box::new(w))).is_err());
+        assert!(crate::verify(&t, 2, &Step::OrbitTransport(3, Box::new(w.clone()))).is_err());
+
+        // Exact metadata byte calculation matches pack_meta().
+        let headers: Vec<(u8, u32)> = w.reps.iter().map(|rep| (rep.axis, rep.x)).collect();
+        assert_eq!(
+            meta_bytes(&w.actions, &headers),
+            w.pack_meta().unwrap().len()
+        );
+        verify_cover_closure(&t, 0, w.mask, &w.actions, &headers).unwrap();
+        assert!(verify_cover_closure(&t, 0, 0, &w.actions, &headers).is_err());
+        assert!(verify_cover_closure(&t, 0, w.mask, &w.actions, &headers[..1]).is_err());
+        let mut dup_headers = headers.clone();
+        dup_headers.push(headers[0]);
+        assert!(verify_cover_closure(&t, 0, w.mask, &w.actions, &dup_headers).is_err());
+        let mut bad_dim = headers;
+        bad_dim[0].0 = 3;
+        assert!(verify_cover_closure(&t, 0, w.mask, &w.actions, &bad_dim).is_err());
     }
 
     #[test]

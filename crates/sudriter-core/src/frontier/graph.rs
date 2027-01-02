@@ -17,6 +17,30 @@ pub(super) struct Edge {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct OrbitCoverData {
+    pub axis: usize,
+    pub h: u32,
+    pub actions: Vec<sudriter_cert::orbit_transport::Action>,
+    pub reps: Vec<(u8, u32)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct OrbitState {
+    pub axis: usize,
+    pub h: u32,
+    pub actions: Vec<sudriter_cert::orbit_transport::Action>,
+    pub reps: Vec<(u8, u32)>,
+    pub next: usize,
+}
+
+pub(super) fn orbit_charge(
+    actions: &[sudriter_cert::orbit_transport::Action],
+    reps: &[(u8, u32)],
+) -> usize {
+    64 + sudriter_cert::orbit_transport::meta_bytes(actions, reps) + reps.len() * 8
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum Recipe {
     /// An independent SDT v2 certificate bound to the exact subproblem.
     Local(#[serde(with = "certificate_bytes")] Vec<u8>),
@@ -24,6 +48,7 @@ pub(super) enum Recipe {
     Cover(usize, u32),
     Decisions(compact::Decisions),
     Paged(compact::Reference),
+    OrbitCover(Box<OrbitCoverData>),
 }
 
 // Copy compressed SDT frames as byte slices. The legacy JSON reader
@@ -161,6 +186,7 @@ impl Recipe {
         match self {
             Self::Local(z) => z.len(),
             Self::Decisions(d) => d.charge(),
+            Self::OrbitCover(d) => orbit_charge(&d.actions, &d.reps),
             Self::Cover(..) | Self::Paged(_) => 0,
         }
     }
@@ -236,6 +262,7 @@ pub(super) enum Phase {
     Waiting,
     Refuted(Recipe),
     Witness(Vec<Term>, Origin),
+    GenerateOrbit(Box<OrbitState>),
 }
 /// Direction status is derived from the verified child, never stored as a
 /// separate exclusion bit. Sharing a child cannot change this distinction.
@@ -338,6 +365,7 @@ impl Node {
     pub fn bytes(&self) -> usize {
         let payload = match &self.phase {
             Phase::Refuted(p) => p.charge(),
+            Phase::GenerateOrbit(d) => orbit_charge(&d.actions, &d.reps) + self.witness_reserve(),
             _ => self.witness_reserve(),
         };
         self.base_charge()
@@ -618,6 +646,23 @@ impl Snapshot {
                 == width
     }
 
+    pub(super) fn uses_v6(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            matches!(
+                n.phase,
+                Phase::GenerateOrbit(_) | Phase::Refuted(Recipe::OrbitCover(_))
+            )
+        })
+    }
+
+    pub(super) fn orbit_cover_refuted(&self, id: Id, reps: &[(u8, u32)]) -> bool {
+        let node = &self.nodes[id];
+        reps.iter().all(|&(ra, rx)| {
+            node.edge(ra as usize, rx)
+                .is_some_and(|e| self.nodes[e.to].refuted())
+        })
+    }
+
     // Cache one bounded descriptor per immutable refutation. Check depth
     // on every use, even when a shared node was measured on a shorter path.
     pub(super) fn summary(&self, id: Id, depth: usize) -> Result<&Summary> {
@@ -635,6 +680,10 @@ impl Snapshot {
                     cost: self.measure_cover(id, *a, *h, depth)?,
                     projection: None,
                 },
+                Phase::Refuted(Recipe::OrbitCover(d)) => Summary {
+                    cost: self.measure_orbit_cover(id, d, depth)?,
+                    projection: None,
+                },
                 _ => anyhow::bail!("open premise"),
             };
             let _ = node.summary.set(summary);
@@ -642,6 +691,41 @@ impl Snapshot {
         let summary = node.summary.get().unwrap();
         ensure!(depth + summary.cost.depth <= MAX_DEPTH, "proof depth limit");
         Ok(summary)
+    }
+
+    fn measure_orbit_cover(&self, id: Id, d: &OrbitCoverData, depth: usize) -> Result<Cost> {
+        let node = &self.nodes[id];
+        let meta = sudriter_cert::orbit_transport::meta_bytes(&d.actions, &d.reps);
+        ensure!(
+            meta <= sudriter_cert::orbit_transport::MAX_BYTES,
+            "orbit metadata limit"
+        );
+        let mut total = Cost::root(2 + varint(meta) + meta);
+        for &(ra, rx) in &d.reps {
+            let e = node
+                .edge(ra as usize, rx)
+                .context("incomplete orbit cover")?;
+            let prefix = geometry::child(&node.tensor, ra as usize, rx)
+                .1
+                .prefix_cost();
+            let child = self.summary(e.to, depth + 1 + prefix.0)?.cost;
+            total.add(child, prefix)?;
+        }
+        Ok(total)
+    }
+
+    pub(super) fn orbit_cover_fits(&self, id: Id, d: &OrbitCoverData) -> bool {
+        let Ok(cost) = self.measure_orbit_cover(id, d, 0) else {
+            return false;
+        };
+        if cost.bytes + HEADER > sudriter_cert::MAX_BYTES * 99 / 100 {
+            let n = &self.nodes[id];
+            return self
+                .expand_orbit_cover(id, d)
+                .and_then(|p| sudriter_cert::encode(&n.tensor, n.cap, &p))
+                .is_ok();
+        }
+        true
     }
 
     fn measure_cover(&self, id: Id, a: usize, h: u32, depth: usize) -> Result<Cost> {
@@ -701,8 +785,32 @@ impl Snapshot {
                 r.expand(&self.pages.read(r.page)?, &node.tensor, node.cap)
             }
             Phase::Refuted(Recipe::Cover(a, h)) => self.expand_cover(id, *a, *h),
+            Phase::Refuted(Recipe::OrbitCover(d)) => self.expand_orbit_cover(id, d),
             _ => anyhow::bail!("open premise"),
         }
+    }
+    fn expand_orbit_cover(&self, id: Id, d: &OrbitCoverData) -> Result<Step> {
+        let node = &self.nodes[id];
+        let mut reps = Vec::with_capacity(d.reps.len());
+        for &(ra, rx) in &d.reps {
+            let e = node
+                .edge(ra as usize, rx)
+                .context("incomplete orbit cover")?;
+            let (_, transport) = geometry::child(&node.tensor, ra as usize, rx);
+            reps.push(sudriter_cert::orbit_transport::Rep {
+                axis: ra,
+                x: rx,
+                proof: transport.proof(self.expand(e.to)?),
+            });
+        }
+        Ok(Step::OrbitTransport(
+            d.axis as u8,
+            Box::new(sudriter_cert::orbit_transport::Witness {
+                mask: d.h,
+                actions: d.actions.clone(),
+                reps,
+            }),
+        ))
     }
     fn expand_cover(&self, id: Id, a: usize, h: u32) -> Result<Step> {
         let node = &self.nodes[id];
@@ -852,6 +960,27 @@ impl Snapshot {
                         "missing cover edge"
                     );
                 }
+                Phase::Refuted(Recipe::OrbitCover(d)) => {
+                    ensure!(node.cap > 0, "invalid orbit cover cap");
+                    for &(ra, rx) in &d.reps {
+                        let edge = node
+                            .edge(ra as usize, rx)
+                            .context("missing orbit rep edge")?;
+                        ensure!(self.nodes[edge.to].refuted(), "unproved orbit rep edge");
+                    }
+                }
+                Phase::GenerateOrbit(d) => {
+                    ensure!(
+                        node.cap > 0 && d.next <= d.reps.len(),
+                        "invalid orbit generator"
+                    );
+                    for &(ra, rx) in &d.reps[..d.next] {
+                        ensure!(
+                            node.edge(ra as usize, rx).is_some(),
+                            "missing generated orbit rep edge"
+                        );
+                    }
+                }
                 _ => (),
             }
         }
@@ -945,6 +1074,24 @@ impl Snapshot {
                         && self.pages.contains(r.page),
                     "unbound proof page"
                 ),
+                Phase::Refuted(Recipe::OrbitCover(d)) => {
+                    sudriter_cert::orbit_transport::verify_cover_closure(
+                        &node.tensor,
+                        d.axis,
+                        d.h,
+                        &d.actions,
+                        &d.reps,
+                    )?;
+                }
+                Phase::GenerateOrbit(d) => {
+                    sudriter_cert::orbit_transport::verify_cover_closure(
+                        &node.tensor,
+                        d.axis,
+                        d.h,
+                        &d.actions,
+                        &d.reps,
+                    )?;
+                }
                 _ => (),
             }
             Ok(())

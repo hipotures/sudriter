@@ -1,6 +1,9 @@
 //! Mandatory affine covers and reversible changes of quotient coordinates.
 use crate::*;
-use std::cmp::Reverse;
+use std::{
+    cmp::Reverse,
+    time::{Duration, Instant},
+};
 
 // This only bounds the stack-resident Walsh transform. Larger axes use
 // the orthogonal complement of the blocked directions below.
@@ -214,6 +217,285 @@ pub(super) fn choose_cover(
         }
     }
     (best.4 != 0).then_some((best.3, best.4 as u32))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct OrbitPlan {
+    pub axis: usize,
+    pub h: u32,
+    pub actions: Vec<sudriter_cert::orbit_transport::Action>,
+    pub reps: Vec<(u8, u32)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum CoverChoice {
+    Plain(usize, u32),
+    Orbit(OrbitPlan),
+}
+
+fn has_repeated_unit_ranks(t: &TensorF2) -> bool {
+    use sudriter_cert::orbit_transport::MAX_AXIS_DIM;
+    t.dims.into_iter().enumerate().any(|(a, n)| {
+        if !(4..=MAX_AXIS_DIM).contains(&n) {
+            return false;
+        }
+        let mut seen = [0usize; MAX_AXIS_DIM];
+        let mut count = 0usize;
+        for i in 0..n {
+            let r = rank(t.contraction(a, 1 << i));
+            if !seen[..count].contains(&r) {
+                seen[count] = r;
+                count += 1;
+            }
+        }
+        count <= n / 2
+    })
+}
+
+fn orbit_candidate_masks(
+    t: &TensorF2,
+    axis: usize,
+    orbits: &[rules::orbit_transport::OrbitInfo],
+    eff_blocked: &[u32],
+    b: &Budget,
+) -> Vec<u32> {
+    let n = t.dims[axis];
+    let ns = rules::orbit_transport::nullspace_basis(n, eff_blocked);
+    if ns.is_empty() {
+        return Vec::new();
+    }
+    let mut masks = Vec::new();
+    if ns.len() <= 10 {
+        let total = 1usize << ns.len();
+        for bits in 1..total {
+            let mut h = 0u32;
+            let mut m = bits;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                h ^= ns[i];
+                m &= m - 1;
+            }
+            masks.push(h);
+        }
+    } else {
+        masks.extend(ns.iter().copied());
+        let all = ns.iter().copied().fold(0u32, |acc, x| acc ^ x);
+        if all != 0 {
+            masks.push(all);
+        }
+        let base_len = ns.len().min(32);
+        for i in 0..base_len {
+            for j in (i + 1)..base_len {
+                masks.push(ns[i] ^ ns[j]);
+            }
+        }
+        for o in orbits {
+            if b.expired() || masks.len() >= 512 {
+                break;
+            }
+            if !o.blocked && !o.span_basis[axis].is_empty() && o.span_basis[axis].len() < n {
+                let mut combined = eff_blocked.to_vec();
+                combined.extend_from_slice(&o.span_basis[axis]);
+                for h in rules::orbit_transport::nullspace_basis(n, &combined) {
+                    if h != 0 {
+                        masks.push(h);
+                    }
+                }
+            }
+        }
+        masks.sort_unstable();
+        masks.dedup();
+    }
+    masks
+}
+
+pub(super) fn choose_cover_or_orbit(
+    t: &TensorF2,
+    cap: usize,
+    depth: usize,
+    excluded: &[Vec<u32>; 3],
+    blocked: &[Vec<u32>; 3],
+    b: &Budget,
+) -> Option<CoverChoice> {
+    use rules::orbit_transport::{
+        OrbitInfo, decompose_orbits_marked, discover_actions, discover_fast_actions, units,
+    };
+    use std::collections::HashMap;
+    use sudriter_cert::orbit_transport::{Action, MAX_AXIS_DIM, MAX_BYTES, MAX_REPS, meta_bytes};
+
+    let (plain_axis, plain_h) = choose_cover(t, cap, excluded, blocked)?;
+    let raw_width = 1usize
+        .checked_shl((t.dims[plain_axis] - 1) as u32)
+        .unwrap_or(usize::MAX);
+    let plain = CoverChoice::Plain(plain_axis, plain_h);
+    if raw_width < 8 || b.expired() || !t.dims.iter().any(|&n| (4..=MAX_AXIS_DIM).contains(&n)) {
+        return Some(plain);
+    }
+
+    let repeated = has_repeated_unit_ranks(t);
+    if depth > 4 && !repeated {
+        return Some(plain);
+    }
+
+    let fast_ms = if depth == 0 { 10 } else { 2 };
+    let mut fast_b = b.clone();
+    fast_b.until = fast_b.until.min(Instant::now() + Duration::from_millis(fast_ms));
+    let mut actions = discover_fast_actions(t, &fast_b);
+    if actions.is_empty() && (depth <= 2 || (raw_width >= 64 && repeated)) {
+        let full_ms = if depth == 0 { 20 } else { 3 };
+        let mut full_b = b.clone();
+        full_b.until = full_b.until.min(Instant::now() + Duration::from_millis(full_ms));
+        actions = discover_actions(t, &full_b);
+    }
+    if actions.is_empty() || b.expired() {
+        return Some(plain);
+    }
+
+    let mut dims = t.dims;
+    dims.sort_unstable();
+    let [d0, d1, d2] = dims;
+    let gap = cap.saturating_sub(d2);
+    let uncut = excluded.iter().all(Vec::is_empty);
+    let balance = uncut && (6..=7).contains(&gap) && d1 <= d0 + 1;
+    let avoid_trivial = uncut && d1 <= d0 + 2;
+
+    let raw_open = raw_width.saturating_sub(
+        excluded[plain_axis]
+            .iter()
+            .filter(|&&x| parity(plain_h, x) == 1)
+            .count(),
+    );
+
+    let mut orbits_by_dim: HashMap<usize, Vec<OrbitInfo>> = HashMap::new();
+    let mut best: Option<(
+        (bool, bool, usize, Reverse<usize>),
+        usize,
+        usize,
+        Reverse<usize>,
+        usize,
+        u32,
+        Vec<(u8, u32)>,
+    )> = None;
+
+    for axis in 0..3 {
+        let n = t.dims[axis];
+        if !(3..=MAX_AXIS_DIM).contains(&n) || b.expired() {
+            continue;
+        }
+        if !orbits_by_dim.contains_key(&n) {
+            let Some(orbits) = decompose_orbits_marked(t, n, &actions, excluded, blocked, Some(b))
+            else {
+                return Some(plain);
+            };
+            orbits_by_dim.insert(n, orbits);
+        }
+        let orbits = &orbits_by_dim[&n];
+        let mut eff_blocked = Vec::new();
+        let mut blocked_pivots = [0u32; 32];
+        for o in orbits {
+            if o.blocked {
+                for &v in &o.span_basis[axis] {
+                    if sudriter_cert::insert(&mut blocked_pivots, v) {
+                        eff_blocked.push(v);
+                    }
+                }
+            }
+        }
+        if super::geometry::blocked(t, axis, &eff_blocked) {
+            continue;
+        }
+        let axis_orbits = orbits
+            .iter()
+            .filter(|o| !o.blocked && !o.span_basis[axis].is_empty())
+            .count();
+        let axis_width = 1usize << (n - 1);
+        if axis_orbits >= axis_width && raw_width <= super::graph::MAX_COVER_CHILDREN {
+            continue;
+        }
+        let shape = shape_order(t.dims, axis, if avoid_trivial { cap } else { 0 }, balance);
+        let masks = orbit_candidate_masks(t, axis, orbits, &eff_blocked, b);
+        for h in masks {
+            if b.expired() {
+                break;
+            }
+            let mut hit_orbits = Vec::new();
+            let mut hit_blocked = false;
+            let mut open_orbits = 0usize;
+            for (oid, o) in orbits.iter().enumerate() {
+                if o.span_basis[axis].iter().any(|&v| parity(h, v) != 0) {
+                    if o.blocked {
+                        hit_blocked = true;
+                        break;
+                    }
+                    hit_orbits.push(oid);
+                    if o.excluded_rep.is_none() {
+                        open_orbits += 1;
+                    }
+                    if hit_orbits.len() > MAX_REPS {
+                        break;
+                    }
+                }
+            }
+            if hit_blocked || hit_orbits.is_empty() || hit_orbits.len() > MAX_REPS {
+                continue;
+            }
+            let total_reps = hit_orbits.len();
+            if let Some(ref cur) = best
+                && (shape, open_orbits, total_reps) > (cur.0, cur.1, cur.2)
+            {
+                continue;
+            }
+            let r = rank(t.contraction(axis, h));
+            if r == 0 {
+                continue;
+            }
+            let cand_key = (shape, open_orbits, total_reps, Reverse(r), axis, h);
+            if let Some(ref cur) = best
+                && cand_key >= (cur.0, cur.1, cur.2, cur.3, cur.4, cur.5)
+            {
+                continue;
+            }
+            let mut reps: Vec<(u8, u32)> = hit_orbits
+                .into_iter()
+                .map(|oid| {
+                    let o = &orbits[oid];
+                    o.excluded_rep.unwrap_or((o.rep_axis, o.rep_x))
+                })
+                .collect();
+            reps.sort_unstable_by_key(|&(ra, rx)| (rx.count_ones(), ra, rx));
+            best = Some((shape, open_orbits, total_reps, Reverse(r), axis, h, reps));
+        }
+    }
+
+    let Some((_, open_orbits, total_reps, _, axis, h, reps)) = best else {
+        return Some(plain);
+    };
+    let n = t.dims[axis];
+    let unit_n = units(n);
+    let relevant_actions: Vec<Action> = actions
+        .into_iter()
+        .filter(|act| {
+            (0..3).any(|d| t.dims[d] == n && (act.perm[d] as usize != d || act.rows[d] != unit_n))
+        })
+        .collect();
+    if relevant_actions.is_empty() || meta_bytes(&relevant_actions, &reps) > MAX_BYTES {
+        return Some(plain);
+    }
+
+    let accept = raw_width > super::graph::MAX_COVER_CHILDREN
+        || (total_reps < raw_width
+            && open_orbits < raw_open
+            && (total_reps * 4 <= raw_width * 3 || raw_width - total_reps >= 4));
+    if accept {
+        Some(CoverChoice::Orbit(OrbitPlan {
+            axis,
+            h,
+            actions: relevant_actions,
+            reps,
+        }))
+    } else {
+        Some(plain)
+    }
 }
 
 // Each swap exchanges its argument with axis 2, as in the checker.
