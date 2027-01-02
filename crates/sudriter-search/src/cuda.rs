@@ -827,9 +827,33 @@ impl Cuda {
         let mut refresh = Instant::now();
         let mut exploring = None;
         let mut explorer = 0;
+        let mut lns_jumps: std::collections::VecDeque<Vec<Term>> =
+            std::collections::VecDeque::new();
+        crate::sat_lns::with_polisher(req, best.len(), active, |polisher| -> Result<()> {
         while best.len() > req.target && !expired(last) {
             let previous = best.len();
             checks.collect(best)?;
+            if let Some(p) = polisher {
+                for cand in p.drain_reductions() {
+                    if cand.len() < best.len() && req.input.verified(&cand) {
+                        checks.submit(cand)?;
+                    }
+                }
+                for cand in p.drain_jumps() {
+                    if cand.len() < best.len() && req.input.verified(&cand) {
+                        checks.submit(cand)?;
+                    } else if cand.len() == best.len()
+                        && cand.len() <= root.width
+                        && req.input.verified(&cand)
+                        && anchors.insert(cand.clone())
+                    {
+                        if lns_jumps.len() >= 4 {
+                            lns_jumps.pop_front();
+                        }
+                        lns_jumps.push_back(cand);
+                    }
+                }
+            }
             // Other CPU reductions may have independently checked a parent.
             if (req.activity.best.load(Acquire) as usize) < best.len()
                 && let Some(v) = req.activity.best_model()
@@ -841,6 +865,7 @@ impl Cuda {
             let mut reseed = best.len() < previous;
             if reseed {
                 local_population = None;
+                lns_jumps.clear();
                 last = Instant::now();
                 if best.len() <= req.target {
                     break;
@@ -877,6 +902,30 @@ impl Cuda {
                 } else {
                     subtask = Some(task);
                 }
+            }
+
+            // Inject verified SAT-LNS cross-component rewrites directly into
+            // the lagging cohort so the GPU immediately explores the new basin.
+            if subtask.is_none()
+                && root.complement.is_empty()
+                && since_migration >= 4
+                && last.elapsed() >= Duration::from_millis(160)
+                && let Some(jump) = lns_jumps.pop_front()
+                && jump.len() <= root.width
+                && req.input.verified(&jump)
+            {
+                let (worst, _) = lagging_group(&root.records, best.len());
+                let count = WARPS / GROUPS;
+                let mut starts = vec![jump, best.clone()];
+                root.replace(
+                    &stream,
+                    worst * count..(worst + 1) * count,
+                    &mut starts,
+                    &mut rng,
+                )?;
+                exploring = Some(worst);
+                refresh = Instant::now();
+                since_migration = 0;
             }
 
             // Retain full search diversity in both the warmup and the
@@ -1085,6 +1134,7 @@ impl Cuda {
             }
         }
         Ok(())
+        })
     }
 }
 

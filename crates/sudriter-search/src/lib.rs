@@ -7,6 +7,8 @@ mod exchange;
 mod large;
 mod rng;
 #[cfg(any(feature = "cuda", test))]
+mod sat_lns;
+#[cfg(any(feature = "cuda", test))]
 mod seeds;
 pub use large::{Decision, WideRequest};
 pub mod walk;
