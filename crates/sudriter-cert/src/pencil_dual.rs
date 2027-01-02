@@ -62,40 +62,45 @@ pub struct Witness {
     pub cuts: Vec<WeightedCut>,
 }
 
+pub(crate) fn check_cut_shape(wc: &WeightedCut) -> Result<()> {
+    ensure!(wc.weight > 0, "pencil dual zero weight");
+    match &wc.cut {
+        Cut::Contraction { .. } => {}
+        Cut::Pencil { u0, u1, l, r } => {
+            ensure!(u0 != u1, "pencil dual identical masks");
+            let n = l.len();
+            ensure!(
+                (1..=MAX_PENCIL_DIM).contains(&n) && r.len() == n,
+                "pencil dual matrix size"
+            );
+        }
+        Cut::Block { p, q, phi } => {
+            let (p, q) = (*p as usize, *q as usize);
+            ensure!(
+                (1..=MAX_BLOCK_DIM).contains(&p)
+                    && (1..=MAX_BLOCK_DIM).contains(&q)
+                    && phi.len() == p * q,
+                "pencil dual block shape"
+            );
+        }
+        Cut::Inverse { g, .. } => {
+            let width = g[0].len();
+            ensure!(
+                (1..=MAX_PENCIL_DIM).contains(&width) && g.iter().all(|v| v.len() == width),
+                "pencil dual inverse width"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_shape(w: &Witness) -> Result<()> {
     ensure!(
         !w.cuts.is_empty() && w.cuts.len() <= MAX_CUTS,
         "pencil dual cut count"
     );
     for wc in &w.cuts {
-        ensure!(wc.weight > 0, "pencil dual zero weight");
-        match &wc.cut {
-            Cut::Contraction { .. } => {}
-            Cut::Pencil { u0, u1, l, r } => {
-                ensure!(u0 != u1, "pencil dual identical masks");
-                let n = l.len();
-                ensure!(
-                    (1..=MAX_PENCIL_DIM).contains(&n) && r.len() == n,
-                    "pencil dual matrix size"
-                );
-            }
-            Cut::Block { p, q, phi } => {
-                let (p, q) = (*p as usize, *q as usize);
-                ensure!(
-                    (1..=MAX_BLOCK_DIM).contains(&p)
-                        && (1..=MAX_BLOCK_DIM).contains(&q)
-                        && phi.len() == p * q,
-                    "pencil dual block shape"
-                );
-            }
-            Cut::Inverse { g, .. } => {
-                let width = g[0].len();
-                ensure!(
-                    (1..=MAX_PENCIL_DIM).contains(&width) && g.iter().all(|v| v.len() == width),
-                    "pencil dual inverse width"
-                );
-            }
-        }
+        check_cut_shape(wc)?;
     }
     Ok(())
 }
@@ -213,20 +218,244 @@ fn check_inner_inverse(m: &[u32], g: &[u32]) -> bool {
     m.iter().all(|&row| apply(apply(row, g), m) == row)
 }
 
+pub(crate) fn cut_bytes(wc: &WeightedCut) -> usize {
+    5 + match &wc.cut {
+        Cut::Contraction { .. } => 4,
+        Cut::Pencil { l, r, .. } => 9 + 4 * (l.len() + r.len()),
+        Cut::Block { phi, .. } => 2 + 4 * phi.len(),
+        Cut::Inverse { g, .. } => 13 + 4 * g.iter().map(Vec::len).sum::<usize>(),
+    }
+}
+
+pub(crate) fn pack_cut(wc: &WeightedCut, out: &mut Vec<u8>) -> Result<()> {
+    check_cut_shape(wc)?;
+    out.extend_from_slice(&wc.weight.to_le_bytes());
+    match &wc.cut {
+        Cut::Contraction { h } => {
+            out.push(0);
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        Cut::Pencil { u0, u1, l, r } => {
+            out.push(1);
+            out.extend_from_slice(&u0.to_le_bytes());
+            out.extend_from_slice(&u1.to_le_bytes());
+            out.push(l.len() as u8);
+            for &v in l {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in r {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Cut::Block { p, q, phi } => {
+            out.push(2);
+            out.push(*p);
+            out.push(*q);
+            for &h in phi {
+                out.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        Cut::Inverse { h, g } => {
+            out.push(3);
+            for &mask in h {
+                out.extend_from_slice(&mask.to_le_bytes());
+            }
+            out.push(g[0].len() as u8);
+            for mat in g {
+                for &v in mat {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn unpack_cut(buf: &mut &[u8]) -> Result<WeightedCut> {
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        let (head, tail) = b
+            .split_at_checked(n)
+            .context("truncated pencil dual payload")?;
+        *b = tail;
+        Ok(head)
+    }
+    fn take_u32(b: &mut &[u8]) -> Result<u32> {
+        Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()))
+    }
+    fn take_vec(b: &mut &[u8], n: usize) -> Result<Vec<u32>> {
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(take_u32(b)?);
+        }
+        Ok(v)
+    }
+    let weight = take_u32(buf)?;
+    ensure!(weight > 0, "pencil dual zero weight");
+    let kind = take(buf, 1)?[0];
+    let cut = match kind {
+        0 => Cut::Contraction {
+            h: take_u32(buf)?,
+        },
+        1 => {
+            let u0 = take_u32(buf)?;
+            let u1 = take_u32(buf)?;
+            let n = take(buf, 1)?[0] as usize;
+            ensure!(
+                (1..=MAX_PENCIL_DIM).contains(&n),
+                "pencil dual matrix size"
+            );
+            let l = take_vec(buf, n)?;
+            let r = take_vec(buf, n)?;
+            Cut::Pencil { u0, u1, l, r }
+        }
+        2 => {
+            let p = take(buf, 1)?[0];
+            let q = take(buf, 1)?[0];
+            ensure!(
+                (1..=MAX_BLOCK_DIM).contains(&(p as usize))
+                    && (1..=MAX_BLOCK_DIM).contains(&(q as usize)),
+                "pencil dual block shape"
+            );
+            let phi = take_vec(buf, p as usize * q as usize)?;
+            Cut::Block { p, q, phi }
+        }
+        3 => {
+            let h = [take_u32(buf)?, take_u32(buf)?, take_u32(buf)?];
+            let width = take(buf, 1)?[0] as usize;
+            ensure!(
+                (1..=MAX_PENCIL_DIM).contains(&width),
+                "pencil dual inverse width"
+            );
+            let g = [
+                take_vec(buf, width)?,
+                take_vec(buf, width)?,
+                take_vec(buf, width)?,
+            ];
+            Cut::Inverse { h, g }
+        }
+        _ => bail!("unknown pencil dual cut kind"),
+    };
+    let wc = WeightedCut { weight, cut };
+    check_cut_shape(&wc)?;
+    Ok(wc)
+}
+
+/// Evaluate one weighted cut on an already-oriented tensor (`axis = 0`),
+/// adding `weight * load(x)` into `loads[x]` (`1..1<<a`) and returning
+/// `weight * cut_demand`, all checked in `u128`.
+pub(crate) fn eval_cut_oriented(
+    t: &TensorF2,
+    wc: &WeightedCut,
+    loads: &mut [u128],
+) -> Result<u128> {
+    check_cut_shape(wc)?;
+    let [a, b, c] = t.dims;
+    ensure!(
+        a <= MAX_AXIS_DIM && loads.len() == (1usize << a),
+        "pencil dual axis dimension"
+    );
+    let weight = u128::from(wc.weight);
+    let cut_demand = match &wc.cut {
+        Cut::Contraction { h } => {
+            ensure!(valid(*h, a), "pencil dual contraction mask");
+            let d = rank(t.contraction(0, *h));
+            for (x, load) in loads.iter_mut().enumerate().skip(1) {
+                if parity(*h, x as u32) != 0 {
+                    *load = load.checked_add(weight).context("pencil dual overflow")?;
+                }
+            }
+            d
+        }
+        Cut::Pencil { u0, u1, l, r } => {
+            ensure!(
+                valid(*u0, a) && valid(*u1, a) && u0 != u1,
+                "pencil dual masks"
+            );
+            let n = l.len();
+            ensure!(
+                n <= b
+                    && n <= c
+                    && l.iter().all(|&v| valid(v, b))
+                    && r.iter().all(|&v| valid(v, c)),
+                "pencil dual projection range"
+            );
+            let m0 = t.contraction(0, *u0);
+            let m1 = t.contraction(0, *u1);
+            let id = mul_lmr(l, &m0, r);
+            ensure!(
+                id.iter().enumerate().all(|(i, &row)| row == (1u32 << i)),
+                "pencil dual anchor is not identity"
+            );
+            let x_mat = mul_lmr(l, &m1, r);
+            let d = pencil_demand(&x_mat);
+            for (x, load) in loads.iter_mut().enumerate().skip(1) {
+                if parity(*u0, x as u32) != 0 || parity(*u1, x as u32) != 0 {
+                    *load = load.checked_add(weight).context("pencil dual overflow")?;
+                }
+            }
+            d
+        }
+        Cut::Block { p, q, phi } => {
+            let (p, q) = (*p as usize, *q as usize);
+            let d = block_flat_rank(t, p, q, phi)?;
+            let mut rows = [0u32; MAX_BLOCK_DIM];
+            for (x, load) in loads.iter_mut().enumerate().skip(1) {
+                for (i, slot) in rows[..p].iter_mut().enumerate() {
+                    let mut rm = 0u32;
+                    for j in 0..q {
+                        rm |= parity(phi[i * q + j], x as u32) << j;
+                    }
+                    *slot = rm;
+                }
+                let cost = rank(rows[..p].iter().copied()) as u128;
+                if cost > 0 {
+                    let inc = weight.checked_mul(cost).context("pencil dual overflow")?;
+                    *load = load.checked_add(inc).context("pencil dual overflow")?;
+                }
+            }
+            d
+        }
+        Cut::Inverse { h, g } => {
+            ensure!(
+                h.iter().all(|&mask| valid(mask, a))
+                    && g.iter().all(|mat| {
+                        mat.len() == c && mat.iter().all(|&v| u64::from(v) < (1u64 << b))
+                    }),
+                "pencil dual inverse coordinates"
+            );
+            for j in 0..c {
+                ensure!(
+                    (g[0][j] ^ g[1][j] ^ g[2][j]) == 0,
+                    "pencil dual inverse sum nonzero"
+                );
+            }
+            let mut d = 0usize;
+            for (&mask, mat) in h.iter().zip(g.iter()) {
+                let m = t.contraction(0, mask);
+                ensure!(check_inner_inverse(&m, mat), "pencil dual invalid inverse");
+                d += rank(m);
+            }
+            for (x, load) in loads.iter_mut().enumerate().skip(1) {
+                let hits = (parity(h[0], x as u32)
+                    + parity(h[1], x as u32)
+                    + parity(h[2], x as u32))
+                .min(2) as u128;
+                if hits > 0 {
+                    let inc = weight.checked_mul(hits).context("pencil dual overflow")?;
+                    *load = load.checked_add(inc).context("pencil dual overflow")?;
+                }
+            }
+            d
+        }
+    };
+    weight
+        .checked_mul(cut_demand as u128)
+        .context("pencil dual overflow")
+}
+
 impl Witness {
     pub fn payload_bytes(&self) -> usize {
-        2 + self
-            .cuts
-            .iter()
-            .map(|wc| {
-                5 + match &wc.cut {
-                    Cut::Contraction { .. } => 4,
-                    Cut::Pencil { l, r, .. } => 9 + 4 * (l.len() + r.len()),
-                    Cut::Block { phi, .. } => 2 + 4 * phi.len(),
-                    Cut::Inverse { g, .. } => 13 + 4 * g.iter().map(Vec::len).sum::<usize>(),
-                }
-            })
-            .sum::<usize>()
+        2 + self.cuts.iter().map(cut_bytes).sum::<usize>()
     }
 
     /// Wire payload (excluding opcode `35`, `axis`, and outer varint length):
@@ -241,45 +470,7 @@ impl Witness {
         let mut out = Vec::new();
         out.extend_from_slice(&(self.cuts.len() as u16).to_le_bytes());
         for wc in &self.cuts {
-            out.extend_from_slice(&wc.weight.to_le_bytes());
-            match &wc.cut {
-                Cut::Contraction { h } => {
-                    out.push(0);
-                    out.extend_from_slice(&h.to_le_bytes());
-                }
-                Cut::Pencil { u0, u1, l, r } => {
-                    out.push(1);
-                    out.extend_from_slice(&u0.to_le_bytes());
-                    out.extend_from_slice(&u1.to_le_bytes());
-                    out.push(l.len() as u8);
-                    for &v in l {
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
-                    for &v in r {
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                Cut::Block { p, q, phi } => {
-                    out.push(2);
-                    out.push(*p);
-                    out.push(*q);
-                    for &h in phi {
-                        out.extend_from_slice(&h.to_le_bytes());
-                    }
-                }
-                Cut::Inverse { h, g } => {
-                    out.push(3);
-                    for &mask in h {
-                        out.extend_from_slice(&mask.to_le_bytes());
-                    }
-                    out.push(g[0].len() as u8);
-                    for mat in g {
-                        for &v in mat {
-                            out.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                }
-            }
+            pack_cut(wc, &mut out)?;
             ensure!(out.len() <= MAX_BYTES, "pencil dual payload too large");
         }
         Ok(out)
@@ -287,77 +478,18 @@ impl Witness {
 
     pub(crate) fn unpack(mut buf: &[u8]) -> Result<Box<Self>> {
         ensure!(buf.len() <= MAX_BYTES, "pencil dual payload too large");
-        fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-            let (head, tail) = b
-                .split_at_checked(n)
-                .context("truncated pencil dual payload")?;
-            *b = tail;
-            Ok(head)
-        }
-        fn take_u32(b: &mut &[u8]) -> Result<u32> {
-            Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()))
-        }
-        fn take_vec(b: &mut &[u8], n: usize) -> Result<Vec<u32>> {
-            let mut v = Vec::with_capacity(n);
-            for _ in 0..n {
-                v.push(take_u32(b)?);
-            }
-            Ok(v)
-        }
-        let count = u16::from_le_bytes(take(&mut buf, 2)?.try_into().unwrap()) as usize;
+        let (head, tail) = buf
+            .split_at_checked(2)
+            .context("truncated pencil dual payload")?;
+        buf = tail;
+        let count = u16::from_le_bytes(head.try_into().unwrap()) as usize;
         ensure!(
             (1..=MAX_CUTS).contains(&count),
             "pencil dual cut count"
         );
         let mut cuts = Vec::with_capacity(count);
         for _ in 0..count {
-            let weight = take_u32(&mut buf)?;
-            ensure!(weight > 0, "pencil dual zero weight");
-            let kind = take(&mut buf, 1)?[0];
-            let cut = match kind {
-                0 => Cut::Contraction {
-                    h: take_u32(&mut buf)?,
-                },
-                1 => {
-                    let u0 = take_u32(&mut buf)?;
-                    let u1 = take_u32(&mut buf)?;
-                    let n = take(&mut buf, 1)?[0] as usize;
-                    ensure!(
-                        (1..=MAX_PENCIL_DIM).contains(&n),
-                        "pencil dual matrix size"
-                    );
-                    let l = take_vec(&mut buf, n)?;
-                    let r = take_vec(&mut buf, n)?;
-                    Cut::Pencil { u0, u1, l, r }
-                }
-                2 => {
-                    let p = take(&mut buf, 1)?[0];
-                    let q = take(&mut buf, 1)?[0];
-                    ensure!(
-                        (1..=MAX_BLOCK_DIM).contains(&(p as usize))
-                            && (1..=MAX_BLOCK_DIM).contains(&(q as usize)),
-                        "pencil dual block shape"
-                    );
-                    let phi = take_vec(&mut buf, p as usize * q as usize)?;
-                    Cut::Block { p, q, phi }
-                }
-                3 => {
-                    let h = [take_u32(&mut buf)?, take_u32(&mut buf)?, take_u32(&mut buf)?];
-                    let width = take(&mut buf, 1)?[0] as usize;
-                    ensure!(
-                        (1..=MAX_PENCIL_DIM).contains(&width),
-                        "pencil dual inverse width"
-                    );
-                    let g = [
-                        take_vec(&mut buf, width)?,
-                        take_vec(&mut buf, width)?,
-                        take_vec(&mut buf, width)?,
-                    ];
-                    Cut::Inverse { h, g }
-                }
-                _ => bail!("unknown pencil dual cut kind"),
-            };
-            cuts.push(WeightedCut { weight, cut });
+            cuts.push(unpack_cut(&mut buf)?);
         }
         ensure!(buf.is_empty(), "trailing pencil dual payload");
         let w = Box::new(Self { cuts });
@@ -370,110 +502,13 @@ impl Witness {
     pub fn lower_oriented(&self, t: &TensorF2) -> Result<usize> {
         t.validate()?;
         check_shape(self)?;
-        let [a, b, c] = t.dims;
+        let a = t.dims[0];
         ensure!(a <= MAX_AXIS_DIM, "pencil dual axis dimension");
-        let n_vecs = 1usize << a;
-        let mut loads = vec![0u128; n_vecs];
+        let mut loads = vec![0u128; 1usize << a];
         let mut demand = 0u128;
 
         for wc in &self.cuts {
-            let weight = u128::from(wc.weight);
-            let cut_demand = match &wc.cut {
-                Cut::Contraction { h } => {
-                    ensure!(valid(*h, a), "pencil dual contraction mask");
-                    let d = rank(t.contraction(0, *h));
-                    for (x, load) in loads.iter_mut().enumerate().skip(1) {
-                        if parity(*h, x as u32) != 0 {
-                            *load = load.checked_add(weight).context("pencil dual overflow")?;
-                        }
-                    }
-                    d
-                }
-                Cut::Pencil { u0, u1, l, r } => {
-                    ensure!(
-                        valid(*u0, a) && valid(*u1, a) && u0 != u1,
-                        "pencil dual masks"
-                    );
-                    let n = l.len();
-                    ensure!(
-                        n <= b
-                            && n <= c
-                            && l.iter().all(|&v| valid(v, b))
-                            && r.iter().all(|&v| valid(v, c)),
-                        "pencil dual projection range"
-                    );
-                    let m0 = t.contraction(0, *u0);
-                    let m1 = t.contraction(0, *u1);
-                    let id = mul_lmr(l, &m0, r);
-                    ensure!(
-                        id.iter().enumerate().all(|(i, &row)| row == (1u32 << i)),
-                        "pencil dual anchor is not identity"
-                    );
-                    let x_mat = mul_lmr(l, &m1, r);
-                    let d = pencil_demand(&x_mat);
-                    for (x, load) in loads.iter_mut().enumerate().skip(1) {
-                        if parity(*u0, x as u32) != 0 || parity(*u1, x as u32) != 0 {
-                            *load = load.checked_add(weight).context("pencil dual overflow")?;
-                        }
-                    }
-                    d
-                }
-                Cut::Block { p, q, phi } => {
-                    let (p, q) = (*p as usize, *q as usize);
-                    let d = block_flat_rank(t, p, q, phi)?;
-                    let mut rows = [0u32; MAX_BLOCK_DIM];
-                    for (x, load) in loads.iter_mut().enumerate().skip(1) {
-                        for (i, slot) in rows[..p].iter_mut().enumerate() {
-                            let mut rm = 0u32;
-                            for j in 0..q {
-                                rm |= parity(phi[i * q + j], x as u32) << j;
-                            }
-                            *slot = rm;
-                        }
-                        let cost = rank(rows[..p].iter().copied()) as u128;
-                        if cost > 0 {
-                            let inc = weight.checked_mul(cost).context("pencil dual overflow")?;
-                            *load = load.checked_add(inc).context("pencil dual overflow")?;
-                        }
-                    }
-                    d
-                }
-                Cut::Inverse { h, g } => {
-                    ensure!(
-                        h.iter().all(|&mask| valid(mask, a))
-                            && g.iter().all(|mat| {
-                                mat.len() == c && mat.iter().all(|&v| u64::from(v) < (1u64 << b))
-                            }),
-                        "pencil dual inverse coordinates"
-                    );
-                    for j in 0..c {
-                        ensure!(
-                            (g[0][j] ^ g[1][j] ^ g[2][j]) == 0,
-                            "pencil dual inverse sum nonzero"
-                        );
-                    }
-                    let mut d = 0usize;
-                    for (&mask, mat) in h.iter().zip(g.iter()) {
-                        let m = t.contraction(0, mask);
-                        ensure!(check_inner_inverse(&m, mat), "pencil dual invalid inverse");
-                        d += rank(m);
-                    }
-                    for (x, load) in loads.iter_mut().enumerate().skip(1) {
-                        let hits = (parity(h[0], x as u32)
-                            + parity(h[1], x as u32)
-                            + parity(h[2], x as u32))
-                        .min(2) as u128;
-                        if hits > 0 {
-                            let inc = weight.checked_mul(hits).context("pencil dual overflow")?;
-                            *load = load.checked_add(inc).context("pencil dual overflow")?;
-                        }
-                    }
-                    d
-                }
-            };
-            let inc = weight
-                .checked_mul(cut_demand as u128)
-                .context("pencil dual overflow")?;
+            let inc = eval_cut_oriented(t, wc, &mut loads)?;
             demand = demand.checked_add(inc).context("pencil dual overflow")?;
         }
 

@@ -27,10 +27,10 @@ const MAX_SIMPLEX_ITERS: usize = 2000;
 pub struct PencilDual;
 
 #[derive(Clone)]
-struct Candidate {
-    demand: usize,
-    load: Vec<u8>,
-    cut: Cut,
+pub(crate) struct Candidate {
+    pub(crate) demand: usize,
+    pub(crate) load: Vec<u8>,
+    pub(crate) cut: Cut,
 }
 
 fn invert_sq(mut a: Vec<u32>) -> Option<Vec<u32>> {
@@ -358,14 +358,12 @@ fn push_dedup(
     }
 }
 
-fn solve_axis(t: &TensorF2, axis: usize, stop: &dyn Fn() -> bool) -> Option<(usize, Box<Witness>)> {
-    let ot = oriented(t, axis);
+pub(crate) fn collect_candidates(ot: &TensorF2, stop: &dyn Fn() -> bool) -> Option<Vec<Candidate>> {
     let [a, b, c] = ot.dims;
     if !(2..=MAX_SEARCH_DIM).contains(&a) {
         return None;
     }
     let n_vecs = 1usize << a;
-    let n_vars = n_vecs - 1;
 
     let mut contr_mats: Vec<Vec<u32>> = Vec::with_capacity(n_vecs);
     let mut contr_rks = vec![0usize; n_vecs];
@@ -512,7 +510,7 @@ fn solve_axis(t: &TensorF2, axis: usize, stop: &dyn Fn() -> bool) -> Option<(usi
                     phi.push(1u32 << bit);
                 }
             }
-            if let Ok(d) = block_flat_rank(&ot, m, k, &phi) {
+            if let Ok(d) = block_flat_rank(ot, m, k, &phi) {
                 let load = block_load_vec(a, m, k, &phi);
                 push_dedup(
                     &mut candidates,
@@ -555,7 +553,7 @@ fn solve_axis(t: &TensorF2, axis: usize, stop: &dyn Fn() -> bool) -> Option<(usi
                     phi.push(if rs & cs == rs { cs ^ rs } else { 0 });
                 }
             }
-            if let Ok(d) = block_flat_rank(&ot, p, q, &phi) {
+            if let Ok(d) = block_flat_rank(ot, p, q, &phi) {
                 let load = block_load_vec(a, p, q, &phi);
                 push_dedup(
                     &mut candidates,
@@ -571,7 +569,14 @@ fn solve_axis(t: &TensorF2, axis: usize, stop: &dyn Fn() -> bool) -> Option<(usi
             }
         }
     }
+    Some(candidates)
+}
 
+fn solve_axis(t: &TensorF2, axis: usize, stop: &dyn Fn() -> bool) -> Option<(usize, Box<Witness>)> {
+    let ot = oriented(t, axis);
+    let a = ot.dims[0];
+    let n_vars = (1usize << a) - 1;
+    let candidates = collect_candidates(&ot, stop)?;
     let (lp_val, y) = solve_dual_lp(&candidates, n_vars, stop)?;
     let (lb, witness) = round_dual_to_witness(&candidates, n_vars, lp_val, &y)?;
     let step = Step::PencilDual(axis as u8, witness.clone());

@@ -82,6 +82,8 @@ pub mod shared_products;
 pub mod orbit_transport;
 #[path = "rules/pencil_dual.rs"]
 pub mod pencil_dual;
+#[path = "rules/subspace_conflict.rs"]
+pub mod subspace_conflict;
 
 // Ordered in three cost tiers while keeping RuleId discriminants 0..35 and
 // rule_slots untouched for checkpoint compatibility:
@@ -112,7 +114,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 30] = [
+const ROOTS: [&dyn Rule; 31] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -144,6 +146,7 @@ const ROOTS: [&dyn Rule; 30] = [
     &restricted_rq::RestrictedRQ,
     &shared_products::SharedProducts,
     &orbit_transport::OrbitTransport,
+    &subspace_conflict::SubspaceConflict,
     // Tier 2
     &mixed_grid::MixedGrid,
 ];
@@ -185,7 +188,8 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::Quotient
         | RuleId::RestrictedRQ
         | RuleId::SharedProducts
-        | RuleId::OrbitTransport => RuleTier::One,
+        | RuleId::OrbitTransport
+        | RuleId::SubspaceConflict => RuleTier::One,
         RuleId::MixedGrid => RuleTier::Two,
         _ => RuleTier::One,
     }
@@ -211,6 +215,7 @@ fn skip_when_packing_done(id: RuleId) -> bool {
             | RuleId::WeightDistribution
             | RuleId::IntegerCuts
             | RuleId::OrbitTransport
+            | RuleId::SubspaceConflict
     )
 }
 
@@ -227,6 +232,9 @@ fn root_slice(id: RuleId, b: &Budget) -> Budget {
         // takes ~2.2s on MM 3x3x3 cap=19; give it a generous but bounded share.
         RuleTier::One if id == RuleId::SharedProducts => {
             (remaining / 2).min(Duration::from_secs(10))
+        }
+        RuleTier::One if id == RuleId::SubspaceConflict => {
+            (remaining / 2).min(Duration::from_secs(3))
         }
         RuleTier::One | RuleTier::Two => (remaining / 6).min(Duration::from_millis(500)),
     };
@@ -468,6 +476,7 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
             && sudriter_cert::verify(t, mid, &step).is_ok()
         {
             best = Some((mid + 1, step));
+            best_lower = mid + 1;
             lo = mid + 1;
         } else {
             if mid == 0 {
@@ -475,6 +484,16 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
             }
             hi = mid - 1;
         }
+    }
+
+    // 4. Bounded SubspaceConflict upward step (lifts MM 2x3x4 >= 19, MM 2x3x5 >= 23).
+    if best_lower <= high
+        && !pb.expired()
+        && let Some((lb, step)) = subspace_conflict::probe_lower(t, high, best_lower, &pb)
+        && lb > best_lower
+        && lb <= high + 1
+    {
+        best = Some((lb, step));
     }
     best
 }

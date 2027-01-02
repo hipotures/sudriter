@@ -212,6 +212,11 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
             w.reps.pop();
             assert!(verify(t, 14, &Step::OrbitTransport(axis, w)).is_err());
         }
+        Step::SubspaceConflict(axis, mut w) => {
+            assert!(!w.reps.is_empty());
+            w.reps.pop();
+            assert!(verify(t, 14, &Step::SubspaceConflict(axis, w)).is_err());
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
 }

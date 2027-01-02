@@ -160,6 +160,14 @@ impl<W: Write> Output<W> {
                 self.put(&[35, *a])?;
                 self.list(&w.pack()?)?;
             }
+            Step::SubspaceConflict(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[36, *a])?;
+                self.list(&w.pack_meta()?)?;
+                for rep in &w.reps {
+                    self.node(&rep.proof, d + 1)?;
+                }
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -434,6 +442,27 @@ impl<'a> Input<'a> {
                 Step::PencilDual(
                     a,
                     crate::pencil_dual::Witness::unpack(self.take(len as usize)?)?,
+                )
+            }
+            36 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::subspace_conflict::MAX_BYTES as u32)?;
+                let buf = self.take(len as usize)?;
+                let (actions, headers, conclusion) =
+                    crate::subspace_conflict::Witness::unpack_meta(buf)?;
+                let mut reps = Vec::with_capacity(headers.len());
+                for meta in headers {
+                    let proof = self.node(d + 1)?;
+                    reps.push(crate::subspace_conflict::Rep { meta, proof });
+                }
+                Step::SubspaceConflict(
+                    a,
+                    Box::new(crate::subspace_conflict::Witness {
+                        actions,
+                        reps,
+                        conclusion,
+                    }),
                 )
             }
             16 => {
