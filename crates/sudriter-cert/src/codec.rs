@@ -147,6 +147,14 @@ impl<W: Write> Output<W> {
                 self.put(&[33, *a])?;
                 self.list(w.bytes())?;
             }
+            Step::OrbitTransport(a, w) => {
+                ensure!(*a < 3, "invalid axis");
+                self.put(&[34, *a])?;
+                self.list(&w.pack_meta()?)?;
+                for rep in &w.reps {
+                    self.node(&rep.proof, d + 1)?;
+                }
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -389,6 +397,30 @@ impl<'a> Input<'a> {
                 let len = self.int(crate::shared_products::MAX_BYTES as u32)?;
                 let proof = std::str::from_utf8(self.take(len as usize)?)?;
                 Step::SharedProducts(a, crate::shared_products::Witness::new(proof.to_owned())?)
+            }
+            34 => {
+                let a = self.byte()?;
+                ensure!(a < 3, "invalid axis");
+                let len = self.int(crate::orbit_transport::MAX_BYTES as u32)?;
+                let buf = self.take(len as usize)?;
+                let (mask, actions, headers) = crate::orbit_transport::Witness::unpack_meta(buf)?;
+                let mut reps = Vec::with_capacity(headers.len());
+                for (rep_axis, x) in headers {
+                    let proof = self.node(d + 1)?;
+                    reps.push(crate::orbit_transport::Rep {
+                        axis: rep_axis,
+                        x,
+                        proof,
+                    });
+                }
+                Step::OrbitTransport(
+                    a,
+                    Box::new(crate::orbit_transport::Witness {
+                        mask,
+                        actions,
+                        reps,
+                    }),
+                )
             }
             16 => {
                 let a = self.byte()?;

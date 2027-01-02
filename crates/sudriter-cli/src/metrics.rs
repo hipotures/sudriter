@@ -69,6 +69,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         RuleId::SharedProducts => format!(
             "Direct probe skipped for {a}×{b}×{c} at target {cap}. Rank may check a lower cap separately."
         ),
+        RuleId::OrbitTransport => format!(
+            "No eligible symmetry-cover axis among {a}, {b}, {c} at target {cap}"
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

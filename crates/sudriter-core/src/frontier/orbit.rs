@@ -262,6 +262,35 @@ fn generators(t: &TensorF2, budget: &Budget) -> Vec<Generator> {
     result
 }
 
+/// Convert discovered tensor automorphisms into certified `OrbitTransport`
+/// actions. Every returned action is independently checked by `check_action`.
+pub(crate) fn symmetries(
+    t: &TensorF2,
+    budget: &Budget,
+) -> Vec<sudriter_cert::orbit_transport::Action> {
+    use sudriter_cert::orbit_transport::{Action, MAX_ACTIONS, check_action};
+    let mut actions = Vec::new();
+    for g in generators(t, budget) {
+        if actions.len() >= MAX_ACTIONS || budget.expired() {
+            break;
+        }
+        // Each `Generator` is an involution sending (axis, x) -> (g.to[axis], image(g.rows[axis], x)).
+        // Since `g.to` is an involution, `perm[dst] = g.to[dst]` maps source axis `perm[dst]` to `dst`.
+        let mut perm = [0u8; 3];
+        let mut rows: [Vec<u32>; 3] = Default::default();
+        for src in 0..3 {
+            let dst = g.to[src];
+            perm[dst] = src as u8;
+            rows[dst] = g.rows[src].clone();
+        }
+        let action = Action { perm, rows };
+        if check_action(t, &action).is_ok() && !actions.contains(&action) {
+            actions.push(action);
+        }
+    }
+    actions
+}
+
 struct Frame {
     axis: usize,
     x: u32,

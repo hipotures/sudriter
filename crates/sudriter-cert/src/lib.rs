@@ -17,6 +17,7 @@ pub mod disjoint_support;
 pub mod weight_distribution;
 pub mod integer_cuts;
 pub mod shared_products;
+pub mod orbit_transport;
 mod pair_packing;
 pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;

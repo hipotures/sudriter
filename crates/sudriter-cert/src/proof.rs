@@ -49,12 +49,14 @@ pub enum Step {
     WeightDistribution(u8, Box<crate::weight_distribution::Witness>),
     IntegerCuts(u8, Box<crate::integer_cuts::Witness>),
     SharedProducts(u8, crate::shared_products::Witness),
+    OrbitTransport(u8, Box<crate::orbit_transport::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
     pub fn cells(&self) -> usize {
         match self {
             Self::FactorRankCoverage(_, w) => w.child.cells(),
+            Self::OrbitTransport(_, w) => w.reps.iter().map(|r| 1 + r.proof.cells()).sum(),
             Self::Swap(_, p) | Self::Project(_, _, p) => p.cells(),
             Self::Cover(_, _, v) => v.iter().map(|p| 1 + p.cells()).sum(),
             Self::Grid(g) => g.cells.iter().flatten().map(|p| 1 + p.cells()).sum(),
@@ -90,6 +92,7 @@ impl Step {
             Self::WeightDistribution(..) => "WeightDistribution",
             Self::IntegerCuts(..) => "IntegerCuts",
             Self::SharedProducts(..) => "SharedProducts",
+            Self::OrbitTransport(..) => "OrbitTransport",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -191,6 +194,9 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         Step::WeightDistribution(a, w) => crate::weight_distribution::verify(t, axis(a)?, r, w)?,
         Step::IntegerCuts(a, w) => crate::integer_cuts::verify(t, axis(a)?, r, w)?,
         Step::SharedProducts(a, w) => crate::shared_products::verify(t, axis(a)?, r, w)?,
+        Step::OrbitTransport(a, w) => {
+            crate::orbit_transport::verify(t, axis(a)?, r, w, depth, check)?
+        }
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

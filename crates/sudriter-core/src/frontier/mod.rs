@@ -5,7 +5,7 @@ mod compact;
 mod fibers;
 mod geometry;
 mod graph;
-mod orbit;
+pub(crate) mod orbit;
 pub use fibers::fiber_id;
 pub use orbit::feasible_orbit;
 mod lifting;

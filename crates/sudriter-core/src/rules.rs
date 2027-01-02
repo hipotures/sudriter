@@ -78,8 +78,10 @@ pub mod weight_distribution;
 pub mod integer_cuts;
 #[path = "rules/shared_products.rs"]
 pub mod shared_products;
+#[path = "rules/orbit_transport.rs"]
+pub mod orbit_transport;
 
-const ROOTS: [&dyn Rule; 28] = [
+const ROOTS: [&dyn Rule; 29] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
@@ -108,6 +110,7 @@ const ROOTS: [&dyn Rule; 28] = [
     &weight_distribution::WeightDistribution,
     &integer_cuts::IntegerCuts,
     &shared_products::SharedProducts,
+    &orbit_transport::OrbitTransport,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -236,6 +239,9 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             continue;
         }
         if packing_done && rule.id() == RuleId::IntegerCuts {
+            continue;
+        }
+        if packing_done && rule.id() == RuleId::OrbitTransport {
             continue;
         }
         // The root scan tries both coding leaves after Packing on every open child.
