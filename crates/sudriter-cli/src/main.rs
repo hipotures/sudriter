@@ -36,7 +36,9 @@ Other commands
   sudriter bench mm222.json --cap 6
 
 Search options (rank and solve)
-  --analysis FILE   Use a map from analyze. --analysis-secs sets the chart interval (default 60).
+  --analysis-secs N Build a map in memory and sample every N seconds. Save it on exit.
+  --analysis FILE   Load a map instead of building it. Default interval 60 seconds.
+  --no-analysis     Disable analysis inherited from a checkpoint.
   --session NAME    Create or reuse a session by name, or pass its ID.
   --experiment NAME Name the experiment in that session (alias --name).
   --time-limit SEC  Total search time, including warmup (120 s by default).
@@ -155,9 +157,13 @@ struct Experiment {
     /// Use a tensor map from analyze for verified seeding and local search, including on resume.
     #[arg(long, value_name = "FILE")]
     analysis: Option<PathBuf>,
-    /// Seconds between Visualis tensor profiles. Zero keeps only the first and final samples.
-    #[arg(long, value_name="SECONDS", requires="analysis", default_value_t=60, value_parser=clap::value_parser!(u64).range(0..=31536000))]
-    analysis_secs: u64,
+    /// Enable analysis, building the map in memory unless --analysis FILE is supplied.
+    /// Sample every N seconds. Zero keeps only the first and final samples.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(0..=31536000))]
+    analysis_secs: Option<u64>,
+    /// Disable analysis inherited from a checkpoint.
+    #[arg(long, conflicts_with_all = ["analysis", "analysis_secs"])]
+    no_analysis: bool,
     /// Seconds of frontier search between in-memory revalidation passes.
     /// Zero disables periodic revalidation, including on resume.
     #[arg(long, value_name = "SECONDS", default_value_t = 0)]
@@ -759,7 +765,6 @@ fn main() -> Result<()> {
         } => return verify_file(tensor, cap, cert, threads),
     };
     let analysis_path = experiment.as_ref().and_then(|e| e.analysis.as_deref());
-    let analysis_secs = experiment.as_ref().and_then(|e| e.analysis.as_ref().map(|_| e.analysis_secs));
     {
         let mut paths = vec![o.tensor.canonicalize()?];
         if let Some(input) = analysis_path {
@@ -812,9 +817,6 @@ fn main() -> Result<()> {
     let meta: Value = serde_json::from_slice(&fs::read(&o.tensor).context("tensor input")?)?;
     let t: wide::Tensor = serde_json::from_value(meta.clone())?;
     t.validate()?;
-    let guide = analysis_path
-        .map(|path| analysis::load(path, &t))
-        .transpose()?;
     ensure!(
         cap.is_none_or(|r| r <= u32::MAX as usize),
         "cap out of range"
@@ -861,6 +863,10 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let (guide, analysis_secs) = match (&mut history, &experiment) {
+        (Some(h), Some(e)) => h.prepare_analysis(&t, e)?,
+        _ => (None, None),
+    };
     // Validate the graph before opening a new Visualis experiment or starting
     // its clock. A warmup could invalidate the restored rank boundary.
     let mut frontier = frontier::FrontierState::default();
@@ -1045,12 +1051,6 @@ fn main() -> Result<()> {
         && let Some(stats) = p.lock().activity.frontier.orbit_propagate()
     {
         out["orbit_propagate"] = json!(stats);
-    }
-    if let Ok(out) = &mut result
-        && let Some(guide) = &p.lock().activity.analysis
-    {
-        out["analysis"] = json!(guide.stats());
-        out["analysis"]["profile"] = json!(guide.profile());
     }
     checkpoint?;
     let stopped = p.control.finish(&p.lock().summary())?;

@@ -58,6 +58,21 @@ fn analyze_once_and_reuse_for_both_objectives() {
         assert_eq!(row["analysis"]["seed_terms"], 1);
         assert_eq!(row["verdict"], expected);
         assert_eq!(row["rank"], 1);
+        let id = row["experiment_id"].as_str().unwrap();
+        let marker = dir.join("state").join(format!("{id}.resolved"));
+        let receipt: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+        assert_eq!(receipt["analysis"], row["analysis"]);
+        assert_eq!(row["analysis"]["interval_s"], 60);
+        let path = row["analysis"]["file"].as_str().unwrap();
+        let export: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(export["snapshot"]["verdict"], expected);
+        assert_eq!(export["snapshot"]["model"].as_array().unwrap().len(), 1);
+        assert_eq!(export["axes"], map["axes"]);
+        assert_eq!(export["checksum"], map["checksum"]);
+        assert_eq!(
+            run(&["rank", "tensor.json", "--analysis", path, "--no-flips"])["rank"],
+            1
+        );
     }
     assert!(
         !invoke(&[
@@ -71,6 +86,17 @@ fn analyze_once_and_reuse_for_both_objectives() {
         .status
         .success()
     );
+    let auto = run(&["rank", "tensor.json", "--analysis-secs", "60", "--no-flips"]);
+    assert_eq!(auto["analysis"]["interval_s"], 60);
+    assert_eq!(auto["rank"], 1);
+    // An unavailable export directory must not prevent persisting the result.
+    let folder = dir.join("state/analysis");
+    fs::rename(&folder, dir.join("saved")).unwrap();
+    fs::write(&folder, b"occupied").unwrap();
+    let row = run(&["rank", "tensor.json", "--analysis-secs", "0", "--no-flips"]);
+    assert_eq!(row["verdict"], "EXACT");
+    assert!(row["analysis"]["export_error"].is_string());
+    assert_eq!(fs::read(folder).unwrap(), b"occupied");
     assert_eq!(bytes, fs::read(dir.join("map.json")).unwrap());
     assert_eq!(input.as_slice(), fs::read(dir.join("tensor.json")).unwrap());
     fs::remove_dir_all(&dir).unwrap();
@@ -102,14 +128,18 @@ fn profiles_have_a_separate_clock_and_toggleable_series() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    run(&["analyse", "ss4.json", "--out", "map.json"]);
+
     let mut last = None::<String>;
-    for interval in [None, Some("1"), Some("0")] {
+    for (interval, expected) in [
+        (Some("60"), 60),
+        (Some("1"), 1),
+        (None, 1),
+        (Some("0"), 0),
+        (Some("off"), -1),
+    ] {
         let mut args = vec![
             "solve",
             "ss4.json",
-            "--analysis",
-            "map.json",
             "--time-limit",
             "2",
             "--no-flips",
@@ -120,8 +150,10 @@ fn profiles_have_a_separate_clock_and_toggleable_series() {
             "--frontier-mib",
             "256",
         ];
-        if let Some(value) = interval {
-            args.extend(["--analysis-secs", value]);
+        match interval {
+            Some("off") => args.push("--no-analysis"),
+            Some(value) => args.extend(["--analysis-secs", value]),
+            None => (),
         }
         if let Some(id) = last.as_deref() {
             args.extend(["--resume", id]);
@@ -131,13 +163,43 @@ fn profiles_have_a_separate_clock_and_toggleable_series() {
         let base = dir.join("spool").join(id);
         let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
         let def = read(base.join("definitions/00000001.json"));
+        let checkpoint = read(
+            result["checkpoint"]
+                .as_str()
+                .map(std::path::PathBuf::from)
+                .unwrap(),
+        );
+        assert_eq!(checkpoint["analysis"], result["analysis"]);
+        if expected == -1 {
+            assert!(result.get("analysis").is_none());
+            assert!(
+                !def["widgets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["id"] == "activation_counts")
+            );
+            break;
+        }
+        let summary = &result["analysis"];
+        assert_eq!(summary["interval_s"], expected);
+        let path = std::path::PathBuf::from(summary["file"].as_str().unwrap());
+        let export = read(path.clone());
+        assert_eq!(
+            export["snapshot"]["analysis"]["profile"],
+            summary["profile"]
+        );
+        assert_eq!(export["snapshot"]["model"], checkpoint["model"]);
+        assert_eq!(export["snapshot"]["experiment_id"], id);
+        // Keep only the checkpoint before resuming.
+        fs::remove_file(path).unwrap();
         let chart = def["widgets"]
             .as_array()
             .unwrap()
             .iter()
             .find(|w| w["id"] == "activation_counts")
             .unwrap();
-        if interval.is_none() {
+        if expected == 60 {
             assert!(chart["description"].as_str().unwrap().contains("60 s"));
         }
         let series = chart["option"]["series"].as_array().unwrap();
@@ -164,7 +226,7 @@ fn profiles_have_a_separate_clock_and_toggleable_series() {
                 }
             }
         }
-        if interval == Some("1") {
+        if expected == 1 {
             assert!(samples >= 3);
         } else {
             assert_eq!(samples, 2);

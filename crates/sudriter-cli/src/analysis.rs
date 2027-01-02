@@ -30,6 +30,9 @@ struct Map {
     axes: [Axis; 3],
     seed: Vec<wide::Term>,
     checksum: String,
+    // Optional run data is for inspection only. Never use it to seed a search.
+    #[serde(default, rename = "snapshot", skip_serializing)]
+    _snapshot: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -247,11 +250,12 @@ impl Map {
             axes,
             seed,
             checksum: String::new(),
+            _snapshot: None,
         };
         map.checksum = digest(&map)?;
         Ok(map)
     }
-    fn guide(mut self, t: &wide::Tensor) -> Result<Guide> {
+    fn guide(&mut self, t: &wide::Tensor) -> Result<Guide> {
         ensure!(
             self.version == VERSION,
             "unsupported analysis version {}",
@@ -262,7 +266,9 @@ impl Map {
             "analysis belongs to a different tensor or basis"
         );
         let expected = std::mem::take(&mut self.checksum);
-        ensure!(expected == digest(&self)?, "analysis checksum mismatch");
+        let actual = digest(&self)?;
+        self.checksum = expected;
+        ensure!(self.checksum == actual, "analysis checksum mismatch");
         ensure!(self.seed.len() <= t.bits.len(), "oversized analysis seed");
         for (a, axis) in self.axes.iter().enumerate() {
             ensure!(
@@ -275,20 +281,25 @@ impl Map {
                 "invalid analysis mask list on axis {a}"
             );
         }
-        let families = self.axes.each_mut().map(|axis| {
+        let families = self.axes.each_ref().map(|axis| {
             axis.column_spaces
                 .groups
-                .iter_mut()
-                .chain(&mut axis.row_spaces.groups)
+                .iter()
+                .chain(&axis.row_spaces.groups)
                 .filter(|group| group.masks.len() > 1)
-                .map(|group| std::mem::take(&mut group.masks))
+                .map(|group| group.masks.clone())
                 .collect()
         });
-        Guide::new(t, self.seed, self.axes.map(|x| x.contractions), families)
+        Guide::new(
+            t,
+            self.seed.clone(),
+            self.axes.each_ref().map(|x| x.contractions.clone()),
+            families,
+        )
     }
 }
 
-pub fn load(path: &Path, t: &wide::Tensor) -> Result<Guide> {
+fn load(path: &Path) -> Result<Map> {
     let mut data = Vec::new();
     fs::File::open(path)?
         .take(MAX_BYTES + 1)
@@ -297,15 +308,73 @@ pub fn load(path: &Path, t: &wide::Tensor) -> Result<Guide> {
         data.len() as u64 <= MAX_BYTES,
         "analysis file exceeds 32 MiB"
     );
-    let map: Map = serde_json::from_slice(&data).context("invalid analysis JSON")?;
-    let counts = map.axes.each_ref().map(|x| x.contractions.len());
-    let guide = map.guide(t)?;
-    eprintln!(
-        "Loaded analysis {} ({counts:?} contractions, verified seed of {} terms)",
-        path.display(),
-        guide.seed.len()
-    );
-    Ok(guide)
+    serde_json::from_slice(&data).context("invalid analysis JSON")
+}
+
+pub struct Export {
+    map: Map,
+    interval_s: u64,
+}
+
+impl Export {
+    pub fn prepare(
+        t: &wide::Tensor,
+        path: Option<&Path>,
+        interval_s: u64,
+    ) -> Result<(Self, Guide)> {
+        let mut map = match path {
+            Some(path) => load(path)?,
+            None => Map::build(t)?,
+        };
+        let counts = map.axes.each_ref().map(|x| x.contractions.len());
+        let guide = map.guide(t)?;
+        let source = path.map_or_else(
+            || "Built analysis in memory".into(),
+            |p| format!("Loaded analysis {}", p.display()),
+        );
+        eprintln!(
+            "{source} ({counts:?} contractions, verified seed of {} terms, interval {interval_s} s)",
+            guide.seed.len()
+        );
+        Ok((Self { map, interval_s }, guide))
+    }
+
+    pub fn finish(&self, dir: &Path, id: &str, verdict: &Value, guide: &Guide) -> Value {
+        let mut summary = json!(guide.stats());
+        summary["interval_s"] = json!(self.interval_s);
+        summary["profile"] = json!(guide.profile());
+        let folder = dir.join("analysis");
+        let path = folder.join(format!("{id}.json"));
+        // Export failures must not discard a resumable frontier or a proof.
+        let write = || -> Result<()> {
+            #[derive(Serialize)]
+            struct Report<'a> {
+                #[serde(flatten)]
+                map: &'a Map,
+                snapshot: Value,
+            }
+            let report = Report {
+                map: &self.map,
+                snapshot: json!({"experiment_id":id, "verdict":verdict,
+                    "analysis":summary, "model":guide.sample_terms()}),
+            };
+            let data = serde_json::to_vec(&report)?;
+            ensure!(data.len() as u64 <= MAX_BYTES, "analysis exceeds 32 MiB");
+            fs::create_dir_all(&folder)?;
+            atomic(&path, &data, false)
+        };
+        match write() {
+            Ok(()) => {
+                eprintln!("Saved analysis {}", path.display());
+                summary["file"] = json!(path);
+            }
+            Err(err) => {
+                eprintln!("Could not save analysis {}: {err:#}", path.display());
+                summary["export_error"] = json!(err.to_string());
+            }
+        }
+        summary
+    }
 }
 
 impl Analyze {
@@ -379,7 +448,7 @@ mod tests {
             }
             assert_eq!(side.groups[15].masks, [0x8421]);
         }
-        let restored: Map = serde_json::from_slice(&serde_json::to_vec(&map)?)?;
+        let mut restored: Map = serde_json::from_slice(&serde_json::to_vec(&map)?)?;
         assert!(t.verified(&restored.guide(&t)?.seed));
         Ok(())
     }
@@ -415,7 +484,7 @@ mod tests {
                 assert_eq!(wide::rank(a.minimum_basis.iter().copied()), n);
                 assert!(t.verified(&a.seed(&t, i)?));
             }
-            let copy: Map = serde_json::from_slice(&serde_json::to_vec(&map)?)?;
+            let mut copy: Map = serde_json::from_slice(&serde_json::to_vec(&map)?)?;
             copy.guide(&t)?;
         }
         Ok(())

@@ -113,6 +113,15 @@ impl Guide {
         });
     }
 
+    /// Export the same verified sample as the final profile, after workers stop.
+    pub fn sample_terms(&self) -> Option<Vec<wide::Term>> {
+        self.latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.terms.clone())
+    }
+
     /// Recompute only at reporting time, outside the sample lock. Bound the
     /// cost for wide inputs and expose the actual sample sizes.
     pub fn profile(&self) -> Option<Profile> {

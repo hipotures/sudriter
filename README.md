@@ -33,20 +33,41 @@ A generator refuses to replace an input. Use a fresh directory for a new example
 
 ## Reusable tensor analysis
 
-`analyze` (aliases `analyse` and `research`) writes a deterministic JSON map of
-a binary tensor in its input basis. Generate it once and use it with either
-command, across caps and sessions. The default destination is stdout.
-`--out` creates a new file atomically and refuses to replace an existing file.
+Pass `--analysis-secs 60` to `solve` or `rank` to build the map in memory
+before the search clock starts and refresh the profile every minute.
+New runs without analysis options skip this work. For a precomputed map,
+use `--analysis FILE` with an optional interval (default 60 seconds).
 
 ```sh
 bin=target/release/sudriter
 "$bin" generate ss 4 --out ss4.json
+"$bin" solve ss4.json --cap 27 --analysis-secs 60 --cert ss4-cap27.sdt.zst
+# Continue an unfinished search with its saved interval.
+"$bin" solve ss4.json --cap 27 --resume --cert ss4-cap27.sdt.zst
+# Optional standalone analysis and reuse
 "$bin" analyze ss4.json --out ss4.analysis.json
-"$bin" solve ss4.json --cap 27 --analysis ss4.analysis.json --cert ss4-cap27.sdt.zst
 "$bin" rank ss4.json --analysis ss4.analysis.json --cert ss4-rank.sdt.zst
-# After an unfinished solve, keep the same cap and state directory.
-"$bin" solve ss4.json --cap 27 --resume --analysis ss4.analysis.json --analysis-secs 60 --cert ss4-cap27.sdt.zst
 ```
+
+When analysis is enabled, saving a checkpoint (including a graceful stop)
+or finishing a search writes a new `.sudriter/analysis/<experiment-id>.json`
+under the configured state directory. The CLI prints the path and includes it
+in `analysis.file`. This export combines the reusable map with the last
+profile in `snapshot.analysis.profile` and the verified decomposition it
+describes in `snapshot.model`. A CUDA sample can differ from the checkpoint
+model of equal length. The checksum covers the static map. Loading the
+export via `--analysis FILE` ignores the snapshot. An export failure is
+reported separately and does not prevent saving the search state.
+
+The checkpoint or completed result also records the summary directly in
+`analysis`. On resume, Sudriter inherits the interval and rebuilds the map
+from the tensor, so the export may be moved or deleted. Supply
+`--analysis-secs N` to enable analysis on an older checkpoint or change
+the interval, `--analysis FILE` to load a map, or `--no-analysis` to disable it.
+
+`analyze` (aliases `analyse` and `research`) writes only the deterministic map
+to stdout. `--out` creates a new file atomically and refuses to replace an
+existing file.
 
 The version 1 map contains the dimensions, flattening ranks, coefficient
 fingerprint, three `axes` in A/B/C order and a verified decomposition in
@@ -71,8 +92,7 @@ over F2.
   sharing a column space with
   `jq '.axes[2] | {rank_counts, sizes: [.column_spaces.groups[].masks | length]}' ss4.analysis.json`.
 
-`--analysis` is optional and applies to one invocation. You can add or omit it
-on resume. Loading checks the version, tensor identity, file checksum, mask
+Loading checks the version, tensor identity, map checksum, mask
 ranges and the seed against the original coefficients. The map seed competes
 with the coordinate decomposition, any explicit seed and the restored model.
 A shorter seed in rank mode changes the target and resets the old proof
@@ -93,7 +113,7 @@ These counts measure use. A speedup or a better decomposition is not guaranteed.
 
 ### Reading the Visualis chart
 
-With `--analysis FILE`, **Tensor analysis** samples the latest verified
+With analysis enabled, **Tensor analysis** samples the latest verified
 decomposition at the best length on startup, every 60 seconds and at the end.
 Set `--analysis-secs N` to change this interval independently of the ordinary
 heartbeat. Zero keeps just the initial and final samples. The timer for

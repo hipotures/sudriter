@@ -182,6 +182,8 @@ struct Checkpoint {
     name: String,
     session: Value,
     visualis: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis: Option<Value>,
     model: Vec<wide::Term>,
     lower: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +374,7 @@ pub struct History {
     work_id: String,
     session: Value,
     parent: Option<Checkpoint>,
+    analysis: Option<analysis::Export>,
 }
 
 fn check_bounds(t: &wide::Tensor, meta: &Value, saved: &Checkpoint) -> Result<()> {
@@ -453,6 +456,7 @@ impl History {
             work_id: format!("{key:x}"),
             session: experiment.membership()?,
             parent: None,
+            analysis: None,
         };
         let Some(request) = &experiment.resume else {
             return Ok(history);
@@ -576,6 +580,27 @@ impl History {
         }
         history.parent = Some(saved);
         Ok(history)
+    }
+
+    pub fn prepare_analysis(
+        &mut self,
+        t: &wide::Tensor,
+        request: &Experiment,
+    ) -> Result<(Option<sudriter_search::analysis::Guide>, Option<u64>)> {
+        // Only inherit the cadence. A checkpoint never authorizes reading
+        // arbitrary file paths, and its export can be moved or removed.
+        let inherited = self.parent.as_ref()
+            .and_then(|p| p.analysis.as_ref())
+            .and_then(|a| a["interval_s"].as_u64())
+            .filter(|&s| s <= 31_536_000);
+        let interval = request.analysis_secs.or(inherited)
+            .or_else(|| request.analysis.as_ref().map(|_| 60));
+        let Some(seconds) = interval.filter(|_| !request.no_analysis) else {
+            return Ok((None, None));
+        };
+        let (export, guide) = analysis::Export::prepare(t, request.analysis.as_deref(), seconds)?;
+        self.analysis = Some(export);
+        Ok((Some(guide), Some(seconds)))
     }
 
     pub fn annotate(&self, def: &mut Value) {
@@ -722,6 +747,12 @@ impl History {
         out["cumulative"] = json!(&totals);
         out["cumulative"]["cpu_flips"] = json!(flips.cpu);
         fs::create_dir_all(&self.dir)?;
+        let analysis = self.analysis.as_ref().zip(a.analysis.as_ref()).map(|(export, guide)| {
+            export.finish(&self.dir, &live.id, &out["verdict"], guide)
+        });
+        if let Some(summary) = &analysis {
+            out["analysis"] = summary.clone();
+        }
         if let Some(model) = live.checkpoint.take() {
             let mut saved = Checkpoint {
                 id: live.id.clone(),
@@ -729,6 +760,7 @@ impl History {
                 name: self.name.clone(),
                 session: self.session.clone(),
                 visualis: live.view.is_some(),
+                analysis,
                 model,
                 lower: live.current_lower(),
                 shared_bound: live
@@ -761,9 +793,12 @@ impl History {
             out["checkpoint"] = json!(path);
             out["checkpoint_bytes_written"] = json!(bytes);
         } else if matches!(out["verdict"].as_str(), Some("EXACT" | "SAT" | "UNSAT")) {
-            let receipt = json!({"experiment_id":live.id,"session_id":self.session["id"],
+            let mut receipt = json!({"experiment_id":live.id,"session_id":self.session["id"],
                 "work_id":self.work_id,"prior_verdict":out["verdict"],"prior_rank":out["rank"],
                 "prior_cap":out["cap"]});
+            if let Some(summary) = analysis {
+                receipt["analysis"] = summary;
+            }
             let marker = self.dir.join(format!("{}.resolved", live.id));
             atomic(&marker, &serde_json::to_vec(&receipt)?, false)?;
         } else {
@@ -823,6 +858,7 @@ mod tests {
             name: "test".into(),
             session: json!({"id":"session"}),
             visualis: false,
+            analysis: None,
             model: vec![[u128::MAX; 3]; 1024],
             shared_bound: None,
             lower_cert: None,
@@ -874,6 +910,7 @@ mod tests {
             name: "test".into(),
             session: json!({"id":"session"}),
             visualis: false,
+            analysis: None,
             model: wide_t.terms(),
             lower,
             shared_bound: None,
@@ -997,6 +1034,7 @@ mod tests {
             name: "resume-exact-test".into(),
             session,
             visualis: false,
+            analysis: None,
             model,
             lower,
             shared_bound: None,
@@ -1016,7 +1054,8 @@ mod tests {
         save_checkpoint(&dir.join(format!("{id}.json")), &mut saved)?;
         let req = Experiment {
             analysis: None,
-            analysis_secs: 60,
+            analysis_secs: None,
+            no_analysis: false,
             revalidate_secs: 0,
             orbit_propagate: None,
             name: None,
@@ -1116,7 +1155,8 @@ mod tests {
             history.finish(&mut problem.lock(), 30, &mut out)?;
             let req = Experiment {
                 analysis: None,
-                analysis_secs: 60,
+                analysis_secs: None,
+                no_analysis: false,
                 revalidate_secs: 0,
                 orbit_propagate: None,
                 name: None,
