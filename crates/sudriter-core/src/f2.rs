@@ -178,6 +178,9 @@ pub struct Budget {
     pub(crate) branch_stop: Option<Arc<AtomicBool>>,
     /// This pass competes with other quotient nodes for worker time.
     pub(crate) frontier: bool,
+    /// Per-rule adaptive skip bitmask used only on frontier descendants.
+    /// Skipping a rule is strictly sound (yields `Open`).
+    pub(crate) skip_rules: u64,
     pub until: Instant,
     pub stats: Arc<Counters>,
     pub optimized: bool,
@@ -193,6 +196,7 @@ impl Budget {
             stop: Arc::default(),
             branch_stop: None,
             frontier: false,
+            skip_rules: 0,
             until: Instant::now() + limit,
             stats: Arc::default(),
             optimized: true,
@@ -219,6 +223,10 @@ impl Budget {
         let mut b = self.clone();
         b.nodes = b.nodes.min(n);
         b
+    }
+    #[inline]
+    pub(crate) fn skips(&self, id: RuleId) -> bool {
+        self.frontier && (self.skip_rules & (1u64 << (id as usize))) != 0
     }
 }
 pub struct NodeState {
@@ -305,7 +313,10 @@ impl NodeState {
     }
 }
 pub fn dispatch(rule: &dyn Rule, state: &mut NodeState, ev: EventMask, b: &Budget) -> RuleOutcome {
-    if b.expired() || rule.probe_with_budget(state, ev, b) == Applicability::Skip {
+    if b.expired()
+        || b.skips(rule.id())
+        || rule.probe_with_budget(state, ev, b) == Applicability::Skip
+    {
         return RuleOutcome::Open;
     }
     run_rule(rule, state, b)

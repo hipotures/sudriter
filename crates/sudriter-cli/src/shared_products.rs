@@ -27,27 +27,36 @@ impl Bound {
 }
 
 impl Problem {
-    pub(super) fn shared_lower(&self, target: usize, b: &Budget) {
+    pub(super) fn probe_lower(&self, target: usize, b: &Budget) {
         let known = self.lock().current_lower();
-        if known >= target || b.expired() {
+        if known > target || b.expired() {
             return;
         }
         let Some(t) = self.t.narrow() else { return };
-        let Some((lower, axis, w)) = self
+        let Some((lower, step)) = self
             .pool
-            .install(|| rules::shared_products::partial(&t, target, known, b))
+            .install(|| rules::probe_root_lower(&t, known, target, b))
         else {
             return;
         };
-        let bound = Bound {
-            lower,
-            axis,
-            proof: w.as_str().to_owned(),
+        if lower <= known {
+            return;
+        }
+        let Ok((bytes, _)) = sudriter_cert::encode_input(&self.t, lower - 1, &step) else {
+            return;
         };
-        if serde_json::to_vec(&bound).is_ok_and(|bytes| bytes.len() as u64 <= JSON_LIMIT) {
-            let mut live = self.lock();
-            live.lower = live.lower.max(lower);
-            live.shared_bound = Some(bound);
+        if sudriter_cert::verify_input(&self.t, lower - 1, &bytes).is_err() {
+            return;
+        }
+        let Some(cert) = resume::LowerCert::from_bytes(lower, &bytes) else {
+            return;
+        };
+        let mut live = self.lock();
+        if lower > live.current_lower() {
+            live.lower = lower;
+            live.stats.root_lower.fetch_max(lower as u64, Relaxed);
+            live.lower_cert = Some(cert);
+            live.shared_bound = None;
         }
     }
 }

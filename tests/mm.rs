@@ -49,6 +49,10 @@ fn damage(t: &TensorF2, r: usize, bytes: &[u8]) {
             assert!(verify_bytes(t, r, &z).is_err());
             w.images[0].1.fill(0);
         }
+        Step::SplitCompatibility(a) => {
+            assert!(verify_bytes(t, r + 1, bytes).is_err());
+            *a = 3;
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
     let z = encode(t, r, &step).unwrap().0;

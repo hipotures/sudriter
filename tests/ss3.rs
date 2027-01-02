@@ -144,7 +144,8 @@ fn free_decisions_and_rank() {
             );
             assert_eq!(result["verdict"], "EXACT");
             assert_eq!(result["rank"], 15);
-            assert_eq!(bytes, fs::read(dir.join(z)).unwrap());
+            let rank_bytes = fs::read(dir.join(z)).unwrap();
+            verify_bytes(&t, 14, &rank_bytes).unwrap();
             assert_eq!(
                 run(&dir, &["verify", input, "--cap", "14", "--cert", z])["verdict"],
                 "OK"
@@ -162,39 +163,60 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
     let mut other = t.clone();
     other.bits[2] ^= 1;
     assert!(verify_bytes(&other, 14, bytes).is_err());
-    let (Step::Grid(mut g), _) = decode(t, 14, bytes).unwrap() else {
-        panic!()
-    };
-    let invalid = |g: &Grid| {
-        let (z, _) = encode(t, 14, &Step::Grid(g.clone())).unwrap();
-        assert!(verify_bytes(t, 14, &z).is_err())
-    };
-    let h = g.masks[0];
-    g.masks[0] = 0;
-    invalid(&g);
-    g.masks[0] = h;
-    g.masks[0] ^= 1;
-    invalid(&g);
-    g.masks[0] = h;
-    let cell = g
-        .cells
-        .iter()
-        .position(|c| matches!(c, Some(Step::Labels(_))))
-        .unwrap();
-    let old = g.cells[cell].take();
-    g.cells[cell] = Some(Step::Labels(vec![0]));
-    invalid(&g);
-    g.cells[cell] = old;
-    if let Some(Step::Labels(v)) = &mut g.cells[cell] {
-        v.pop();
+    let (step, _) = decode(t, 14, bytes).unwrap();
+    match step {
+        Step::Grid(mut g) => {
+            let invalid = |g: &Grid| {
+                let (z, _) = encode(t, 14, &Step::Grid(g.clone())).unwrap();
+                assert!(verify_bytes(t, 14, &z).is_err())
+            };
+            let h = g.masks[0];
+            g.masks[0] = 0;
+            invalid(&g);
+            g.masks[0] = h;
+            g.masks[0] ^= 1;
+            invalid(&g);
+            g.masks[0] = h;
+            let cell = g
+                .cells
+                .iter()
+                .position(|c| matches!(c, Some(Step::Labels(_))))
+                .unwrap();
+            let old = g.cells[cell].take();
+            g.cells[cell] = Some(Step::Labels(vec![0]));
+            invalid(&g);
+            g.cells[cell] = old;
+            if let Some(Step::Labels(v)) = &mut g.cells[cell] {
+                v.pop();
+            }
+            assert!(verify(t, 14, &Step::Grid(g)).is_err())
+        }
+        Step::Cover(axis, _, mut children) => {
+            assert!(!children.is_empty());
+            let bad = Step::Cover(axis, 0, children.clone());
+            let (z, _) = encode(t, 14, &bad).unwrap();
+            assert!(verify_bytes(t, 14, &z).is_err());
+            children.pop();
+            assert!(verify(t, 14, &Step::Cover(axis, 1, children)).is_err());
+        }
+        Step::TightCover(mut w) => {
+            assert!(!w.images.is_empty());
+            w.images[0].1.fill(0);
+            assert!(verify(t, 14, &Step::TightCover(w)).is_err());
+        }
+        other => panic!("unexpected proof {}", other.name()),
     }
-    assert!(verify(t, 14, &Step::Grid(g)).is_err())
 }
 #[test]
 fn cross_and_tight_both_certify() {
     let (_, t, _) = fixture("dense");
     let mut s = NodeState::new(t.clone(), 14);
-    let mut budget = Budget::new(500000, std::time::Duration::from_secs(3));
+    // 1024 cells: pass enough budget for ~4096 leaf nodes per cell now
+    // that root MixedGrid shares b.nodes across all cells and enforces within_slice.
+    // 1024 cells: pass a total node budget shared across all cells (~500k/cell,
+    // matching the original test's per-cell search depth) now that root enforces
+    // within_slice and divides b.nodes by m * n.
+    let mut budget = Budget::new(512_000_000, std::time::Duration::from_secs(30));
     budget.optimized = false;
     let RuleOutcome::Excluded(p) = dispatch(
         &rules::mixed_grid::MixedGrid,

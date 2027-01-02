@@ -540,7 +540,7 @@ impl Problem {
             let b = self.budget(self.until);
             self.lock().begin_budget(b.stats.clone());
             if direct.is_none() {
-                self.shared_lower(r, &b);
+                self.probe_lower(r, &b);
             }
             let race = Race {
                 pool: &self.pool,

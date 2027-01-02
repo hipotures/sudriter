@@ -144,9 +144,7 @@ impl Rule for MixedGrid {
         app(e.has(EventMask::ROOT) && Self::eligible(s.tensor.dims, Some(s.cap)))
     }
     fn probe_with_budget(&self, s: &NodeState, e: EventMask, b: &Budget) -> Applicability {
-        let [a, d, _] = s.tensor.dims;
-        app(self.probe(s, e) == Applicability::Run
-            && ((!b.frontier && a + d <= 16) || Self::within_slice(s, b.nodes)))
+        app(self.probe(s, e) == Applicability::Run && Self::within_slice(s, b.nodes))
     }
     fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
         let t = &s.tensor;
@@ -171,13 +169,9 @@ impl Rule for MixedGrid {
                 removals: vec![],
                 conflict: 0,
             };
-            // Share a descendant's search allowance across cells. The
-            // original input retains its full per-cell proof budget.
-            let per_cell = if b.frontier {
-                b.nodes / (m * n)
-            } else {
-                b.nodes
-            };
+            // Share the node budget across all cells for both root and frontier
+            // passes so one grid cannot multiply b.nodes by m * n.
+            let per_cell = (b.nodes / (m * n)).max(usize::from(!flat_only));
             for limit in [4096.min(per_cell), per_cell] {
                 if b.expired() {
                     return Open;
@@ -193,11 +187,46 @@ impl Rule for MixedGrid {
                 let t = &s.tensor;
                 let cap = s.cap - 2;
                 let rows: Vec<_> = vs[0].iter().map(|&x| t.quotient(0, x)).collect();
-                grid.cells
+                // Fast initial-row sample check for large high-gap grids: if an
+                // entire sample row closes zero cells, bail out without scanning
+                // all m * n cells. Cells evaluated here are reused below.
+                let sampled = if !flat_only && m * n >= 2048 && cap > t.dims[2] {
+                    let count = n.min(32);
+                    let mut hits = 0usize;
+                    for (i, cell) in grid.cells[..count].iter_mut().enumerate() {
+                        if b.expired() {
+                            return Open;
+                        }
+                        if cell.is_none() {
+                            let mut child = NodeState::new(rows[0].quotient(1, vs[1][i]), cap);
+                            if let Excluded(step) = leaf(&mut child, &b.limited(limit)) {
+                                *cell = Some(step);
+                            }
+                        }
+                        if let Some(p) = cell {
+                            hits += 1;
+                            stats.excluded.fetch_add(1, Relaxed);
+                            let k = NAMES
+                                .iter()
+                                .position(|&x| x == p.name())
+                                .unwrap_or(RuleId::Concision as usize);
+                            stats.cell_rules[k].fetch_add(1, Relaxed);
+                        }
+                        stats.cells.fetch_add(1, Relaxed);
+                    }
+                    if hits == 0 {
+                        return Open;
+                    }
+                    count
+                } else {
+                    0
+                };
+                grid.cells[sampled..]
                     .par_iter_mut()
                     .enumerate()
                     .with_min_len(if b.branch_stop.is_some() { m * n } else { 4 })
-                    .for_each(|(i, cell)| {
+                    .for_each(|(offset, cell)| {
+                        let i = sampled + offset;
                         if b.expired() {
                             return;
                         }
@@ -231,14 +260,9 @@ impl Rule for MixedGrid {
                 }
                 grid = s.grid.take().unwrap();
                 grid.removals.clear();
-                // When a high-gap descendant cannot close even one cell
-                // with the full allowance, leave alternate plans to a
-                // larger retry. This is scheduling only, never evidence.
-                if b.frontier
-                    && limit >= per_cell
-                    && cap > s.tensor.dims[2]
-                    && grid.cells.iter().all(Option::is_none)
-                {
+                // If zero cells close above the output rank, escalating limit
+                // or trying alternate plans only burns budget. Scheduling only.
+                if cap > s.tensor.dims[2] && grid.cells.iter().all(Option::is_none) {
                     return Open;
                 }
                 if flat_only || limit >= per_cell {
@@ -338,15 +362,10 @@ mod tests {
     }
 
     #[test]
-    fn only_frontier_grids_compete_for_a_local_slice() {
+    fn root_and_frontier_grids_respect_the_node_slice() {
         let mut s = NodeState::new(sample(), 12);
         let mut b = Budget::new(14_000, std::time::Duration::from_secs(3));
-        assert_eq!(
-            MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
-            Applicability::Run
-        );
-        b.frontier = true;
-        // 128 cells, 105 factor pairs and 16 label combinations per cell.
+        // 128 cells, 105 factor pairs and 16 label combinations per cell (= 15,488 > 14,000).
         assert_eq!(
             MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
             Applicability::Skip
@@ -359,6 +378,12 @@ mod tests {
         assert_eq!(b.stats.calls[RuleId::MixedGrid as usize].load(Relaxed), 0);
         assert_eq!(b.stats.cells.load(Relaxed), 0);
 
+        b.frontier = true;
+        assert_eq!(
+            MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
+            Applicability::Skip
+        );
+
         // The same slice accommodates a tighter cap with one label.
         s.reset(sample(), 8);
         assert_eq!(
@@ -370,6 +395,39 @@ mod tests {
         assert_eq!(
             MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
             Applicability::Run
+        );
+        b.frontier = false;
+        assert_eq!(
+            MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
+            Applicability::Run
+        );
+    }
+
+    #[test]
+    fn mm234_cap19_root_does_not_starve_in_mixed_grid() {
+        let t = generate::mm(2, 3, 4).unwrap().permute([0, 2, 1]);
+        let mut s = NodeState::new(t, 19);
+        let b = Budget::new(500_000, std::time::Duration::from_secs(2));
+        assert_eq!(
+            MixedGrid.probe_with_budget(&s, EventMask::ROOT, &b),
+            Applicability::Skip
+        );
+        assert!(matches!(
+            dispatch(&MixedGrid, &mut s, EventMask::ROOT, &b),
+            Open
+        ));
+        assert_eq!(b.stats.calls[RuleId::MixedGrid as usize].load(Relaxed), 0);
+        assert!(!b.expired());
+        // Even if apply() is invoked directly with a large budget, the initial
+        // row sample exits promptly when no cell closes.
+        let started = std::time::Instant::now();
+        let mut s = NodeState::new(generate::mm(2, 3, 4).unwrap().permute([0, 2, 1]), 19);
+        let big = Budget::new(20_000_000, std::time::Duration::from_secs(2));
+        assert!(matches!(MixedGrid.apply(&mut s, big), Open));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "root MixedGrid took {:?}",
+            started.elapsed()
         );
     }
 

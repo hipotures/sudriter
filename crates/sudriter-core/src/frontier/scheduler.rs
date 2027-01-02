@@ -253,6 +253,120 @@ pub(super) struct Scheduler<'a> {
     orbit_jobs: BTreeMap<(usize, u64), OrbitJob>,
     orbit_seq: u64,
     orbit_stats: OrbitPropagateStats,
+    // Lightweight adaptive gating for unproductive expensive descendant rules.
+    // Local to this run (zero Node/Links bloat, zero checkpoint change).
+    descendant_gate: DescendantGate,
+}
+
+const GATE_BUCKETS: usize = 2;
+const GATE_MISS_THRESHOLD: u64 = 16;
+const GATE_MIN_STREAK_NS: u64 = 20_000_000;
+const GATE_MIN_AVG_NS: u64 = 1_000_000;
+const GATE_MAX_BACKOFF: u32 = 64;
+
+#[derive(Clone, Copy, Default)]
+struct RuleGateState {
+    streak_misses: u64,
+    streak_ns: u64,
+    backoff: u32,
+    cooldown: u32,
+    skipped: u64,
+}
+
+impl RuleGateState {
+    fn should_skip(&mut self) -> bool {
+        if self.backoff == 0 {
+            return false;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            self.skipped += 1;
+            return true;
+        }
+        // Issue one probe call and hold off concurrent workers until it resolves.
+        self.cooldown = self.backoff;
+        false
+    }
+
+    fn record(&mut self, calls: u64, wins: u64, ns: u64) {
+        if calls == 0 {
+            return;
+        }
+        if wins > 0 {
+            self.streak_misses = 0;
+            self.streak_ns = 0;
+            self.backoff = 0;
+            self.cooldown = 0;
+            return;
+        }
+        self.streak_misses = self.streak_misses.saturating_add(calls);
+        self.streak_ns = self.streak_ns.saturating_add(ns);
+        if self.streak_misses >= GATE_MISS_THRESHOLD
+            && self.streak_ns >= GATE_MIN_STREAK_NS
+            && self.streak_ns >= self.streak_misses.saturating_mul(GATE_MIN_AVG_NS)
+        {
+            self.backoff = if self.backoff == 0 {
+                2
+            } else {
+                (self.backoff * 2).min(GATE_MAX_BACKOFF)
+            };
+            self.cooldown = self.backoff;
+        }
+    }
+}
+
+/// Tracks per-rule descendant productivity split by gap regime (`gap <= 4` vs
+/// `gap >= 5`) so expensive zero-yield calls (e.g., high-gap RQ on MM tensors
+/// or shallow WeightDistribution on MM 4x4x4) back off exponentially while
+/// productive regimes (e.g., low-gap RQ on SS4) run at full rate.
+struct DescendantGate {
+    buckets: [[RuleGateState; N]; GATE_BUCKETS],
+}
+
+impl Default for DescendantGate {
+    fn default() -> Self {
+        Self {
+            buckets: [[RuleGateState::default(); N]; GATE_BUCKETS],
+        }
+    }
+}
+
+impl DescendantGate {
+    fn bucket(node: &Node) -> usize {
+        let gap = node.cap.saturating_sub(*node.tensor.dims.iter().max().unwrap());
+        usize::from(gap >= 5)
+    }
+
+    fn next_mask(&mut self, bucket: usize, fresh: bool) -> u64 {
+        let mut mask = 0u64;
+        if !fresh {
+            let rq = RuleId::RestrictedRQ as usize;
+            if self.buckets[bucket][rq].should_skip() {
+                mask |= 1u64 << rq;
+            }
+            return mask;
+        }
+        for (i, state) in self.buckets[bucket].iter_mut().enumerate() {
+            if state.should_skip() {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+
+    fn record(&mut self, bucket: usize, stats: &Counters) {
+        for (i, state) in self.buckets[bucket].iter_mut().enumerate() {
+            let calls = stats.calls[i].load(Relaxed);
+            if calls == 0 {
+                continue;
+            }
+            state.record(
+                calls,
+                stats.wins[i].load(Relaxed),
+                stats.ns[i].load(Relaxed),
+            );
+        }
+    }
 }
 
 const MAX_ORBIT_QUEUE: usize = 4096;
@@ -563,6 +677,7 @@ impl<'a> Scheduler<'a> {
             orbit_jobs: BTreeMap::new(),
             orbit_seq: 0,
             orbit_stats: OrbitPropagateStats::default(),
+            descendant_gate: DescendantGate::default(),
             deferred: Default::default(),
             sweep: None,
             trials: None,
@@ -1352,6 +1467,10 @@ impl<'a> Scheduler<'a> {
                 if skip {
                     return Ok(());
                 }
+                if id != 0 {
+                    let bucket = DescendantGate::bucket(&self.graph.nodes[id]);
+                    self.descendant_gate.record(bucket, &c.stats);
+                }
                 self.graph.metrics.expanded += 1;
                 let node = &self.graph.nodes[id];
                 match outcome {
@@ -1713,6 +1832,12 @@ impl<'a> Scheduler<'a> {
                                 .clone(),
                         );
                         local.frontier = id != 0;
+                        if id != 0
+                            && let Work::Explore { fresh, .. } = work
+                        {
+                            let bucket = DescendantGate::bucket(node);
+                            local.skip_rules = self.descendant_gate.next_mask(bucket, fresh);
+                        }
                         let gap = node
                             .cap
                             .saturating_sub(*node.tensor.dims.iter().max().unwrap());
@@ -2051,6 +2176,68 @@ mod tests {
         ));
         assert!(s.work(6, &Offline).unwrap().is_none());
         assert!(s.idle());
+    }
+
+    #[test]
+    fn descendant_gate_backs_off_on_unproductive_streaks_and_resets_on_prune() {
+        let mut gate = DescendantGate::default();
+        let rq = RuleId::RestrictedRQ as usize;
+        let wd = RuleId::WeightDistribution as usize;
+
+        // Cheap misses (< 1ms avg or < 20ms total) never trigger backoff.
+        let cheap = Counters::default();
+        cheap.calls[rq].store(GATE_MISS_THRESHOLD, Relaxed);
+        cheap.ns[rq].store(5_000_000, Relaxed);
+        gate.record(1, &cheap);
+        assert_eq!(gate.next_mask(1, false), 0);
+
+        // Reset via a fresh gate and hit the expensive zero-prune threshold in bucket 1 (gap >= 5).
+        let mut gate = DescendantGate::default();
+        let miss = Counters::default();
+        miss.calls[rq].store(1, Relaxed);
+        miss.ns[rq].store(5_000_000, Relaxed);
+        for _ in 0..GATE_MISS_THRESHOLD - 1 {
+            gate.record(1, &miss);
+            assert_eq!(gate.next_mask(1, false) & (1u64 << rq), 0);
+        }
+        gate.record(1, &miss);
+        assert_eq!(gate.buckets[1][rq].backoff, 2);
+        // Low-gap bucket (gap <= 4) remains completely unaffected.
+        assert_eq!(gate.next_mask(0, false), 0);
+        assert_eq!(gate.next_mask(0, true), 0);
+        // High-gap bucket skips exactly 2 calls before issuing 1 probe call.
+        assert_ne!(gate.next_mask(1, false) & (1u64 << rq), 0);
+        assert_ne!(gate.next_mask(1, false) & (1u64 << rq), 0);
+        assert_eq!(gate.next_mask(1, false) & (1u64 << rq), 0);
+        assert_eq!(gate.buckets[1][rq].skipped, 2);
+        // Unproductive probe doubles backoff (2 -> 4 -> ... -> GATE_MAX_BACKOFF).
+        gate.record(1, &miss);
+        assert_eq!(gate.buckets[1][rq].backoff, 4);
+        for expected in [8, 16, 32, 64, 64] {
+            gate.record(1, &miss);
+            assert_eq!(gate.buckets[1][rq].backoff, expected);
+        }
+        // WeightDistribution only ticks on fresh==true calls, not revisit (fresh==false).
+        let wd_miss = Counters::default();
+        wd_miss.calls[wd].store(GATE_MISS_THRESHOLD, Relaxed);
+        wd_miss.ns[wd].store(GATE_MIN_STREAK_NS, Relaxed);
+        gate.record(1, &wd_miss);
+        assert_eq!(gate.buckets[1][wd].backoff, 2);
+        assert_eq!(gate.next_mask(1, false) & (1u64 << wd), 0);
+        assert_eq!(gate.buckets[1][wd].skipped, 0);
+        assert_ne!(gate.next_mask(1, true) & (1u64 << wd), 0);
+        assert_eq!(gate.buckets[1][wd].skipped, 1);
+
+        // A single prune resets backoff, cooldown, and miss streak immediately.
+        let win = Counters::default();
+        win.calls[rq].store(1, Relaxed);
+        win.wins[rq].store(1, Relaxed);
+        win.ns[rq].store(1_000_000, Relaxed);
+        gate.record(1, &win);
+        assert_eq!(gate.buckets[1][rq].backoff, 0);
+        assert_eq!(gate.buckets[1][rq].cooldown, 0);
+        assert_eq!(gate.buckets[1][rq].streak_misses, 0);
+        assert_eq!(gate.next_mask(1, false) & (1u64 << rq), 0);
     }
 
     #[test]

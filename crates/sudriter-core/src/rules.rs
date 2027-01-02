@@ -81,19 +81,17 @@ pub mod shared_products;
 #[path = "rules/orbit_transport.rs"]
 pub mod orbit_transport;
 
-const ROOTS: [&dyn Rule; 29] = [
+// Ordered in three cost tiers while keeping RuleId discriminants 0..34 and
+// rule_slots untouched for checkpoint compatibility:
+//   Tier 0: fast leaf / algebraic / coding / LP rules
+//   Tier 1: bounded combinatorial / symmetry reducers
+//   Tier 2: heavy grid search
+const TIER0_ROOTS: [&dyn Rule; 20] = [
     &concision::Concision,
     &contraction::Contraction,
     &capacity::Capacity,
     &span_cut::SpanCut,
-    &multiplicity::Multiplicity,
-    &tight_cover::TightCover,
-    &mixed_grid::MixedGrid,
     &weights_1c::Weights1C,
-    &q4::Q4,
-    &labels_2a::Labels2A,
-    &quotient::Quotient,
-    &restricted_rq::RestrictedRQ,
     &packing::Packing,
     &punctured_code::PuncturedCode,
     &mixed_distance_packing::MixedDistancePacking,
@@ -104,14 +102,133 @@ const ROOTS: [&dyn Rule; 29] = [
     &multi_puncture::MultiPuncture,
     &split_compatibility::SplitCompatibility,
     &inverse_triple::InverseTriple,
-    &factor_rank_coverage::FactorRankCoverage,
     &koszul_packing::KoszulPacking,
     &disjoint_support::DisjointSupport,
     &weight_distribution::WeightDistribution,
     &integer_cuts::IntegerCuts,
+    &factor_rank_coverage::FactorRankCoverage,
+];
+
+const ROOTS: [&dyn Rule; 29] = [
+    // Tier 0
+    &concision::Concision,
+    &contraction::Contraction,
+    &capacity::Capacity,
+    &span_cut::SpanCut,
+    &weights_1c::Weights1C,
+    &packing::Packing,
+    &punctured_code::PuncturedCode,
+    &mixed_distance_packing::MixedDistancePacking,
+    &basis_pricing::BasisPricing,
+    &subcode_spectrum::SubcodeSpectrum,
+    &higher_rank_pricing::HigherRankPricing,
+    &triple_packing::TriplePacking,
+    &multi_puncture::MultiPuncture,
+    &split_compatibility::SplitCompatibility,
+    &inverse_triple::InverseTriple,
+    &koszul_packing::KoszulPacking,
+    &disjoint_support::DisjointSupport,
+    &weight_distribution::WeightDistribution,
+    &integer_cuts::IntegerCuts,
+    &factor_rank_coverage::FactorRankCoverage,
+    // Tier 1
+    &multiplicity::Multiplicity,
+    &tight_cover::TightCover,
+    &q4::Q4,
+    &labels_2a::Labels2A,
+    &quotient::Quotient,
+    &restricted_rq::RestrictedRQ,
     &shared_products::SharedProducts,
     &orbit_transport::OrbitTransport,
+    // Tier 2
+    &mixed_grid::MixedGrid,
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleTier {
+    Zero,
+    One,
+    Two,
+}
+
+fn rule_tier(id: RuleId) -> RuleTier {
+    match id {
+        RuleId::Concision
+        | RuleId::Contraction
+        | RuleId::Capacity
+        | RuleId::SpanCut
+        | RuleId::Weights1C
+        | RuleId::Packing
+        | RuleId::PuncturedCode
+        | RuleId::MixedDistancePacking
+        | RuleId::BasisPricing
+        | RuleId::SubcodeSpectrum
+        | RuleId::HigherRankPricing
+        | RuleId::TriplePacking
+        | RuleId::MultiPuncture
+        | RuleId::SplitCompatibility
+        | RuleId::InverseTriple
+        | RuleId::KoszulPacking
+        | RuleId::DisjointSupport
+        | RuleId::WeightDistribution
+        | RuleId::IntegerCuts
+        | RuleId::FactorRankCoverage => RuleTier::Zero,
+        RuleId::Multiplicity
+        | RuleId::TightCover
+        | RuleId::Q4
+        | RuleId::Labels2A
+        | RuleId::Quotient
+        | RuleId::RestrictedRQ
+        | RuleId::SharedProducts
+        | RuleId::OrbitTransport => RuleTier::One,
+        RuleId::MixedGrid => RuleTier::Two,
+        _ => RuleTier::One,
+    }
+}
+
+/// Rules already executed (or intentionally deferred) during the root packing+coding scan.
+fn skip_when_packing_done(id: RuleId) -> bool {
+    matches!(
+        id,
+        RuleId::Packing
+            | RuleId::PuncturedCode
+            | RuleId::MixedDistancePacking
+            | RuleId::BasisPricing
+            | RuleId::SubcodeSpectrum
+            | RuleId::HigherRankPricing
+            | RuleId::TriplePacking
+            | RuleId::MultiPuncture
+            | RuleId::SplitCompatibility
+            | RuleId::InverseTriple
+            | RuleId::FactorRankCoverage
+            | RuleId::KoszulPacking
+            | RuleId::DisjointSupport
+            | RuleId::WeightDistribution
+            | RuleId::IntegerCuts
+            | RuleId::OrbitTransport
+    )
+}
+
+/// Bound initial root-pass time for Tier 1 and Tier 2 rules so no single slow
+/// rule can starve downstream root checks or the frontier DAG.
+fn root_slice(id: RuleId, b: &Budget) -> Budget {
+    if b.frontier {
+        return b.clone();
+    }
+    let remaining = b.until.saturating_duration_since(Instant::now());
+    let cap = match rule_tier(id) {
+        RuleTier::Zero => return b.clone(),
+        // SharedProducts is only eligible on structured plane-grid shapes and
+        // takes ~2.2s on MM 3x3x3 cap=19; give it a generous but bounded share.
+        RuleTier::One if id == RuleId::SharedProducts => {
+            (remaining / 2).min(Duration::from_secs(10))
+        }
+        RuleTier::One | RuleTier::Two => (remaining / 6).min(Duration::from_millis(500)),
+    };
+    let mut sliced = b.clone();
+    sliced.until = sliced.until.min(Instant::now() + cap);
+    sliced
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum RootAction {
@@ -202,52 +319,10 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             pass.record(rule.id(), RootAction::Filtered);
             continue;
         }
-        if packing_done && rule.id() == RuleId::Packing {
+        if packing_done && skip_when_packing_done(rule.id()) {
             continue;
         }
-        if packing_done && rule.id() == RuleId::BasisPricing {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::SubcodeSpectrum {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::HigherRankPricing {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::TriplePacking {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::MultiPuncture {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::SplitCompatibility {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::InverseTriple {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::FactorRankCoverage {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::KoszulPacking {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::DisjointSupport {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::WeightDistribution {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::IntegerCuts {
-            continue;
-        }
-        if packing_done && rule.id() == RuleId::OrbitTransport {
-            continue;
-        }
-        // The root scan tries both coding leaves after Packing on every open child.
-        if packing_done
-            && matches!(rule.id(), RuleId::PuncturedCode | RuleId::MixedDistancePacking)
-        {
+        if b.skips(rule.id()) {
             continue;
         }
         if b.expired() {
@@ -262,17 +337,127 @@ pub(crate) fn solve_after_scan(s: &mut NodeState, b: &Budget, packing_done: bool
             pass.record(rule.id(), RootAction::CoveredByQ4);
             continue;
         }
-        if rule.probe_with_budget(s, EventMask::ROOT, b) == Applicability::Skip {
+        let sliced = root_slice(rule.id(), b);
+        if rule.probe_with_budget(s, EventMask::ROOT, &sliced) == Applicability::Skip {
             pass.record(rule.id(), RootAction::Filtered);
             continue;
         }
         pass.record(rule.id(), RootAction::Entered);
-        let result = run_rule(rule, s, b);
+        let result = run_rule(rule, s, &sliced);
         if !matches!(result, Open) {
             return result;
         }
     }
     Open
+}
+
+fn fast_lower_exclude(t: &TensorF2, cap: usize, b: &Budget) -> Option<Step> {
+    let d = t.dims;
+    let axis = usize::from(d[1] > d[0]);
+    if d[axis] > d[2] {
+        let mut order = [0, 1, 2];
+        order.swap(2, axis);
+        let mut child = b.clone();
+        child.axes = order;
+        let step = fast_lower_exclude(&t.permute(order), cap, &child)?;
+        return Some(Step::Swap(axis as u8, Box::new(step)));
+    }
+    let mut node = NodeState::new(t.clone(), cap);
+    for rule in TIER0_ROOTS {
+        if b.expired() {
+            return None;
+        }
+        if let Excluded(step) = dispatch(rule, &mut node, EventMask::ROOT, b) {
+            return Some(step);
+        }
+    }
+    // Multiplicity runs on at most 15 directions and 105 pairs when a in 3..=4,
+    // certifying tight bounds such as MM 2x2x5 >= 17 in under a millisecond.
+    if !b.expired() && (3..=4).contains(&node.tensor.dims[0]) && node.cap >= 2 {
+        let mut mb = b.limited(50_000);
+        mb.until = mb.until.min(Instant::now() + Duration::from_millis(50));
+        if let Excluded(step) = dispatch(&multiplicity::Multiplicity, &mut node, EventMask::ROOT, &mb) {
+            return Some(step);
+        }
+    }
+    None
+}
+
+/// Binary-search a certified root lower bound in `low..=high` using fast Tier-0
+/// rules (plus `SharedProducts::partial` and tightly bounded `Multiplicity`).
+/// Returns `Some((lower, step))` where `sudriter_cert::verify(t, lower - 1, &step)` succeeds.
+pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Option<(usize, Step)> {
+    if low > high || b.frontier || b.expired() {
+        return None;
+    }
+    let remaining = b.until.saturating_duration_since(Instant::now());
+    let total = (remaining / 10).min(Duration::from_secs(2));
+    if total.is_zero() {
+        return None;
+    }
+    let mut pb = b.clone();
+    pb.frontier = false;
+    pb.skip_rules = 0;
+    pb.stats = Arc::default();
+    pb.until = pb.until.min(Instant::now() + total);
+
+    let mut best_lower = low;
+    let mut best: Option<(usize, Step)> = None;
+
+    // 1. Collect free numeric bounds from Capacity / Packing at `high` (single pass).
+    {
+        let mut state = NodeState::new(t.clone(), high);
+        for rule in [&capacity::Capacity as &dyn Rule, &packing::Packing] {
+            if pb.expired() {
+                break;
+            }
+            if let Excluded(step) = dispatch(rule, &mut state, EventMask::ROOT, &pb)
+                && sudriter_cert::verify(t, high, &step).is_ok()
+            {
+                return Some((high + 1, step));
+            }
+        }
+        if let Some((lb, step)) = state.checked_root_lower_proof()
+            && lb > best_lower
+            && lb <= high + 1
+        {
+            best_lower = lb;
+            best = Some((lb, step));
+        }
+    }
+
+    // 2. Include SharedProducts::partial when applicable within the probe budget.
+    if best_lower <= high
+        && !pb.expired()
+        && let Some((lb, axis, w)) = shared_products::partial(t, high, best_lower, &pb)
+        && lb > best_lower
+        && lb <= high + 1
+    {
+        let step = Step::SharedProducts(axis, w);
+        if sudriter_cert::verify(t, lb - 1, &step).is_ok() {
+            best_lower = lb;
+            best = Some((lb, step));
+        }
+    }
+
+    // 3. Binary-search `best_lower..=high` using fast leaf rules.
+    let mut lo = best_lower;
+    let mut hi = high;
+    while lo <= hi && !pb.expired() {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(step) = fast_lower_exclude(t, mid, &pb)
+            && sudriter_cert::verify(t, mid, &step).is_ok()
+        {
+            best = Some((mid + 1, step));
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 /// Large modes retain flattening and contraction capacity. Never pass a
@@ -490,6 +675,7 @@ pub(crate) fn revisit(
     if !events.has(EventMask::EXCLUSION_ADDED)
         || bans.is_empty()
         || node.cap == 0
+        || budget.skips(RuleId::RestrictedRQ)
         || budget.expired()
     {
         return Open;
@@ -646,5 +832,32 @@ mod tests {
             revisit(&node, &budget, EventMask::EXCLUSION_ADDED, &[(2, 2, same)]),
             Open
         ));
+    }
+
+    #[test]
+    fn probe_root_lower_certifies_mm235_and_mm225_with_valid_sdt() {
+        for (dims, high, expected_min) in [([2, 3, 5], 29, 22), ([2, 2, 5], 19, 17)] {
+            let t = generate::mm(dims[0], dims[1], dims[2]).unwrap();
+            let low = *t.ranks().iter().max().unwrap();
+            let b = Budget::new(500_000, Duration::from_secs(5));
+            let started = Instant::now();
+            let (lower, step) =
+                probe_root_lower(&t, low, high, &b).expect("expected certified lower bound");
+            assert!(
+                lower >= expected_min,
+                "MM {dims:?}: expected lower >= {expected_min}, got {lower}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "MM {dims:?}: probe_root_lower took {:?}",
+                started.elapsed()
+            );
+            let (bytes, _) = sudriter_cert::encode(&t, lower - 1, &step).unwrap();
+            sudriter_cert::verify_bytes(&t, lower - 1, &bytes).unwrap();
+            // Sanity: the certificate does not falsely prove lower + 1 when lower == expected_min.
+            if lower == expected_min {
+                assert!(sudriter_cert::verify(&t, lower, &step).is_err());
+            }
+        }
     }
 }

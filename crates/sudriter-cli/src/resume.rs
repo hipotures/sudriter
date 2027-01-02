@@ -77,6 +77,100 @@ struct Totals {
     rules: Option<metrics::RuleTotals>,
 }
 
+pub(super) const LOWER_CERT_JSON_LIMIT: u64 = 1 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LowerCert {
+    pub lower: usize,
+    pub sdt_zst_b64: String,
+}
+
+const B64_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TABLE[(n >> 18) as usize & 63] as char);
+        out.push(B64_TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64_TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>> {
+    let bytes = input.as_bytes();
+    ensure!(bytes.len().is_multiple_of(4), "invalid base64 length");
+    let val = |b: u8| -> Result<u32> {
+        Ok(match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => bail!("invalid base64 character"),
+        })
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == bytes.len() / 4;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        ensure!(!pad2 || pad3, "invalid base64 padding");
+        ensure!((!pad2 && !pad3) || is_last, "non-terminal base64 padding");
+        let c = if pad2 { 0 } else { val(chunk[2])? };
+        let d = if pad3 { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((n >> 16) as u8);
+        if !pad2 {
+            out.push((n >> 8) as u8);
+        }
+        if !pad3 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+impl LowerCert {
+    pub fn from_bytes(lower: usize, bytes: &[u8]) -> Option<Self> {
+        let cert = Self {
+            lower,
+            sdt_zst_b64: b64_encode(bytes),
+        };
+        serde_json::to_vec(&cert)
+            .ok()
+            .is_some_and(|raw| raw.len() as u64 <= LOWER_CERT_JSON_LIMIT)
+            .then_some(cert)
+    }
+
+    pub fn replay(&self, t: &wide::Tensor, lower: usize) -> Result<()> {
+        ensure!(
+            lower > 0 && self.lower == lower,
+            "invalid checkpoint lower bound"
+        );
+        let bytes = b64_decode(&self.sdt_zst_b64).context("invalid checkpoint lower bound")?;
+        sudriter_cert::verify_input(t, lower - 1, &bytes)
+            .context("invalid checkpoint lower bound")?;
+        Ok(())
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Checkpoint {
     id: String,
@@ -88,6 +182,8 @@ struct Checkpoint {
     lower: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_bound: Option<shared_products::Bound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lower_cert: Option<LowerCert>,
     totals: Totals,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frontier: Option<frontier::Snapshot>,
@@ -169,6 +265,10 @@ impl<'de> de::Visitor<'de> for Preview<'_> {
                 } else if key == "shared_bound" {
                     if bytes > shared_products::JSON_LIMIT + BUFFER as u64 {
                         return Err(de::Error::custom("oversized shared products proof"));
+                    }
+                } else if key == "lower_cert" {
+                    if bytes > LOWER_CERT_JSON_LIMIT + BUFFER as u64 {
+                        return Err(de::Error::custom("oversized lower bound proof"));
                     }
                 } else {
                     metadata += bytes;
@@ -278,6 +378,9 @@ fn check_bounds(t: &wide::Tensor, meta: &Value, saved: &Checkpoint) -> Result<()
     validate_witness(t, meta, &saved.model).context("invalid checkpoint decomposition")?;
     let lower = saved.lower;
     ensure!(lower <= saved.model.len(), "inconsistent checkpoint bounds");
+    if let Some(cert) = &saved.lower_cert {
+        return cert.replay(t, lower);
+    }
     if let Some(bound) = &saved.shared_bound {
         return bound.replay(t, lower);
     }
@@ -540,6 +643,7 @@ impl History {
         };
         live.lower = live.lower.max(parent.lower);
         live.shared_bound = parent.shared_bound.clone();
+        live.lower_cert = parent.lower_cert.clone();
         live.upper = Some(parent.model.len());
         let a = Activity::with_walk_salt(u64::from_str_radix(&live.id[..16], 16)?);
         // Accumulate only work counters. Rates and GPU activation are local.
@@ -610,7 +714,14 @@ impl History {
                 visualis: live.view.is_some(),
                 model,
                 lower: live.current_lower(),
-                shared_bound: live.shared_bound.clone().filter(|w| w.lower == live.current_lower()),
+                shared_bound: live
+                    .shared_bound
+                    .clone()
+                    .filter(|w| w.lower == live.current_lower()),
+                lower_cert: live
+                    .lower_cert
+                    .clone()
+                    .filter(|c| c.lower == live.current_lower()),
                 totals,
                 frontier: a.frontier.take_snapshot(),
             };
@@ -697,6 +808,7 @@ mod tests {
             visualis: false,
             model: vec![[u128::MAX; 3]; 1024],
             shared_bound: None,
+            lower_cert: None,
             lower: 0,
             totals: Totals {
                 budget_s: 1,
@@ -722,6 +834,68 @@ mod tests {
         assert_eq!(original.model, saved.model);
         fs::remove_file(path)?;
         fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_backward_compat_and_lower_cert_round_trip() -> Result<()> {
+        let t = sudriter_core::generate::mm(2, 3, 5)?;
+        let wide_t = wide::Tensor {
+            dims: t.dims,
+            bits: t.bits.iter().map(|&x| x as u128).collect(),
+        };
+        let b = Budget::new(500_000, Duration::from_secs(5));
+        let (lower, step) = rules::probe_root_lower(&t, 15, 29, &b)
+            .context("expected probe_root_lower bound on MM 2x3x5")?;
+        assert!(lower >= 22);
+        let (bytes, _) = sudriter_cert::encode_input(&wide_t, lower - 1, &step)?;
+        let cert = LowerCert::from_bytes(lower, &bytes).context("cert fits JSON limit")?;
+
+        let saved = Checkpoint {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            work_id: "work".into(),
+            name: "test".into(),
+            session: json!({"id":"session"}),
+            visualis: false,
+            model: wide_t.terms(),
+            lower,
+            shared_bound: None,
+            lower_cert: Some(cert.clone()),
+            totals: Totals {
+                budget_s: 1,
+                wall_ms: 1.0,
+                flips: 0,
+                gpu_flips: 0,
+                lifts: 0,
+                attempts: [0; 3],
+                histogram: [0; 32],
+                rules: None,
+            },
+            frontier: None,
+        };
+        // Round-trip with lower_cert and zero-trust replay check.
+        let encoded = serde_json::to_vec(&saved)?;
+        let decoded: Checkpoint = serde_json::from_slice(&encoded)?;
+        assert_eq!(decoded.lower_cert.as_ref(), Some(&cert));
+        check_bounds(&wide_t, &json!({}), &decoded)?;
+
+        // Mismatched lower or tampered bytes must be rejected.
+        let mut wrong_lower = decoded;
+        wrong_lower.lower = lower + 1;
+        assert!(check_bounds(&wide_t, &json!({}), &wrong_lower).is_err());
+        let mut bad_bytes = bytes;
+        let last = bad_bytes.len() - 1;
+        bad_bytes[last] ^= 1;
+        let bad_cert = LowerCert::from_bytes(lower, &bad_bytes).unwrap();
+        assert!(bad_cert.replay(&wide_t, lower).is_err());
+
+        // Legacy checkpoint JSON without lower_cert (and with or without shared_bound) still loads.
+        let mut legacy = serde_json::to_value(&saved)?;
+        legacy.as_object_mut().unwrap().remove("lower_cert");
+        legacy["lower"] = json!(15);
+        let legacy_decoded: Checkpoint = serde_json::from_value(legacy)?;
+        assert!(legacy_decoded.lower_cert.is_none());
+        check_bounds(&wide_t, &json!({}), &legacy_decoded)?;
         Ok(())
     }
 }

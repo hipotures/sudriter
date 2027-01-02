@@ -223,14 +223,19 @@ impl Rule for Packing {
     }
 }
 impl NodeState {
-    pub fn checked_root_lower(&self) -> Option<usize> {
+    pub fn checked_root_lower_proof(&self) -> Option<(usize, Step)> {
         if let Some((lower, a, kind)) = self.packing_hint
             && lower > self.capacity_hint.map_or(0, |v| v.0)
-            && sudriter_cert::verify(&self.tensor, lower - 1, &kind.proof(a)).is_ok()
         {
-            return Some(lower);
+            let step = kind.proof(a);
+            if sudriter_cert::verify(&self.tensor, lower - 1, &step).is_ok() {
+                return Some((lower, step));
+            }
         }
-        self.checked_capacity_lower()
+        self.checked_capacity_lower_proof()
+    }
+    pub fn checked_root_lower(&self) -> Option<usize> {
+        self.checked_root_lower_proof().map(|(bound, _)| bound)
     }
 }
 /// Check both old puncture bounds and the new pair bound on the original input.

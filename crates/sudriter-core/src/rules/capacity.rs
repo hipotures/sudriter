@@ -6,7 +6,7 @@ pub struct Capacity;
 impl NodeState {
     /// Rebuild the uniform mask family in the input coordinates. A partial
     /// bound can narrow the reported interval but never decides the target.
-    pub fn checked_capacity_lower(&self) -> Option<usize> {
+    pub fn checked_capacity_lower_proof(&self) -> Option<(usize, Step)> {
         let (bound, axis) = self.capacity_hint?;
         if bound <= *self.ranks().iter().max()? {
             return None;
@@ -14,7 +14,10 @@ impl NodeState {
         let masks = (1..1 << self.tensor.dims[axis]).map(|h| (h, 1)).collect();
         let step = Step::Dual(axis as u8, masks);
         sudriter_cert::verify(&self.tensor, bound - 1, &step).ok()?;
-        Some(bound)
+        Some((bound, step))
+    }
+    pub fn checked_capacity_lower(&self) -> Option<usize> {
+        self.checked_capacity_lower_proof().map(|(bound, _)| bound)
     }
 }
 
