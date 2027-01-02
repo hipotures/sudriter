@@ -217,6 +217,10 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
             w.reps.pop();
             assert!(verify(t, 14, &Step::SubspaceConflict(axis, w)).is_err());
         }
+        Step::SimultaneousLifts(mut w) => {
+            w.masks[0][0] = 0;
+            assert!(verify(t, 14, &Step::SimultaneousLifts(w)).is_err());
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
 }

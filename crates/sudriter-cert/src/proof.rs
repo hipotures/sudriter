@@ -52,6 +52,7 @@ pub enum Step {
     OrbitTransport(u8, Box<crate::orbit_transport::Witness>),
     PencilDual(u8, Box<crate::pencil_dual::Witness>),
     SubspaceConflict(u8, Box<crate::subspace_conflict::Witness>),
+    SimultaneousLifts(Box<crate::simultaneous_lifts::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -98,6 +99,7 @@ impl Step {
             Self::OrbitTransport(..) => "OrbitTransport",
             Self::PencilDual(..) => "PencilDual",
             Self::SubspaceConflict(..) => "SubspaceConflict",
+            Self::SimultaneousLifts(..) => "SimultaneousLifts",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -206,6 +208,7 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         Step::SubspaceConflict(a, w) => {
             crate::subspace_conflict::verify(t, axis(a)?, r, w, depth, check)?
         }
+        Step::SimultaneousLifts(w) => crate::simultaneous_lifts::verify(t, r, w)?,
         Step::Packing(a, k) => {
             let a = axis(a)?;
             let n = t.dims[a];

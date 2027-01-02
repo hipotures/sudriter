@@ -84,8 +84,10 @@ pub mod orbit_transport;
 pub mod pencil_dual;
 #[path = "rules/subspace_conflict.rs"]
 pub mod subspace_conflict;
+#[path = "rules/simultaneous_lifts.rs"]
+pub mod simultaneous_lifts;
 
-// Ordered in three cost tiers while keeping RuleId discriminants 0..35 and
+// Ordered in three cost tiers while keeping RuleId discriminants 0..36 and
 // rule_slots untouched for checkpoint compatibility:
 //   Tier 0: fast leaf / algebraic / coding / LP rules
 //   Tier 1: bounded combinatorial / symmetry reducers
@@ -114,7 +116,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 31] = [
+const ROOTS: [&dyn Rule; 32] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -138,6 +140,7 @@ const ROOTS: [&dyn Rule; 31] = [
     &integer_cuts::IntegerCuts,
     &factor_rank_coverage::FactorRankCoverage,
     // Tier 1
+    &simultaneous_lifts::SimultaneousLifts,
     &multiplicity::Multiplicity,
     &tight_cover::TightCover,
     &q4::Q4,
@@ -182,6 +185,7 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::IntegerCuts
         | RuleId::FactorRankCoverage => RuleTier::Zero,
         RuleId::Multiplicity
+        | RuleId::SimultaneousLifts
         | RuleId::TightCover
         | RuleId::Q4
         | RuleId::Labels2A
@@ -450,6 +454,20 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
         if sudriter_cert::verify(t, lb - 1, &step).is_ok() {
             best_lower = lb;
             best = Some((lb, step));
+        }
+    }
+
+    // 1c. Certified SimultaneousLifts (Astra Rule A: closes MM 2x3x4 >= 20, MM 2x3x5 >= 25).
+    if best_lower <= high
+        && !pb.expired()
+        && let Some((lb, step)) = simultaneous_lifts::probe_lower(t, best_lower, &pb)
+        && lb > best_lower
+        && sudriter_cert::verify(t, lb - 1, &step).is_ok()
+    {
+        best_lower = lb.min(high + 1);
+        best = Some((best_lower, step));
+        if best_lower > high {
+            return best;
         }
     }
 

@@ -168,6 +168,10 @@ impl<W: Write> Output<W> {
                     self.node(&rep.proof, d + 1)?;
                 }
             }
+            Step::SimultaneousLifts(w) => {
+                self.put(&[37])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -464,6 +468,12 @@ impl<'a> Input<'a> {
                         conclusion,
                     }),
                 )
+            }
+            37 => {
+                let len = self.int(crate::simultaneous_lifts::MAX_BYTES as u32)?;
+                Step::SimultaneousLifts(crate::simultaneous_lifts::Witness::unpack(
+                    self.take(len as usize)?,
+                )?)
             }
             16 => {
                 let a = self.byte()?;
