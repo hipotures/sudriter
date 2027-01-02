@@ -777,7 +777,7 @@ fn rejected(c: &mut Command, reason: &str) {
 #[test]
 fn rank_resume_rechecks_bounds_and_continues_one_session() {
     let dir = sandbox();
-    let tensor = sudriter_core::generate::mm(6, 2, 2).unwrap();
+    let tensor = sudriter_core::generate::mm(3, 3, 3).unwrap();
     let input = dir.join("input.json");
     fs::write(&input, serde_json::to_vec(&tensor).unwrap()).unwrap();
     let terms = serde_json::to_vec(&tensor.terms()).unwrap();

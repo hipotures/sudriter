@@ -352,32 +352,36 @@ impl Problem {
         l.bytes = Some(bytes.len());
         Ok(p.name().into())
     }
-    fn emit(&self, r: usize, p: &Step) -> Result<String> {
+    fn emit_bytes(&self, r: usize, bytes: &[u8], emit_ms: f64) -> Result<String> {
         self.stage("EMIT_CERT", Some(r), "unsat_proven")?;
-        let start = Instant::now();
-        let (bytes, _) = sudriter_cert::encode_input(&self.t, r, p)?;
-        let elapsed = ms(start);
-        self.lock().emit = Some(elapsed);
+        self.lock().emit = Some(emit_ms);
         ensure!(
             bytes.len() <= self.opt.max_cert_bytes,
             "certificate exceeds byte guard"
         );
-        if (bytes.len() as f64) < self.opt.min_emit_mbps * elapsed * 1000. {
+        if (bytes.len() as f64) < self.opt.min_emit_mbps * emit_ms * 1000. {
             eprintln!("Warning: emission below configured throughput")
         }
         if self.opt.max_emit_mbps > 0.
-            && (bytes.len() as f64) > self.opt.max_emit_mbps * elapsed * 1000.
+            && (bytes.len() as f64) > self.opt.max_emit_mbps * emit_ms * 1000.
         {
             eprintln!("Warning: emission above configured throughput")
         }
-        let name = self.verify(r, &bytes)?;
+        let name = self.verify(r, bytes)?;
         let path = self
             .opt
             .cert
             .clone()
             .unwrap_or_else(|| PathBuf::from("boundary.sdt.zst"));
-        atomic(&path, &bytes, true)?;
+        atomic(&path, bytes, true)?;
         Ok(name)
+    }
+    fn emit(&self, r: usize, p: &Step) -> Result<String> {
+        self.stage("EMIT_CERT", Some(r), "unsat_proven")?;
+        let start = Instant::now();
+        let (bytes, _) = sudriter_cert::encode_input(&self.t, r, p)?;
+        let elapsed = ms(start);
+        self.emit_bytes(r, &bytes, elapsed)
     }
     fn report(
         &self,
@@ -526,6 +530,7 @@ impl Problem {
                 )?;
                 published_target = Some(r);
             }
+            let is_first = first;
             first = false;
             // The input, a restored model, or the final warmup batch can
             // already meet the requested cap even at the deadline.
@@ -539,8 +544,23 @@ impl Problem {
             }
             let b = self.budget(self.until);
             self.lock().begin_budget(b.stats.clone());
-            if direct.is_none() {
-                self.probe_lower(r, &b);
+            let proved = if direct.is_none() {
+                self.probe_lower(r, &b)
+            } else if self.lock().current_lower() > r
+                || (is_first && activity.frontier.metrics().restored > 0)
+            {
+                self.probe_refutation(r, &b)
+            } else {
+                None
+            };
+            if let Some(proved) = proved {
+                self.lock().solve = Some(ms(start));
+                let rule = self.emit_bytes(r, &proved.bytes, proved.emit_ms)?;
+                if direct.is_none() {
+                    ensure!(best.len() == r + 1, "boundary moved");
+                    return self.report("EXACT", r, Some(&best), &rule);
+                }
+                return self.report("UNSAT", r, None, &rule);
             }
             let race = Race {
                 pool: &self.pool,

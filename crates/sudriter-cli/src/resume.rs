@@ -159,12 +159,16 @@ impl LowerCert {
             .then_some(cert)
     }
 
+    pub fn decode_bytes(&self) -> Result<Vec<u8>> {
+        b64_decode(&self.sdt_zst_b64).context("invalid checkpoint lower bound")
+    }
+
     pub fn replay(&self, t: &wide::Tensor, lower: usize) -> Result<()> {
         ensure!(
             lower > 0 && self.lower == lower,
             "invalid checkpoint lower bound"
         );
-        let bytes = b64_decode(&self.sdt_zst_b64).context("invalid checkpoint lower bound")?;
+        let bytes = self.decode_bytes()?;
         sudriter_cert::verify_input(t, lower - 1, &bytes)
             .context("invalid checkpoint lower bound")?;
         Ok(())
@@ -424,6 +428,20 @@ impl History {
         fallback: &str,
         frontier_mib: usize,
     ) -> Result<Self> {
+        let dir = env::var_os("SUDRITER_STATE_DIR")
+            .map_or_else(|| ".sudriter".into(), PathBuf::from);
+        Self::open_in(dir, t, meta, cap, experiment, fallback, frontier_mib)
+    }
+
+    fn open_in(
+        dir: PathBuf,
+        t: &wide::Tensor,
+        meta: &Value,
+        cap: Option<usize>,
+        experiment: &Experiment,
+        fallback: &str,
+        frontier_mib: usize,
+    ) -> Result<Self> {
         // Tensor serialization includes the field, shape and all coefficients.
         // None identifies rank, Some(r) identifies solve with exactly cap r.
         let key = Sha256::digest(serde_json::to_vec(&("sudriter-v1", t, cap))?);
@@ -431,8 +449,7 @@ impl History {
         let mut history = Self {
             name: name.to_owned(),
             completed: None,
-            dir: env::var_os("SUDRITER_STATE_DIR")
-                .map_or_else(|| ".sudriter".into(), PathBuf::from),
+            dir,
             work_id: format!("{key:x}"),
             session: experiment.membership()?,
             parent: None,
@@ -897,5 +914,281 @@ mod tests {
         assert!(legacy_decoded.lower_cert.is_none());
         check_bounds(&wide_t, &json!({}), &legacy_decoded)?;
         Ok(())
+    }
+
+    fn mm225_rank18_witness() -> Vec<wide::Term> {
+        let a = |i: usize, j: usize| 1u128 << (i * 2 + j);
+        let b = |j: usize, k: usize| 1u128 << (j * 5 + k);
+        let c = |i: usize, k: usize| 1u128 << (i * 5 + k);
+        let mut terms = Vec::with_capacity(18);
+        // Strassen(2,2,2) on output columns (c0, c1) for (0,1) and (2,3).
+        for (c0, c1) in [(0, 1), (2, 3)] {
+            terms.extend([
+                [a(0, 0) ^ a(1, 1), b(0, c0) ^ b(1, c1), c(0, c0) ^ c(1, c1)],
+                [a(1, 0) ^ a(1, 1), b(0, c0), c(1, c0) ^ c(1, c1)],
+                [a(0, 0), b(0, c1) ^ b(1, c1), c(0, c1) ^ c(1, c1)],
+                [a(1, 1), b(1, c0) ^ b(0, c0), c(0, c0) ^ c(1, c0)],
+                [a(0, 0) ^ a(0, 1), b(1, c1), c(0, c0) ^ c(0, c1)],
+                [a(1, 0) ^ a(0, 0), b(0, c0) ^ b(0, c1), c(1, c1)],
+                [a(0, 1) ^ a(1, 1), b(1, c0) ^ b(1, c1), c(0, c0)],
+            ]);
+        }
+        // Remaining column 4 (4 terms).
+        terms.extend([
+            [a(0, 0), b(0, 4), c(0, 4)],
+            [a(0, 1), b(1, 4), c(0, 4)],
+            [a(1, 0), b(0, 4), c(1, 4)],
+            [a(1, 1), b(1, 4), c(1, 4)],
+        ]);
+        terms
+    }
+
+    fn make_open_snapshot(t: &TensorF2, cap: usize) -> Result<frontier::Snapshot> {
+        struct NoopExchange;
+        impl frontier::Exchange for NoopExchange {
+            fn decide(&self, _answer: RuleOutcome) -> Result<()> {
+                Ok(())
+            }
+            fn enabled(&self) -> bool {
+                false
+            }
+            fn observe(&self, _start: Instant, _end: Instant, _nodes: u64, _rules: u64) {}
+            fn send(&self, _id: usize, _t: &TensorF2, _cap: usize, _seed: Vec<Term>) -> bool {
+                false
+            }
+            fn receive(&self) -> Option<frontier::Incoming> {
+                None
+            }
+            fn exclude(&self, _masks: [Vec<u32>; 3]) {}
+            fn lift(&self, _residual: usize) {}
+        }
+        let state = frontier::FrontierState::default();
+        state.configure(64);
+        let b = Budget::new(0, Duration::ZERO);
+        b.interrupted.store(true, Relaxed);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        state.run(t, cap, &b, &pool, &NoopExchange, None)?;
+        state
+            .take_snapshot()
+            .context("expected open root snapshot from interrupted frontier run")
+    }
+
+    fn make_problem_for_resume(
+        dir: &Path,
+        t: &TensorF2,
+        cap: Option<usize>,
+        model: Vec<wide::Term>,
+        lower: usize,
+        lower_cert: Option<LowerCert>,
+        frontier_cap: usize,
+    ) -> Result<(Problem, History, PathBuf)> {
+        let wide_t = wide::Tensor {
+            dims: t.dims,
+            bits: t.bits.iter().map(|&x| x as u128).collect(),
+        };
+        let meta = json!({});
+        let id = sudriter_telemetry::uid()?;
+        let key = Sha256::digest(serde_json::to_vec(&("sudriter-v1", &wide_t, cap))?);
+        let work_id = format!("{key:x}");
+        let session = View::default_session()?;
+        let mut saved = Checkpoint {
+            id: id.clone(),
+            work_id,
+            name: "resume-exact-test".into(),
+            session,
+            visualis: false,
+            model,
+            lower,
+            shared_bound: None,
+            lower_cert,
+            totals: Totals {
+                budget_s: 1,
+                wall_ms: 1.0,
+                flips: 0,
+                gpu_flips: 0,
+                lifts: 0,
+                attempts: [0; 3],
+                histogram: [0; 32],
+                rules: None,
+            },
+            frontier: Some(make_open_snapshot(t, frontier_cap)?),
+        };
+        save_checkpoint(&dir.join(format!("{id}.json")), &mut saved)?;
+        let req = Experiment {
+            revalidate_secs: 0,
+            orbit_propagate: None,
+            name: None,
+            session: None,
+            resume: Some(Some(id.clone())),
+        };
+        let mut history = History::open_in(dir.to_path_buf(), &wide_t, &meta, cap, &req, "test", 64)?;
+        let frontier = frontier::FrontierState::default();
+        frontier.configure(64);
+        assert!(history.restore_frontier(&frontier, &wide_t, cap)?);
+        let cert_path = dir.join(format!("{id}.cert.sdt.zst"));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let opt = Options {
+            tensor: dir.join("tensor.json"),
+            threads: 2,
+            gpu: Device::Off,
+            no_flips: true,
+            device: 0,
+            pin: Pin::Off,
+            time_limit: 30,
+            nodes: 500_000,
+            frontier_mib: 64,
+            cert: Some(cert_path.clone()),
+            max_cert_bytes: sudriter_cert::MAX_BYTES,
+            min_emit_mbps: 0.0,
+            max_emit_mbps: 0.0,
+            witness: None,
+            seed: None,
+            debug: None,
+            plateau_secs: 0,
+        };
+        let backend: Box<dyn ConstructiveBackend> = Box::new(Disabled);
+        let mut live = Live::new(
+            &wide_t,
+            "raw".into(),
+            2,
+            live::Display {
+                title: "resume-exact-test",
+                problem: "test".into(),
+                cap,
+                revalidate_secs: 0,
+                orbit_propagate: false,
+            },
+            30,
+            Some(&history),
+            backend.as_ref(),
+        )?;
+        Arc::get_mut(&mut live.activity).unwrap().frontier = frontier;
+        let problem = Problem {
+            t: wide_t,
+            meta,
+            opt,
+            backend,
+            walk_workers: 0,
+            pool,
+            cpus: Arc::new(Vec::new()),
+            live: Mutex::new(live),
+            control: Control::install()?,
+            until: Instant::now() + Duration::from_secs(30),
+        };
+        Ok((problem, history, cert_path))
+    }
+
+    #[test]
+    fn resumed_rank_closes_exact_when_probe_lower_meets_upper() -> Result<()> {
+        let dir = env::temp_dir().join(format!("sudriter-resume-exact-{}", sudriter_telemetry::uid()?));
+        fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            let t = sudriter_core::generate::mm(2, 2, 5)?;
+            let wide_t = wide::Tensor {
+                dims: t.dims,
+                bits: t.bits.iter().map(|&x| x as u128).collect(),
+            };
+            let model = mm225_rank18_witness();
+            assert_eq!(model.len(), 18);
+            assert!(check_entries(&wide_t, &model));
+
+            let (problem, history, cert_path) =
+                make_problem_for_resume(&dir, &t, None, model, 10, None, 17)?;
+            let before = problem.lock().activity.frontier.metrics();
+            assert!(before.restored > 0);
+            let mut out = problem.run(None, 0, history.model())?;
+            assert_eq!(out["verdict"], "EXACT");
+            assert_eq!(out["cap"], 17);
+            assert_eq!(out["rank"], 18);
+            assert_eq!(out["upper"], 18);
+            assert_eq!(out["lower"], 18);
+            assert_eq!(
+                out["upper"].as_u64().unwrap() - out["lower"].as_u64().unwrap(),
+                0
+            );
+            assert_eq!(out["frontier"]["expanded"], before.expanded);
+            let cert_bytes = fs::read(&cert_path)?;
+            sudriter_cert::verify_input(&wide_t, 17, &cert_bytes)?;
+
+            history.finish(&mut problem.lock(), 30, &mut out)?;
+            let req = Experiment {
+                revalidate_secs: 0,
+                orbit_propagate: None,
+                name: None,
+                session: None,
+                resume: Some(Some(out["experiment_id"].as_str().unwrap().into())),
+            };
+            let reopened = History::open_in(dir.clone(), &wide_t, &json!({}), None, &req, "test", 64)?;
+            assert!(reopened.completed.is_some());
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn resumed_rank_closes_exact_when_lower_cert_already_equals_upper() -> Result<()> {
+        let dir = env::temp_dir().join(format!("sudriter-resume-cert-{}", sudriter_telemetry::uid()?));
+        fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            let t = sudriter_core::generate::mm(2, 2, 5)?;
+            let wide_t = wide::Tensor {
+                dims: t.dims,
+                bits: t.bits.iter().map(|&x| x as u128).collect(),
+            };
+            let model = mm225_rank18_witness();
+            assert!(check_entries(&wide_t, &model));
+            let b = Budget::new(500_000, Duration::from_secs(5));
+            let (lb, step) = rules::probe_root_lower(&t, 10, 17, &b)
+                .context("expected exact root lower bound on MM 2x2x5")?;
+            assert_eq!(lb, 18);
+            let (bytes, _) = sudriter_cert::encode_input(&wide_t, 17, &step)?;
+            let cert = LowerCert::from_bytes(18, &bytes).context("cert fits JSON limit")?;
+
+            let (problem, history, cert_path) =
+                make_problem_for_resume(&dir, &t, None, model, 18, Some(cert), 17)?;
+            let before = problem.lock().activity.frontier.metrics();
+            assert!(before.restored > 0);
+            let out = problem.run(None, 0, history.model())?;
+            assert_eq!(out["verdict"], "EXACT");
+            assert_eq!(out["cap"], 17);
+            assert_eq!(out["rank"], 18);
+            assert_eq!(out["upper"], 18);
+            assert_eq!(out["lower"], 18);
+            assert_eq!(out["frontier"]["expanded"], before.expanded);
+            let cert_bytes = fs::read(&cert_path)?;
+            sudriter_cert::verify_input(&wide_t, 17, &cert_bytes)?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn resumed_solve_closes_unsat_when_probe_lower_refutes_cap() -> Result<()> {
+        let dir = env::temp_dir().join(format!("sudriter-resume-unsat-{}", sudriter_telemetry::uid()?));
+        fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            let t = sudriter_core::generate::mm(2, 3, 5)?;
+            let wide_t = wide::Tensor {
+                dims: t.dims,
+                bits: t.bits.iter().map(|&x| x as u128).collect(),
+            };
+            let (problem, history, cert_path) =
+                make_problem_for_resume(&dir, &t, Some(24), wide_t.terms(), 15, None, 24)?;
+            let before = problem.lock().activity.frontier.metrics();
+            assert!(before.restored > 0);
+            let out = problem.run(Some(24), 0, history.model())?;
+            assert_eq!(out["verdict"], "UNSAT");
+            assert_eq!(out["cap"], 24);
+            assert_eq!(out["lower"], 25);
+            assert_eq!(out["rule"], "SimultaneousLifts");
+            assert_eq!(out["frontier"]["expanded"], before.expanded);
+            let cert_bytes = fs::read(&cert_path)?;
+            sudriter_cert::verify_input(&wide_t, 24, &cert_bytes)?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        result
     }
 }

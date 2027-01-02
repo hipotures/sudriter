@@ -15,49 +15,112 @@ pub(crate) struct Bound {
 }
 
 impl Bound {
+    pub fn to_step(&self) -> Result<Step> {
+        Ok(Step::SharedProducts(
+            self.axis,
+            Witness::new(self.proof.clone())?,
+        ))
+    }
+
     pub fn replay(&self, t: &wide::Tensor, lower: usize) -> Result<()> {
         ensure!(
             lower > 0 && self.lower == lower,
             "wrong shared products bound"
         );
         let input = t.narrow().context("unsupported shared products tensor")?;
-        let step = Step::SharedProducts(self.axis, Witness::new(self.proof.clone())?);
+        let step = self.to_step()?;
         sudriter_cert::verify(&input, lower - 1, &step).context("invalid shared products proof")
     }
 }
 
+pub(super) struct CertifiedBound {
+    pub bytes: Vec<u8>,
+    pub emit_ms: f64,
+}
+
 impl Problem {
-    pub(super) fn probe_lower(&self, target: usize, b: &Budget) {
-        let known = self.lock().current_lower();
-        if known > target || b.expired() {
-            return;
+    fn encode_verified(&self, cap: usize, step: &Step) -> Option<CertifiedBound> {
+        let start = Instant::now();
+        let (bytes, _) = sudriter_cert::encode_input(&self.t, cap, step).ok()?;
+        let emit_ms = ms(start);
+        sudriter_cert::verify_input(&self.t, cap, &bytes).ok()?;
+        Some(CertifiedBound { bytes, emit_ms })
+    }
+
+    fn reuse_known_bound(&self, target: usize) -> Option<CertifiedBound> {
+        let (lower_cert, shared_bound) = {
+            let live = self.lock();
+            (live.lower_cert.clone(), live.shared_bound.clone())
+        };
+        if let Some(cert) = lower_cert
+            && cert.lower == target + 1
+            && let Ok(bytes) = cert.decode_bytes()
+            && sudriter_cert::verify_input(&self.t, target, &bytes).is_ok()
+        {
+            return Some(CertifiedBound {
+                bytes,
+                emit_ms: 0.0,
+            });
         }
-        let Some(t) = self.t.narrow() else { return };
-        let Some((lower, step)) = self
+        if let Some(bound) = shared_bound
+            && bound.lower == target + 1
+            && let Ok(step) = bound.to_step()
+        {
+            return self.encode_verified(target, &step);
+        }
+        None
+    }
+
+    pub(super) fn probe_refutation(&self, target: usize, b: &Budget) -> Option<CertifiedBound> {
+        if self.lock().current_lower() > target
+            && let Some(proved) = self.reuse_known_bound(target)
+        {
+            return Some(proved);
+        }
+        if b.expired() {
+            return None;
+        }
+        let t = self.t.narrow()?;
+        let (lower, step) = self
             .pool
-            .install(|| rules::probe_root_lower(&t, known, target, b))
-        else {
-            return;
-        };
+            .install(|| rules::probe_root_lower(&t, target, target, b))?;
+        (lower > target)
+            .then(|| self.encode_verified(target, &step))
+            .flatten()
+    }
+
+    pub(super) fn probe_lower(&self, target: usize, b: &Budget) -> Option<CertifiedBound> {
+        let known = self.lock().current_lower();
+        if known > target {
+            return self.probe_refutation(target, b);
+        }
+        if b.expired() {
+            return None;
+        }
+        let t = self.t.narrow()?;
+        let (lower, step) = self
+            .pool
+            .install(|| rules::probe_root_lower(&t, known, target, b))?;
         if lower <= known {
-            return;
+            return None;
         }
-        let Ok((bytes, _)) = sudriter_cert::encode_input(&self.t, lower - 1, &step) else {
-            return;
-        };
-        if sudriter_cert::verify_input(&self.t, lower - 1, &bytes).is_err() {
-            return;
+        let proved = self.encode_verified(lower - 1, &step)?;
+        if let Some(cert) = resume::LowerCert::from_bytes(lower, &proved.bytes) {
+            let mut live = self.lock();
+            if lower > live.current_lower() {
+                live.lower = lower;
+                live.stats.root_lower.fetch_max(lower as u64, Relaxed);
+                live.lower_cert = Some(cert);
+                live.shared_bound = None;
+            }
         }
-        let Some(cert) = resume::LowerCert::from_bytes(lower, &bytes) else {
-            return;
-        };
-        let mut live = self.lock();
-        if lower > live.current_lower() {
-            live.lower = lower;
-            live.stats.root_lower.fetch_max(lower as u64, Relaxed);
-            live.lower_cert = Some(cert);
-            live.shared_bound = None;
+        if lower > target {
+            if lower == target + 1 {
+                return Some(proved);
+            }
+            return self.encode_verified(target, &step);
         }
+        None
     }
 }
 
