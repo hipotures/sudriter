@@ -1,4 +1,5 @@
 //! Mandatory affine covers and reversible changes of quotient coordinates.
+use super::graph;
 use crate::*;
 use std::{
     cmp::Reverse,
@@ -628,8 +629,7 @@ impl Transport {
 
 /// Normalize a quotient without using unrecorded basis changes. The same
 /// canonical child can be reached from parents with different transports.
-pub(super) fn child(t: &TensorF2, axis: usize, x: u32) -> (TensorF2, Transport) {
-    let mut q = t.quotient(axis, x);
+pub(super) fn normalize(mut q: TensorF2) -> (TensorF2, Transport) {
     let mut sections: [Vec<u32>; 3] = Default::default();
     for (a, section) in sections.iter_mut().enumerate() {
         let mut basis = q.support(a);
@@ -672,6 +672,297 @@ pub(super) fn child(t: &TensorF2, axis: usize, x: u32) -> (TensorF2, Transport) 
         }
     }
     (canonical.unwrap(), Transport { sections, order })
+}
+
+pub(super) fn child(t: &TensorF2, axis: usize, x: u32) -> (TensorF2, Transport) {
+    normalize(t.quotient(axis, x))
+}
+
+pub(super) fn branch_child(t: &TensorF2, key: &graph::BranchKey) -> (TensorF2, Transport) {
+    match key {
+        graph::BranchKey::Subspace { axis, basis, .. } => {
+            let a = *axis as usize;
+            let qmap = sudriter_cert::subspace_conflict::subspace_quotient_map(t.dims[a], basis);
+            normalize(t.map(a, &qmap))
+        }
+    }
+}
+
+/// Choose a subspace split plan (`Mode B` block-rank tree, or `Mode A` bounded
+/// dual when all 1D axes are blocked). Returns `None` when no compact valid
+/// plan exists within the tight budget.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose_subspace_split(
+    t: &TensorF2,
+    cap: usize,
+    depth: usize,
+    no_1d_cover: bool,
+    feasible: &[Vec<u32>; 3],
+    blocked_branches: &[graph::BranchKey],
+    refuted_branches: &[graph::BranchKey],
+    b: &Budget,
+) -> Option<graph::SubspaceSplitState> {
+    use rules::subspace_conflict::{
+        MAX_MODE_A_DIM, MAX_MODE_B_DIM, can_close_mode_b_optimistic, candidate_block_maps,
+        decompose_subspace_orbits, filter_relevant_actions, span_nonzero,
+    };
+    use std::collections::HashSet;
+    use sudriter_cert::{
+        inverse_triple::oriented,
+        subspace_conflict::{MAX_BYTES, MAX_REPS, RepMeta, meta_bytes_len},
+    };
+
+    if cap < 2 || cap >= t.bits.len() || b.expired() {
+        return None;
+    }
+    if !t.dims.iter().any(|&n| (3..=MAX_MODE_B_DIM).contains(&n)) {
+        return None;
+    }
+
+    let limit = if depth == 0 {
+        Duration::from_millis(25)
+    } else {
+        Duration::from_millis(5)
+    };
+    let mut sb = b.clone();
+    sb.until = sb.until.min(Instant::now() + limit);
+    if sb.expired() {
+        return None;
+    }
+
+    let fast_limit = if depth == 0 {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_millis(2)
+    };
+    let mut fast_b = sb.clone();
+    fast_b.until = fast_b.until.min(Instant::now() + fast_limit);
+    let mut actions = rules::orbit_transport::discover_fast_actions(t, &fast_b);
+    if actions.is_empty() && (no_1d_cover || depth <= 2) && !sb.expired() {
+        actions = rules::orbit_transport::discover_actions(t, &sb);
+    }
+
+    let feasible_1d: [HashSet<u32>; 3] =
+        std::array::from_fn(|a| feasible[a].iter().copied().collect());
+    let blocked_set: HashSet<&graph::BranchKey> = blocked_branches.iter().collect();
+    let refuted_set: HashSet<&graph::BranchKey> = refuted_branches.iter().collect();
+    let max_orbits = if no_1d_cover { MAX_REPS.min(64) } else { 8 };
+
+    // Pass 1: Mode B (HighCostTree) over candidate factor / Koszul block maps.
+    let mut axes: Vec<usize> = (0..3)
+        .filter(|&a| {
+            let n = t.dims[a];
+            (4..=MAX_MODE_A_DIM).contains(&n) || ((7..=MAX_MODE_B_DIM).contains(&n) && !actions.is_empty())
+        })
+        .collect();
+    axes.sort_by_key(|&a| t.dims[a]);
+
+    for axis in axes {
+        if sb.expired() {
+            return None;
+        }
+        let n = t.dims[axis];
+        let ot = oriented(t, axis);
+        let block_maps = candidate_block_maps(&ot, cap);
+        if block_maps.is_empty() {
+            continue;
+        }
+        let rel_actions = filter_relevant_actions(t, n, &actions);
+        let v_len = 1usize << n;
+        let kd_options: &[(usize, u8)] = if (4..=6).contains(&n) {
+            &[(1, 1), (2, 2), (1, 2)]
+        } else {
+            &[(1, 1), (1, 2)]
+        };
+
+        for (_f, phi, exc) in block_maps {
+            if sb.expired() {
+                return None;
+            }
+            let in_h: Vec<bool> = (0..v_len).map(|x| exc[x] > 0).collect();
+
+            for &(k, delta) in kd_options {
+                if sb.expired() || cap <= usize::from(delta) {
+                    continue;
+                }
+                let Some(orbits) =
+                    decompose_subspace_orbits(t, n, k, axis, &rel_actions, &|| sb.expired())
+                else {
+                    continue;
+                };
+                if orbits.is_empty() || orbits.len() > max_orbits {
+                    continue;
+                }
+
+                // Filter out orbits already known feasible and rank by H_phi coverage.
+                let mut scored: Vec<(bool, usize, usize, usize, graph::BranchKey, RepMeta)> =
+                    Vec::new();
+                for orb in &orbits {
+                    if k == 1 && delta == 1 {
+                        // Every vector in a 1D orbit is equivalent under `rel_actions`.
+                        // Skip the entire orbit if any member is a verified feasible 1D direction.
+                        let any_feasible = orb.members_on_axis.iter().any(|b| {
+                            b.first()
+                                .is_some_and(|v| feasible_1d[axis].contains(v))
+                        }) || (orb.rep_basis.len() == 1
+                            && feasible_1d[orb.rep_axis as usize].contains(&orb.rep_basis[0]));
+                        if any_feasible {
+                            continue;
+                        }
+                    }
+                    let key = graph::BranchKey::Subspace {
+                        axis: orb.rep_axis,
+                        basis: orb.rep_basis.clone(),
+                        delta,
+                    };
+                    if blocked_set.contains(&key) {
+                        continue;
+                    }
+                    let mut pair_hits = 0usize;
+                    let mut hit_set = HashSet::new();
+                    for basis in &orb.members_on_axis {
+                        let sp = span_nonzero(basis);
+                        let cnt = sp.iter().filter(|&&x| in_h[x]).count();
+                        if cnt >= 2 {
+                            pair_hits += cnt * (cnt - 1) / 2;
+                        }
+                        for x in sp {
+                            if in_h[x] {
+                                hit_set.insert(x);
+                            }
+                        }
+                    }
+                    if hit_set.is_empty() {
+                        continue;
+                    }
+                    let is_refuted = refuted_set.contains(&key);
+                    let meta = RepMeta {
+                        rep_axis: orb.rep_axis,
+                        basis: orb.rep_basis.clone(),
+                        cap: (cap - usize::from(delta)) as u16,
+                    };
+                    scored.push((
+                        is_refuted,
+                        pair_hits,
+                        hit_set.len(),
+                        orb.members_on_axis.len(),
+                        key,
+                        meta,
+                    ));
+                }
+                if scored.is_empty() {
+                    continue;
+                }
+                // Check optimistic closure using ALL non-feasible orbits for this (phi, k, delta).
+                let cand_metas: Vec<RepMeta> = scored.iter().map(|x| x.5.clone()).collect();
+                if !can_close_mode_b_optimistic(t, cap, axis, &rel_actions, &phi, &cand_metas) {
+                    continue;
+                }
+                // Admit already-refuted reps first, then highest-impact orbits.
+                scored.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then(b.1.cmp(&a.1))
+                        .then(b.2.cmp(&a.2))
+                        .then(b.3.cmp(&a.3))
+                        .then(a.4.cmp(&b.4))
+                });
+                let candidates: Vec<graph::BranchKey> =
+                    scored.into_iter().map(|x| x.4).collect();
+                if meta_bytes_len(&rel_actions, &cand_metas, 0) <= MAX_BYTES {
+                    return Some(graph::SubspaceSplitState {
+                        axis: axis as u8,
+                        actions: rel_actions,
+                        phi: Some(graph::BlockMapWire::from_cert(&phi)),
+                        candidates,
+                        next: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    // Pass 2: Mode A (BoundedDual) fallback ONLY when all 1D axes are blocked.
+    if !no_1d_cover || sb.expired() {
+        return None;
+    }
+    let mut axes_a: Vec<usize> = (0..3)
+        .filter(|&a| (3..=MAX_MODE_A_DIM).contains(&t.dims[a]))
+        .collect();
+    axes_a.sort_by_key(|&a| t.dims[a]);
+    for axis in axes_a {
+        if sb.expired() {
+            return None;
+        }
+        let n = t.dims[axis];
+        if n > 5 && actions.is_empty() {
+            continue;
+        }
+        let rel_actions = filter_relevant_actions(t, n, &actions);
+        let Some(orbits) = decompose_subspace_orbits(t, n, 1, axis, &rel_actions, &|| sb.expired())
+        else {
+            continue;
+        };
+        if orbits.is_empty() || orbits.len() > MAX_REPS || (n == 6 && orbits.len() > 16) {
+            continue;
+        }
+        let mut candidates = Vec::with_capacity(orbits.len());
+        let mut metas = Vec::with_capacity(orbits.len());
+        let mut any_new = false;
+        for orb in &orbits {
+            let feasible_d1 = orb
+                .members_on_axis
+                .iter()
+                .any(|b| b.first().is_some_and(|v| feasible_1d[axis].contains(v)))
+                || (orb.rep_basis.len() == 1
+                    && feasible_1d[orb.rep_axis as usize].contains(&orb.rep_basis[0]));
+            let mut picked = None;
+            for delta in [1u8, 2u8] {
+                if cap <= usize::from(delta) {
+                    continue;
+                }
+                if delta == 1 && feasible_d1 {
+                    continue;
+                }
+                let key = graph::BranchKey::Subspace {
+                    axis: orb.rep_axis,
+                    basis: orb.rep_basis.clone(),
+                    delta,
+                };
+                if !blocked_set.contains(&key) {
+                    picked = Some(key);
+                    break;
+                }
+            }
+            let Some(key) = picked else {
+                continue;
+            };
+            if !refuted_set.contains(&key) {
+                any_new = true;
+            }
+            metas.push(RepMeta {
+                rep_axis: orb.rep_axis,
+                basis: orb.rep_basis.clone(),
+                cap: (cap - usize::from(match key {
+                    graph::BranchKey::Subspace { delta, .. } => delta,
+                })) as u16,
+            });
+            candidates.push(key);
+        }
+        if !candidates.is_empty()
+            && (any_new || candidates.iter().all(|k| refuted_set.contains(k)))
+            && meta_bytes_len(&rel_actions, &metas, 0) <= MAX_BYTES
+        {
+            candidates.sort_by_key(|k| !refuted_set.contains(k));
+            return Some(graph::SubspaceSplitState {
+                axis: axis as u8,
+                actions: rel_actions,
+                phi: None,
+                candidates,
+                next: 0,
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]

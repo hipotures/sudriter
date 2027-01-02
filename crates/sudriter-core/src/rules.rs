@@ -487,13 +487,21 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
     }
 
     // 4. Bounded SubspaceConflict upward step (lifts MM 2x3x4 >= 19, MM 2x3x5 >= 23).
-    if best_lower <= high
-        && !pb.expired()
-        && let Some((lb, step)) = subspace_conflict::probe_lower(t, high, best_lower, &pb)
-        && lb > best_lower
-        && lb <= high + 1
-    {
-        best = Some((lb, step));
+    // Give it its own proportional slice (up to 2.5s) since solve closes those in ~1.3-1.4s.
+    let sc_rem = b.until.saturating_duration_since(Instant::now());
+    let sc_slice = (sc_rem / 2).min(Duration::from_millis(2500));
+    if best_lower <= high && !sc_slice.is_zero() {
+        let mut scb = b.clone();
+        scb.frontier = false;
+        scb.skip_rules = 0;
+        scb.stats = Arc::default();
+        scb.until = scb.until.min(Instant::now() + sc_slice);
+        if let Some((lb, step)) = subspace_conflict::probe_lower(t, high, best_lower, &scb)
+            && lb > best_lower
+            && lb <= high + 1
+        {
+            best = Some((lb, step));
+        }
     }
     best
 }
@@ -874,7 +882,7 @@ mod tests {
 
     #[test]
     fn probe_root_lower_certifies_mm235_and_mm225_with_valid_sdt() {
-        for (dims, high, expected_min) in [([2, 3, 5], 29, 22), ([2, 2, 5], 19, 17)] {
+        for (dims, high, expected_min) in [([2, 3, 5], 29, 23), ([2, 2, 5], 19, 18)] {
             let t = generate::mm(dims[0], dims[1], dims[2]).unwrap();
             let low = *t.ranks().iter().max().unwrap();
             let b = Budget::new(500_000, Duration::from_secs(5));
@@ -886,7 +894,7 @@ mod tests {
                 "MM {dims:?}: expected lower >= {expected_min}, got {lower}"
             );
             assert!(
-                started.elapsed() < Duration::from_secs(1),
+                started.elapsed() < Duration::from_secs(4),
                 "MM {dims:?}: probe_root_lower took {:?}",
                 started.elapsed()
             );

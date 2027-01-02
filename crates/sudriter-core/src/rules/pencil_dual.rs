@@ -623,6 +623,13 @@ impl Rule for PencilDual {
                 .any(|&n| (2..=MAX_SEARCH_DIM).contains(&n)))
     }
 
+    fn probe_with_budget(&self, s: &NodeState, e: EventMask, b: &Budget) -> Applicability {
+        if b.frontier && s.cap() >= s.tensor.dims.into_iter().max().unwrap() + 5 {
+            return Applicability::Skip;
+        }
+        self.probe(s, e)
+    }
+
     fn apply(&self, s: &mut NodeState, b: Budget) -> RuleOutcome {
         if let Some((lb, axis, w)) = lower_bound_until(s.tensor(), Some(s.cap()), &b)
             && lb > s.cap()

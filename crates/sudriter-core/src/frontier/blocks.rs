@@ -26,6 +26,87 @@ enum Kind {
     Proof,
 }
 
+fn is_zero(v: &u8) -> bool {
+    *v == 0
+}
+
+// Exact positional bincode layout for v3-v6 node blocks (without `branches`).
+#[derive(Serialize)]
+struct LegacyNodeRef<'a> {
+    tensor: &'a TensorF2,
+    cap: usize,
+    phase: &'a Phase,
+    edges: &'a [Edge],
+    revision: u64,
+    queued_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LegacyNode {
+    tensor: TensorF2,
+    cap: usize,
+    phase: Phase,
+    edges: Vec<Edge>,
+    revision: u64,
+    queued_at: Option<u64>,
+}
+
+impl LegacyNode {
+    fn into_node(self) -> Node {
+        Node {
+            tensor: self.tensor,
+            cap: self.cap,
+            phase: self.phase,
+            summary: std::sync::OnceLock::new(),
+            blockers: None,
+            edges: self.edges,
+            branches: None,
+            revision: self.revision,
+            queued_at: self.queued_at,
+        }
+    }
+}
+
+// Positional bincode layout for v7 node blocks (always emits `branches` tag,
+// since `bincode` ignores `#[serde(skip_serializing_if)]`).
+#[derive(Serialize)]
+struct NodeV7Ref<'a> {
+    tensor: &'a TensorF2,
+    cap: usize,
+    phase: &'a Phase,
+    edges: &'a [Edge],
+    branches: Option<&'a [BranchEdge]>,
+    revision: u64,
+    queued_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct NodeV7 {
+    tensor: TensorF2,
+    cap: usize,
+    phase: Phase,
+    edges: Vec<Edge>,
+    branches: Option<Vec<BranchEdge>>,
+    revision: u64,
+    queued_at: Option<u64>,
+}
+
+impl NodeV7 {
+    fn into_node(self) -> Node {
+        Node {
+            tensor: self.tensor,
+            cap: self.cap,
+            phase: self.phase,
+            summary: std::sync::OnceLock::new(),
+            blockers: None,
+            edges: self.edges,
+            branches: self.branches.filter(|v| !v.is_empty()).map(Box::new),
+            revision: self.revision,
+            queued_at: self.queued_at,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Block {
     kind: Kind,
@@ -36,6 +117,9 @@ struct Block {
     hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     page: Option<u32>,
+    // 0 = legacy v3-v6 Node layout (no `branches`), 1 = v7 Node layout (with `branches`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    format: u8,
     // For immutable leaf blocks only. Each run starts at a row number and
     // subtracts a constant from the stored IDs. None skips retired rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -111,7 +195,7 @@ struct Writer<'a, F> {
     write: F,
     offset: u64,
     index: Index,
-    previous: HashMap<(Kind, String), Block>,
+    previous: HashMap<(Kind, u8, String), Block>,
 }
 
 fn digest(kind: Kind, bytes: &[u8]) -> String {
@@ -129,13 +213,17 @@ fn digest(kind: Kind, bytes: &[u8]) -> String {
 
 impl<F: FnMut(&[u8]) -> Result<()>> Writer<'_, F> {
     fn emit<T: Serialize>(&mut self, kind: Kind, rows: &[T]) -> Result<()> {
+        self.emit_fmt(kind, 0, rows)
+    }
+
+    fn emit_fmt<T: Serialize>(&mut self, kind: Kind, format: u8, rows: &[T]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         let bytes = bincode::serde::encode_to_vec(rows, bincode::config::standard())?;
         ensure!(bytes.len() <= MAX_RAW, "oversized frontier block");
         let hash = digest(kind, &bytes);
-        if let Some(old) = self.previous.get(&(kind, hash.clone())) {
+        if let Some(old) = self.previous.get(&(kind, format, hash.clone())) {
             self.index.0.push(old.clone());
             return Ok(());
         }
@@ -150,6 +238,7 @@ impl<F: FnMut(&[u8]) -> Result<()>> Writer<'_, F> {
             raw: bytes.len(),
             hash,
             page: None,
+            format,
             rebase: Vec::new(),
             leaves: Vec::new(),
         });
@@ -179,9 +268,51 @@ impl Snapshot {
                 b.leaves = Vec::new();
                 writer.index.0.push(b);
             } else {
-                writer.previous.insert((b.kind, b.hash.clone()), b);
+                writer.previous.insert((b.kind, b.format, b.hash.clone()), b);
             }
         }
+        let uses_v7 = self.uses_v7();
+        let uses_v6 = self.uses_v6();
+        let emit_nodes = |w: &mut Writer<'_, _>, kind: Kind, rows: &[(usize, &Node)]| -> Result<()> {
+            if uses_v7 {
+                let v7: Vec<(usize, NodeV7Ref<'_>)> = rows
+                    .iter()
+                    .map(|&(id, n)| {
+                        (
+                            id,
+                            NodeV7Ref {
+                                tensor: &n.tensor,
+                                cap: n.cap,
+                                phase: &n.phase,
+                                edges: &n.edges,
+                                branches: n.branches.as_deref().map(Vec::as_slice),
+                                revision: n.revision,
+                                queued_at: n.queued_at,
+                            },
+                        )
+                    })
+                    .collect();
+                w.emit_fmt(kind, 1, &v7)
+            } else {
+                let legacy: Vec<(usize, LegacyNodeRef<'_>)> = rows
+                    .iter()
+                    .map(|&(id, n)| {
+                        (
+                            id,
+                            LegacyNodeRef {
+                                tensor: &n.tensor,
+                                cap: n.cap,
+                                phase: &n.phase,
+                                edges: &n.edges,
+                                revision: n.revision,
+                                queued_at: n.queued_at,
+                            },
+                        )
+                    })
+                    .collect();
+                w.emit_fmt(kind, 0, &legacy)
+            }
+        };
         // Open blocks use fixed ID ranges. A closure cannot shift subsequent
         // ranges. New closed records are grouped separately across ranges.
         let mut closed = Vec::new();
@@ -197,25 +328,26 @@ impl Snapshot {
                     ensure!(node.closed(), "sealed node reopened");
                     continue;
                 }
-                let (kind, rows, used) = if node.closed() && node.edges.is_empty() {
-                    (Kind::Closed, &mut leaves, &mut leaf_charge)
-                } else if node.closed() {
-                    (Kind::Closed, &mut closed, &mut charge)
-                } else {
-                    (Kind::Open, &mut open, &mut open_charge)
-                };
+                let (kind, rows, used) =
+                    if node.closed() && node.edges.is_empty() && node.branches.is_none() {
+                        (Kind::Closed, &mut leaves, &mut leaf_charge)
+                    } else if node.closed() {
+                        (Kind::Closed, &mut closed, &mut charge)
+                    } else {
+                        (Kind::Open, &mut open, &mut open_charge)
+                    };
                 if rows.len() == ROWS || *used + node.bytes() > TARGET {
-                    writer.emit(kind, rows)?;
+                    emit_nodes(&mut writer, kind, rows)?;
                     rows.clear();
                     *used = 0;
                 }
                 rows.push((key, node));
                 *used += node.bytes();
             }
-            writer.emit(Kind::Open, &open)?;
+            emit_nodes(&mut writer, Kind::Open, &open)?;
         }
-        writer.emit(Kind::Closed, &closed)?;
-        writer.emit(Kind::Closed, &leaves)?;
+        emit_nodes(&mut writer, Kind::Closed, &closed)?;
+        emit_nodes(&mut writer, Kind::Closed, &leaves)?;
         for chunk in self.lifts.make_contiguous().chunks(ROWS) {
             writer.emit(Kind::Lifts, chunk)?;
         }
@@ -224,13 +356,14 @@ impl Snapshot {
         for chunk in self.deferred.make_contiguous().chunks(ROWS) {
             writer.emit(Kind::Deferred, chunk)?;
         }
-        let uses_v6 = self.uses_v6();
         self.deferred = Default::default();
         self.nodes = Vec::new();
         self.lifts = Default::default();
         // A v4 reader assumes the old charges even when all proofs fit inline.
-        // Preserve v5 when no node uses GenerateOrbit or OrbitCover.
-        self.version = if uses_v6 {
+        // Preserve v5/v6 when no node uses Subspace branches / GenerateSplit / Recipe::Split.
+        self.version = if uses_v7 {
+            7
+        } else if uses_v6 {
             6
         } else if self.compact_charges {
             5
@@ -282,7 +415,7 @@ impl Snapshot {
         directory: Option<&Path>,
         mut read: impl FnMut(&str, u64, usize) -> Result<Vec<u8>>,
     ) -> Result<()> {
-        if !matches!(self.version, 3..=6) {
+        if !matches!(self.version, 3..=7) {
             ensure!(self.blocks.is_none(), "unexpected block index");
             return Ok(());
         }
@@ -355,12 +488,28 @@ impl Snapshot {
             .collect();
         ordered.sort_unstable_by(|a, b| (&a.pack, a.offset).cmp(&(&b.pack, b.offset)));
         for b in ordered {
+            ensure!(
+                b.format == 0 || (b.format == 1 && self.version >= 7),
+                "invalid frontier block format"
+            );
             let compressed = read(&b.pack, b.offset, b.size)?;
             let bytes = b.decode(&compressed)?;
-            let rows = decode::<(usize, Node)>(&bytes)?;
+            let rows: Vec<(usize, Node)> = if b.format == 0 {
+                decode::<(usize, LegacyNode)>(&bytes)?
+                    .into_iter()
+                    .map(|(id, n)| (id, n.into_node()))
+                    .collect()
+            } else {
+                decode::<(usize, NodeV7)>(&bytes)?
+                    .into_iter()
+                    .map(|(id, n)| (id, n.into_node()))
+                    .collect()
+            };
             let leaves = self.version >= 5
                 && b.kind == Kind::Closed
-                && rows.iter().all(|(_, n)| n.closed() && n.edges.is_empty());
+                && rows
+                    .iter()
+                    .all(|(_, n)| n.closed() && n.edges.is_empty() && n.branches.is_none());
             ensure!(
                 leaves || b.rebase.is_empty(),
                 "mapping requires closed leaves"

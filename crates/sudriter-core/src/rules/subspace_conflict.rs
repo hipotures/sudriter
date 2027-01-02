@@ -20,7 +20,8 @@ use sudriter_cert::{
     pencil_dual::{MAX_BLOCK_DIM, MAX_BLOCK_SIZE, WeightedCut, block_flat_rank},
     subspace_conflict::{
         BlockMap, BoundedDual, Conclusion, DualCut, MAX_CUTS, MAX_REPS, Rep, RepMeta, TreeNode,
-        Witness, meta_bytes, rref_basis, subspace_quotient_map, verify_subspace_closure,
+        Witness, meta_bytes, meta_bytes_len, pack_conclusion, rref_basis, subspace_quotient_map,
+        verify_meta, verify_subspace_closure,
     },
 };
 
@@ -41,7 +42,7 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-fn filter_relevant_actions(t: &TensorF2, n: usize, actions: &[Action]) -> Vec<Action> {
+pub(crate) fn filter_relevant_actions(t: &TensorF2, n: usize, actions: &[Action]) -> Vec<Action> {
     let units = orbit_transport::units(n);
     actions
         .iter()
@@ -52,7 +53,7 @@ fn filter_relevant_actions(t: &TensorF2, n: usize, actions: &[Action]) -> Vec<Ac
         .collect()
 }
 
-fn span_nonzero(basis: &[u32]) -> Vec<usize> {
+pub(crate) fn span_nonzero(basis: &[u32]) -> Vec<usize> {
     let total = 1usize << basis.len();
     let mut out = Vec::with_capacity(total - 1);
     for mask in 1..total {
@@ -68,15 +69,15 @@ fn span_nonzero(basis: &[u32]) -> Vec<usize> {
     out
 }
 
-struct SubspaceOrbit {
-    rep_axis: u8,
-    rep_basis: Vec<u32>,
-    members_on_axis: Vec<Vec<u32>>,
+pub(crate) struct SubspaceOrbit {
+    pub(crate) rep_axis: u8,
+    pub(crate) rep_basis: Vec<u32>,
+    pub(crate) members_on_axis: Vec<Vec<u32>>,
 }
 
 /// Partition all `k`-dim subspaces (`k in {1, 2}`) on axes of dimension `n` into
 /// orbits under `actions`, recording all members lying on `target_axis`.
-fn decompose_subspace_orbits(
+pub(crate) fn decompose_subspace_orbits(
     t: &TensorF2,
     n: usize,
     k: usize,
@@ -331,18 +332,160 @@ fn fast_rep_bound(q: &TensorF2, max_cap: usize, b: &Budget) -> Option<(u16, Step
     Some((best.0 as u16, best.1))
 }
 
-/// Try to close Mode A (`BoundedDual`) given current `(rel_actions, reps)`.
-fn try_close_mode_a(
+fn prove_mode_b_from_metas(
+    t: &TensorF2,
+    r: usize,
+    axis: usize,
+    actions: &[Action],
+    phi: &BlockMap,
+    rep_metas: &[RepMeta],
+    node_limit: usize,
+) -> Option<Conclusion> {
+    if rep_metas.is_empty() || rep_metas.len() > MAX_REPS {
+        return None;
+    }
+    let ot = oriented(t, axis);
+    let (p, q) = (phi.p as usize, phi.q as usize);
+    let f = block_flat_rank(&ot, p, q, &phi.phi).ok()?;
+    if f <= r {
+        return None;
+    }
+    let deficit = f - r;
+    let n = t.dims[axis];
+    let v_len = 1usize << n;
+    let exc = block_exc_vec(n, p, q, &phi.phi);
+    let h_verts: Vec<usize> = (1..v_len).filter(|&x| exc[x] > 0).collect();
+    let mut in_h = vec![false; v_len];
+    for &x in &h_verts {
+        in_h[x] = true;
+    }
+    let subspaces = verify_subspace_closure(t, axis, actions, rep_metas).ok()?;
+    let mut u_cap = vec![r as u16; v_len];
+    u_cap[0] = 0;
+    let mut in_unit = vec![false; v_len];
+    let mut adj_sets: Vec<HashSet<usize>> = vec![HashSet::new(); v_len];
+    for (basis, l_s) in &subspaces {
+        let cap_u = r.saturating_sub(*l_s) as u16;
+        let sp = span_nonzero(basis);
+        for &x in &sp {
+            u_cap[x] = u_cap[x].min(cap_u);
+            if cap_u <= 1 {
+                in_unit[x] = true;
+            }
+        }
+        if cap_u <= 1 {
+            let h_sp: Vec<usize> = sp.into_iter().filter(|&x| in_h[x]).collect();
+            for i in 0..h_sp.len() {
+                for j in (i + 1)..h_sp.len() {
+                    adj_sets[h_sp[i]].insert(h_sp[j]);
+                    adj_sets[h_sp[j]].insert(h_sp[i]);
+                }
+            }
+        }
+    }
+    let adj: Vec<Vec<usize>> = adj_sets
+        .iter()
+        .map(|s| {
+            let mut v: Vec<usize> = s.iter().copied().collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+    let mut lo = vec![0u16; v_len];
+    let mut hi = u_cap;
+    let mut nodes_left = node_limit;
+    let nodes = prove_high_cost_tree(
+        &h_verts,
+        &exc,
+        &in_unit,
+        &adj,
+        &mut lo,
+        &mut hi,
+        deficit,
+        &mut nodes_left,
+        0,
+    )?;
+    Some(Conclusion::HighCostTree {
+        phi: phi.clone(),
+        nodes,
+    })
+}
+
+/// Check whether `phi` could still close if all provided non-feasible candidate reps refuted.
+pub(crate) fn can_close_mode_b_optimistic(
+    t: &TensorF2,
+    r: usize,
+    axis: usize,
+    actions: &[Action],
+    phi: &BlockMap,
+    candidate_metas: &[RepMeta],
+) -> bool {
+    prove_mode_b_from_metas(t, r, axis, actions, phi, candidate_metas, 1024).is_some()
+}
+
+/// Try closing a Frontier DAG `SubspaceSplitState` from its currently refuted `RepMeta`s.
+/// Returns `(selected_indices_in_order, conclusion_bytes)` after zero-trust `verify_meta`.
+pub(crate) fn try_close_split_meta(
+    t: &TensorF2,
+    r: usize,
+    axis: usize,
+    actions: &[Action],
+    phi: Option<&BlockMap>,
+    refuted_metas: &[RepMeta],
+    b: &Budget,
+) -> Option<(Vec<usize>, Vec<u8>)> {
+    if refuted_metas.is_empty() || refuted_metas.len() > MAX_REPS || b.expired() {
+        return None;
+    }
+    let n = t.dims[axis];
+    // Deduplicate by `(rep_axis, basis)` keeping the highest proven `cap` (tightest lower bound).
+    let mut chosen: Vec<usize> = Vec::with_capacity(refuted_metas.len());
+    let mut by_key: std::collections::HashMap<(u8, &[u32]), usize> =
+        std::collections::HashMap::new();
+    for (idx, meta) in refuted_metas.iter().enumerate() {
+        if t.dims[meta.rep_axis as usize] != n || usize::from(meta.cap) >= r {
+            continue;
+        }
+        let key = (meta.rep_axis, meta.basis.as_slice());
+        if let Some(&pos) = by_key.get(&key) {
+            if meta.cap > refuted_metas[chosen[pos]].cap {
+                chosen[pos] = idx;
+            }
+        } else {
+            by_key.insert(key, chosen.len());
+            chosen.push(idx);
+        }
+    }
+    if chosen.is_empty() {
+        return None;
+    }
+    let selected: Vec<RepMeta> = chosen.iter().map(|&i| refuted_metas[i].clone()).collect();
+    let conclusion = match phi {
+        Some(block_map) => {
+            prove_mode_b_from_metas(t, r, axis, actions, block_map, &selected, MAX_TREE_SEARCH_NODES)?
+        }
+        None => try_close_mode_a_conclusion(t, axis, r, actions, &selected, b)?,
+    };
+    let cb = pack_conclusion(&conclusion).ok()?;
+    if meta_bytes_len(actions, &selected, cb.len())
+        > sudriter_cert::subspace_conflict::MAX_BYTES
+    {
+        return None;
+    }
+    verify_meta(t, axis, r, actions, &selected, &cb).ok()?;
+    Some((chosen, cb))
+}
+
+fn try_close_mode_a_conclusion(
     t: &TensorF2,
     axis: usize,
     r: usize,
     rel_actions: &[Action],
-    reps: &[Rep],
+    rep_metas: &[RepMeta],
     b: &Budget,
-) -> Option<Step> {
+) -> Option<Conclusion> {
     let n = t.dims[axis];
-    let rep_metas: Vec<RepMeta> = reps.iter().map(|rep| rep.meta.clone()).collect();
-    let subspaces = verify_subspace_closure(t, axis, rel_actions, &rep_metas).ok()?;
+    let subspaces = verify_subspace_closure(t, axis, rel_actions, rep_metas).ok()?;
     let v_len = 1usize << n;
     let mut u = vec![r as u16; v_len];
     u[0] = 0;
@@ -375,18 +518,8 @@ fn try_close_mode_a(
                     subspace_idx: s_idx as u16,
                 }],
             });
-            if meta_bytes(rel_actions, &rep_metas, &conclusion).is_ok() {
-                let step = Step::SubspaceConflict(
-                    axis as u8,
-                    Box::new(Witness {
-                        actions: rel_actions.to_vec(),
-                        reps: reps.to_vec(),
-                        conclusion,
-                    }),
-                );
-                if sudriter_cert::verify(t, r, &step).is_ok() {
-                    return Some(step);
-                }
+            if meta_bytes(rel_actions, rep_metas, &conclusion).is_ok() {
+                return Some(conclusion);
             }
         }
     }
@@ -422,21 +555,34 @@ fn try_close_mode_a(
     }
     if let Some(dual) = solve_bounded_dual_lp(&candidates, &u, r, &|| b.expired()) {
         let conclusion = Conclusion::BoundedDual(dual);
-        if meta_bytes(rel_actions, &rep_metas, &conclusion).is_ok() {
-            let step = Step::SubspaceConflict(
-                axis as u8,
-                Box::new(Witness {
-                    actions: rel_actions.to_vec(),
-                    reps: reps.to_vec(),
-                    conclusion,
-                }),
-            );
-            if sudriter_cert::verify(t, r, &step).is_ok() {
-                return Some(step);
-            }
+        if meta_bytes(rel_actions, rep_metas, &conclusion).is_ok() {
+            return Some(conclusion);
         }
     }
     None
+}
+
+/// Try to close Mode A (`BoundedDual`) given current `(rel_actions, reps)`.
+fn try_close_mode_a(
+    t: &TensorF2,
+    axis: usize,
+    r: usize,
+    rel_actions: &[Action],
+    reps: &[Rep],
+    b: &Budget,
+) -> Option<Step> {
+    let rep_metas: Vec<RepMeta> = reps.iter().map(|rep| rep.meta.clone()).collect();
+    let conclusion = try_close_mode_a_conclusion(t, axis, r, rel_actions, &rep_metas, b)?;
+    let step = Step::SubspaceConflict(
+        axis as u8,
+        Box::new(Witness {
+            actions: rel_actions.to_vec(),
+            reps: reps.to_vec(),
+            conclusion,
+        }),
+    );
+    sudriter_cert::verify(t, r, &step).ok()?;
+    Some(step)
 }
 
 fn try_orbit_transport(q: &TensorF2, cap: usize, b: &Budget) -> Option<Step> {
@@ -874,7 +1020,7 @@ fn search_mode_a(t: &TensorF2, r: usize, depth: usize, b: &Budget) -> Option<Ste
     None
 }
 
-fn block_exc_vec(n: usize, p: usize, q: usize, phi: &[u32]) -> Vec<u16> {
+pub(crate) fn block_exc_vec(n: usize, p: usize, q: usize, phi: &[u32]) -> Vec<u16> {
     let v_len = 1usize << n;
     let mut exc = vec![0u16; v_len];
     let mut rows = [0u32; MAX_BLOCK_DIM];
@@ -891,7 +1037,7 @@ fn block_exc_vec(n: usize, p: usize, q: usize, phi: &[u32]) -> Vec<u16> {
     exc
 }
 
-fn candidate_block_maps(ot: &TensorF2, r: usize) -> Vec<(usize, BlockMap, Vec<u16>)> {
+pub(crate) fn candidate_block_maps(ot: &TensorF2, r: usize) -> Vec<(usize, BlockMap, Vec<u16>)> {
     let [n, b, c] = ot.dims;
     let mut maps: Vec<(usize, BlockMap, Vec<u16>)> = Vec::new();
     let mut seen: HashSet<(usize, Vec<u16>)> = HashSet::new();

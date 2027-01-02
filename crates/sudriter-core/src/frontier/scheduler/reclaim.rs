@@ -82,13 +82,21 @@ impl Scheduler<'_> {
     }
 
     pub(super) fn obsolete(node: &Node) -> usize {
+        let branches = node.branch_edges().len();
         match &node.phase {
-            Phase::Refuted(Recipe::Cover(a, _)) => node
-                .edges
-                .len()
-                .saturating_sub(1usize << (node.tensor.dims[*a] - 1)),
-            Phase::Refuted(Recipe::OrbitCover(d)) => node.edges.len().saturating_sub(d.reps.len()),
-            Phase::Refuted(_) | Phase::Witness(..) => node.edges.len(),
+            Phase::Refuted(Recipe::Cover(a, _)) => {
+                node.edges
+                    .len()
+                    .saturating_sub(1usize << (node.tensor.dims[*a] - 1))
+                    + branches
+            }
+            Phase::Refuted(Recipe::OrbitCover(d)) => {
+                node.edges.len().saturating_sub(d.reps.len()) + branches
+            }
+            Phase::Refuted(Recipe::Split(r)) => {
+                node.edges.len() + branches.saturating_sub(r.reps.len())
+            }
+            Phase::Refuted(_) | Phase::Witness(..) => node.edges.len() + branches,
             _ => 0,
         }
     }
@@ -161,6 +169,15 @@ impl Scheduler<'_> {
                 edge.to = id;
                 *p != DEAD && !self.graph.nodes[*p].closed()
             });
+            if let Some(bp) = link.branch_parents.as_mut() {
+                bp.retain_mut(|(p, _)| {
+                    *p = map[*p];
+                    *p != DEAD && !self.graph.nodes[*p].closed()
+                });
+                if bp.is_empty() {
+                    link.branch_parents = None;
+                }
+            }
             if let Some(p) = link.task.as_mut().and_then(|task| task.queued.as_mut()) {
                 p.id = id;
                 self.ready.insert(*p);
@@ -255,13 +272,30 @@ impl Scheduler<'_> {
             match &n.phase {
                 Phase::Refuted(Recipe::Cover(a, h)) => {
                     let (a, h) = (*a, *h);
-                    n.edges.retain(|e| e.axis == a && parity(e.x, h) == 1)
+                    n.edges.retain(|e| e.axis == a && parity(e.x, h) == 1);
+                    n.branches = None;
                 }
                 Phase::Refuted(Recipe::OrbitCover(d)) => {
                     let reps = &d.reps;
                     n.edges.retain(|e| reps.contains(&(e.axis as u8, e.x)));
+                    n.branches = None;
                 }
-                Phase::Refuted(_) | Phase::Witness(..) => n.edges.clear(),
+                Phase::Refuted(Recipe::Split(r)) => {
+                    let reps = &r.reps;
+                    n.edges.clear();
+                    if let Some(branches) = n.branches.as_mut() {
+                        branches.retain(|b| reps.contains(&b.key));
+                        if branches.is_empty() {
+                            n.branches = None;
+                        } else {
+                            branches.shrink_to_fit();
+                        }
+                    }
+                }
+                Phase::Refuted(_) | Phase::Witness(..) => {
+                    n.edges.clear();
+                    n.branches = None;
+                }
                 _ => unreachable!(),
             }
             n.edges.shrink_to_fit();
@@ -280,6 +314,9 @@ impl Scheduler<'_> {
             for e in &nodes[id].edges {
                 bytes += mark(nodes, map, e.to);
             }
+            for b in nodes[id].branch_edges() {
+                bytes += mark(nodes, map, b.to);
+            }
             bytes
         }
         let mut map = vec![DEAD; g.nodes.len()];
@@ -297,6 +334,7 @@ impl Scheduler<'_> {
                 && node.closed()
                 && node.bytes() <= cache_target - retained
                 && node.edges.iter().all(|e| map[e.to] != DEAD)
+                && node.branch_edges().iter().all(|b| map[b.to] != DEAD)
             {
                 map[id] = 0;
                 retained += node.bytes();
@@ -330,6 +368,11 @@ impl Scheduler<'_> {
             for e in &mut n.edges {
                 e.to = map[e.to];
             }
+            if let Some(branches) = n.branches.as_deref_mut() {
+                for b in branches {
+                    b.to = map[b.to];
+                }
+            }
             true
         });
 
@@ -357,7 +400,12 @@ impl Scheduler<'_> {
             m.closed += u64::from(n.closed());
             m.refuted += u64::from(n.refuted());
             let cuts = n.edges.iter().filter(|e| g.nodes[e.to].refuted()).count();
-            m.exclusions += cuts as u64;
+            let branch_cuts = n
+                .branch_edges()
+                .iter()
+                .filter(|b| g.nodes[b.to].refuted())
+                .count();
+            m.exclusions += (cuts + branch_cuts) as u64;
             m.bytes += (n.bytes() - cuts * Node::lift_reserve(n.cap.saturating_sub(1))) as u64;
         }
         m.open = next as u64 - m.closed;

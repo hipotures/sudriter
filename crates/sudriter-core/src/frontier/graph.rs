@@ -40,6 +40,116 @@ pub(super) fn orbit_charge(
     64 + sudriter_cert::orbit_transport::meta_bytes(actions, reps) + reps.len() * 8
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum BranchKey {
+    /// Quotient `axis` by `span(basis)` (canonical RREF, dim `k >= 1`), cap drop `delta >= 1`.
+    Subspace { axis: u8, basis: Vec<u32>, delta: u8 },
+}
+
+impl BranchKey {
+    pub(super) fn bytes(&self) -> usize {
+        match self {
+            Self::Subspace { basis, .. } => 24 + basis.len() * 4,
+        }
+    }
+
+    pub(super) fn rep_meta(&self, parent_cap: usize) -> Result<sudriter_cert::subspace_conflict::RepMeta> {
+        match self {
+            Self::Subspace { axis, basis, delta } => {
+                ensure!(*delta >= 1, "subspace branch delta must be >= 1");
+                let child_cap = parent_cap
+                    .checked_sub(*delta as usize)
+                    .context("subspace branch cap underflow")?;
+                Ok(sudriter_cert::subspace_conflict::RepMeta {
+                    rep_axis: *axis,
+                    basis: basis.clone(),
+                    cap: u16::try_from(child_cap).context("subspace branch cap exceeds u16")?,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct BranchEdge {
+    pub key: BranchKey,
+    pub to: Id,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct BlockMapWire {
+    pub p: u8,
+    pub q: u8,
+    pub phi: Vec<u32>,
+}
+
+impl BlockMapWire {
+    pub(super) fn from_cert(b: &sudriter_cert::subspace_conflict::BlockMap) -> Self {
+        Self {
+            p: b.p,
+            q: b.q,
+            phi: b.phi.clone(),
+        }
+    }
+
+    pub(super) fn to_cert(&self) -> sudriter_cert::subspace_conflict::BlockMap {
+        sudriter_cert::subspace_conflict::BlockMap {
+            p: self.p,
+            q: self.q,
+            phi: self.phi.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SubspaceSplitState {
+    pub axis: u8,
+    pub actions: Vec<sudriter_cert::orbit_transport::Action>,
+    /// `None` = Mode A (`BoundedDual`), `Some` = Mode B (`HighCostTree`).
+    pub phi: Option<BlockMapWire>,
+    pub candidates: Vec<BranchKey>,
+    pub next: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SubspaceConflictRecipe {
+    pub axis: u8,
+    pub actions: Vec<sudriter_cert::orbit_transport::Action>,
+    /// Exact ordered subset of refuted `BranchKey`s used in the witness.
+    pub reps: Vec<BranchKey>,
+    /// Serialized `subspace_conflict::Conclusion`.
+    #[serde(with = "certificate_bytes")]
+    pub conclusion_bytes: Vec<u8>,
+}
+
+impl SubspaceConflictRecipe {
+    pub(super) fn rep_metas(
+        &self,
+        parent_cap: usize,
+    ) -> Result<Vec<sudriter_cert::subspace_conflict::RepMeta>> {
+        self.reps.iter().map(|k| k.rep_meta(parent_cap)).collect()
+    }
+}
+
+fn actions_charge(actions: &[sudriter_cert::orbit_transport::Action]) -> usize {
+    actions
+        .iter()
+        .map(|a| 3 + a.rows.iter().map(|r| 1 + 4 * r.len()).sum::<usize>())
+        .sum()
+}
+
+pub(super) fn split_state_charge(d: &SubspaceSplitState) -> usize {
+    96 + actions_charge(&d.actions)
+        + d.phi.as_ref().map_or(0, |p| 16 + p.phi.len() * 4)
+        + d.candidates.iter().map(BranchKey::bytes).sum::<usize>()
+}
+
+pub(super) fn split_recipe_charge(r: &SubspaceConflictRecipe) -> usize {
+    96 + actions_charge(&r.actions)
+        + r.reps.iter().map(BranchKey::bytes).sum::<usize>()
+        + r.conclusion_bytes.len()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum Recipe {
     /// An independent SDT v2 certificate bound to the exact subproblem.
@@ -49,6 +159,7 @@ pub(super) enum Recipe {
     Decisions(compact::Decisions),
     Paged(compact::Reference),
     OrbitCover(Box<OrbitCoverData>),
+    Split(Box<SubspaceConflictRecipe>),
 }
 
 // Copy compressed SDT frames as byte slices. The legacy JSON reader
@@ -125,6 +236,11 @@ impl Cost {
                     visit(&rep.proof)?;
                 }
             }
+            Step::SubspaceConflict(_, w) => {
+                for rep in &w.reps {
+                    visit(&rep.proof)?;
+                }
+            }
             Step::Swap(_, child) | Step::Project(_, _, child) => visit(child)?,
             Step::Cover(_, _, xs) => {
                 for child in xs {
@@ -187,6 +303,7 @@ impl Recipe {
             Self::Local(z) => z.len(),
             Self::Decisions(d) => d.charge(),
             Self::OrbitCover(d) => orbit_charge(&d.actions, &d.reps),
+            Self::Split(r) => split_recipe_charge(r),
             Self::Cover(..) | Self::Paged(_) => 0,
         }
     }
@@ -263,6 +380,7 @@ pub(super) enum Phase {
     Refuted(Recipe),
     Witness(Vec<Term>, Origin),
     GenerateOrbit(Box<OrbitState>),
+    GenerateSplit(Box<SubspaceSplitState>),
 }
 /// Direction status is derived from the verified child, never stored as a
 /// separate exclusion bit. Sharing a child cannot change this distinction.
@@ -285,6 +403,8 @@ pub(super) struct Node {
     #[serde(skip)]
     pub blockers: Option<Box<[[u32; 32]; 3]>>,
     pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches: Option<Box<Vec<BranchEdge>>>,
     pub revision: u64,
     pub queued_at: Option<u64>,
 }
@@ -297,6 +417,7 @@ impl Node {
             summary: OnceLock::new(),
             blockers: None,
             edges: vec![],
+            branches: None,
             revision: 0,
             queued_at: None,
         }
@@ -335,6 +456,38 @@ impl Node {
             self.edges.insert(i, edge);
         }
     }
+    pub(super) fn branch_edges(&self) -> &[BranchEdge] {
+        self.branches.as_deref().map_or(&[], Vec::as_slice)
+    }
+    pub(super) fn branch(&self, key: &BranchKey) -> Option<&BranchEdge> {
+        let edges = self.branch_edges();
+        edges
+            .binary_search_by(|b| b.key.cmp(key))
+            .ok()
+            .map(|i| &edges[i])
+    }
+    pub(super) fn insert_branch(&mut self, edge: BranchEdge) {
+        let vec = self.branches.get_or_insert_with(|| Box::new(Vec::new()));
+        if vec.last().is_none_or(|b| b.key < edge.key) {
+            vec.push(edge);
+        } else {
+            let i = vec
+                .binary_search_by(|b| b.key.cmp(&edge.key))
+                .expect_err("duplicate branch edge");
+            vec.insert(i, edge);
+        }
+    }
+    pub(super) fn branch_edge_bytes(key: &BranchKey) -> usize {
+        BRANCH_EDGE_BYTES + key.bytes()
+    }
+    fn branch_bytes(&self) -> usize {
+        self.branches
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map_or(0, |v| {
+                24 + v.iter().map(|b| Self::branch_edge_bytes(&b.key)).sum::<usize>()
+            })
+    }
     fn base_charge(&self) -> usize {
         if self.closed() {
             CLOSED_BYTES
@@ -366,11 +519,13 @@ impl Node {
         let payload = match &self.phase {
             Phase::Refuted(p) => p.charge(),
             Phase::GenerateOrbit(d) => orbit_charge(&d.actions, &d.reps) + self.witness_reserve(),
+            Phase::GenerateSplit(d) => split_state_charge(d) + self.witness_reserve(),
             _ => self.witness_reserve(),
         };
         self.base_charge()
             + self.tensor.bits.len() * 4
             + self.edges.len() * Self::edge_bytes(self.cap.saturating_sub(1))
+            + self.branch_bytes()
             + payload
     }
 
@@ -406,6 +561,8 @@ pub(super) const CLOSED_BYTES: usize = 512;
 pub(super) const OPEN_BYTES: usize = 960;
 // Two slots each for Edge and its reverse link, plus allocator slack.
 pub(super) const EDGE_BYTES: usize = 160;
+// Pure refutation BranchEdge carries zero LiftJob reservation.
+pub(super) const BRANCH_EDGE_BYTES: usize = 96;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum LiftSlot {
@@ -655,6 +812,16 @@ impl Snapshot {
         })
     }
 
+    pub(super) fn uses_v7(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            n.branches.is_some()
+                || matches!(
+                    n.phase,
+                    Phase::GenerateSplit(_) | Phase::Refuted(Recipe::Split(_))
+                )
+        })
+    }
+
     pub(super) fn orbit_cover_refuted(&self, id: Id, reps: &[(u8, u32)]) -> bool {
         let node = &self.nodes[id];
         reps.iter().all(|&(ra, rx)| {
@@ -682,6 +849,10 @@ impl Snapshot {
                 },
                 Phase::Refuted(Recipe::OrbitCover(d)) => Summary {
                     cost: self.measure_orbit_cover(id, d, depth)?,
+                    projection: None,
+                },
+                Phase::Refuted(Recipe::Split(r)) => Summary {
+                    cost: self.measure_split(id, r, depth)?,
                     projection: None,
                 },
                 _ => anyhow::bail!("open premise"),
@@ -722,6 +893,42 @@ impl Snapshot {
             let n = &self.nodes[id];
             return self
                 .expand_orbit_cover(id, d)
+                .and_then(|p| sudriter_cert::encode(&n.tensor, n.cap, &p))
+                .is_ok();
+        }
+        true
+    }
+
+    fn measure_split(&self, id: Id, r: &SubspaceConflictRecipe, depth: usize) -> Result<Cost> {
+        let node = &self.nodes[id];
+        let rep_metas = r.rep_metas(node.cap)?;
+        let meta = sudriter_cert::subspace_conflict::meta_bytes_len(
+            &r.actions,
+            &rep_metas,
+            r.conclusion_bytes.len(),
+        );
+        ensure!(
+            meta <= sudriter_cert::subspace_conflict::MAX_BYTES,
+            "subspace split metadata limit"
+        );
+        let mut total = Cost::root(2 + varint(meta) + meta);
+        for key in &r.reps {
+            let b = node.branch(key).context("incomplete subspace split")?;
+            let prefix = geometry::branch_child(&node.tensor, key).1.prefix_cost();
+            let child = self.summary(b.to, depth + 1 + prefix.0)?.cost;
+            total.add(child, prefix)?;
+        }
+        Ok(total)
+    }
+
+    pub(super) fn split_fits(&self, id: Id, r: &SubspaceConflictRecipe) -> bool {
+        let Ok(cost) = self.measure_split(id, r, 0) else {
+            return false;
+        };
+        if cost.bytes + HEADER > sudriter_cert::MAX_BYTES * 99 / 100 {
+            let n = &self.nodes[id];
+            return self
+                .expand_split(id, r)
                 .and_then(|p| sudriter_cert::encode(&n.tensor, n.cap, &p))
                 .is_ok();
         }
@@ -786,8 +993,31 @@ impl Snapshot {
             }
             Phase::Refuted(Recipe::Cover(a, h)) => self.expand_cover(id, *a, *h),
             Phase::Refuted(Recipe::OrbitCover(d)) => self.expand_orbit_cover(id, d),
+            Phase::Refuted(Recipe::Split(r)) => self.expand_split(id, r),
             _ => anyhow::bail!("open premise"),
         }
+    }
+    fn expand_split(&self, id: Id, r: &SubspaceConflictRecipe) -> Result<Step> {
+        let node = &self.nodes[id];
+        let conclusion = sudriter_cert::subspace_conflict::unpack_conclusion(&r.conclusion_bytes)?;
+        let mut reps = Vec::with_capacity(r.reps.len());
+        for key in &r.reps {
+            let b = node.branch(key).context("incomplete subspace split")?;
+            let (_, transport) = geometry::branch_child(&node.tensor, key);
+            let meta = key.rep_meta(node.cap)?;
+            reps.push(sudriter_cert::subspace_conflict::Rep {
+                meta,
+                proof: transport.proof(self.expand(b.to)?),
+            });
+        }
+        Ok(Step::SubspaceConflict(
+            r.axis,
+            Box::new(sudriter_cert::subspace_conflict::Witness {
+                actions: r.actions.clone(),
+                reps,
+                conclusion,
+            }),
+        ))
     }
     fn expand_orbit_cover(&self, id: Id, d: &OrbitCoverData) -> Result<Step> {
         let node = &self.nodes[id];
@@ -919,8 +1149,44 @@ impl Snapshot {
                     }
                 }
             }
+            let mut prev_bkey: Option<&BranchKey> = None;
+            for b in node.branch_edges() {
+                let child = self.nodes.get(b.to).context("invalid branch child id")?;
+                ensure!(
+                    prev_bkey.is_none_or(|prev| prev < &b.key),
+                    "unsorted or duplicate branch edge"
+                );
+                prev_bkey = Some(&b.key);
+                match &b.key {
+                    BranchKey::Subspace { axis, basis, delta } => {
+                        let a = *axis as usize;
+                        ensure!(
+                            a < 3
+                                && (2..=sudriter_cert::subspace_conflict::MAX_AXIS_DIM)
+                                    .contains(&node.tensor.dims[a])
+                                && (1..node.tensor.dims[a]).contains(&basis.len())
+                                && basis.iter().all(|&v| valid(v, node.tensor.dims[a]))
+                                && rank(basis.iter().copied()) == basis.len()
+                                && sudriter_cert::subspace_conflict::rref_basis(
+                                    node.tensor.dims[a],
+                                    basis
+                                ) == *basis
+                                && *delta >= 1
+                                && node.cap.checked_sub(*delta as usize) == Some(child.cap),
+                            "invalid subspace branch edge"
+                        );
+                    }
+                }
+                incoming[b.to] = true;
+                if child.refuted() {
+                    exclusions += 1;
+                }
+            }
             match &node.phase {
-                Phase::Fresh => ensure!(node.edges.is_empty(), "unvisited node with edges"),
+                Phase::Fresh => ensure!(
+                    node.edges.is_empty() && node.branch_edges().is_empty(),
+                    "unvisited node with edges"
+                ),
                 Phase::Refuted(Recipe::Cover(a, h)) | Phase::Generate { axis: a, h, .. } => {
                     ensure!(
                         *a < 3
@@ -979,6 +1245,56 @@ impl Snapshot {
                             node.edge(ra as usize, rx).is_some(),
                             "missing generated orbit rep edge"
                         );
+                    }
+                }
+                Phase::GenerateSplit(d) => {
+                    let axis = d.axis as usize;
+                    ensure!(
+                        node.cap >= 2 && axis < 3 && d.next <= d.candidates.len(),
+                        "invalid split generator"
+                    );
+                    if let Some(ref phi) = d.phi {
+                        let (p, q) = (phi.p as usize, phi.q as usize);
+                        ensure!(
+                            (1..=sudriter_cert::pencil_dual::MAX_BLOCK_DIM).contains(&p)
+                                && (1..=sudriter_cert::pencil_dual::MAX_BLOCK_DIM).contains(&q)
+                                && phi.phi.len() == p * q,
+                            "invalid split block map"
+                        );
+                    }
+                    let mut seen_cands = HashSet::with_capacity(d.candidates.len());
+                    for key in &d.candidates {
+                        ensure!(seen_cands.insert(key), "duplicate split candidate");
+                        let meta = key.rep_meta(node.cap)?;
+                        let ra = meta.rep_axis as usize;
+                        ensure!(
+                            ra < 3
+                                && node.tensor.dims[ra] == node.tensor.dims[axis]
+                                && (1..node.tensor.dims[ra]).contains(&meta.basis.len())
+                                && meta.basis.iter().all(|&v| valid(v, node.tensor.dims[ra]))
+                                && rank(meta.basis.iter().copied()) == meta.basis.len()
+                                && sudriter_cert::subspace_conflict::rref_basis(
+                                    node.tensor.dims[ra],
+                                    &meta.basis
+                                ) == meta.basis,
+                            "invalid split candidate"
+                        );
+                    }
+                    for key in &d.candidates[..d.next] {
+                        ensure!(
+                            node.branch(key).is_some(),
+                            "missing generated split branch edge"
+                        );
+                    }
+                }
+                Phase::Refuted(Recipe::Split(r)) => {
+                    ensure!(
+                        node.cap >= 2 && (r.axis as usize) < 3 && !r.reps.is_empty(),
+                        "invalid split recipe"
+                    );
+                    for key in &r.reps {
+                        let b = node.branch(key).context("missing split rep branch edge")?;
+                        ensure!(self.nodes[b.to].refuted(), "unproved split rep branch edge");
                     }
                 }
                 _ => (),
@@ -1059,6 +1375,12 @@ impl Snapshot {
                     "quotient mismatch"
                 );
             }
+            for b in node.branch_edges() {
+                ensure!(
+                    geometry::branch_child(&node.tensor, &b.key).0 == self.nodes[b.to].tensor,
+                    "subspace quotient mismatch"
+                );
+            }
             match &node.phase {
                 Phase::Witness(w, _) => ensure!(
                     w.len() <= node.cap && node.tensor.verified(w),
@@ -1090,6 +1412,22 @@ impl Snapshot {
                         d.h,
                         &d.actions,
                         &d.reps,
+                    )?;
+                }
+                Phase::GenerateSplit(d) => {
+                    for action in &d.actions {
+                        sudriter_cert::orbit_transport::check_action(&node.tensor, action)?;
+                    }
+                }
+                Phase::Refuted(Recipe::Split(r)) => {
+                    let rep_metas = r.rep_metas(node.cap)?;
+                    sudriter_cert::subspace_conflict::verify_meta(
+                        &node.tensor,
+                        r.axis as usize,
+                        node.cap,
+                        &r.actions,
+                        &rep_metas,
+                        &r.conclusion_bytes,
                     )?;
                 }
                 _ => (),

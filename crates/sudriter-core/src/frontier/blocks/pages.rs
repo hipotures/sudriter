@@ -308,6 +308,7 @@ impl Batch {
             size: packed.len(),
             raw: raw.len(),
             hash: digest(Kind::Proof, &raw),
+            format: 0,
             rebase: Vec::new(),
             leaves: Vec::new(),
         };

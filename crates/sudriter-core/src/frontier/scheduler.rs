@@ -142,6 +142,8 @@ fn slice_model(t: &TensorF2, cap: usize, b: &Budget) -> Option<Vec<Term>> {
 mod orbit_tests;
 #[cfg(test)]
 mod overflow_tests;
+#[cfg(test)]
+mod split_tests;
 
 // When the graph cannot admit a child, try to construct a parent model
 // without retaining that child. No negative decision is possible here.
@@ -181,6 +183,7 @@ fn projected_model(
 struct Links {
     packing_done: bool,
     parents: Vec<(Id, Edge)>,
+    branch_parents: Option<Box<Vec<(Id, BranchKey)>>>,
     live: usize,
     // Both hints are derived from the graph and rebuilt on resume.
     cuts: usize,
@@ -191,6 +194,14 @@ struct Links {
     restored_closed: bool,
     inherited_prefix: bool,
     task: Option<Box<Scheduling>>,
+}
+
+impl Links {
+    fn push_branch_parent(&mut self, parent: Id, key: BranchKey) {
+        self.branch_parents
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push((parent, key));
+    }
 }
 
 // Settled nodes dominate large frontiers. Only scheduled nodes need a
@@ -436,6 +447,8 @@ enum Work {
         fresh: bool,
         excluded: [Vec<u32>; 3],
         feasible: [Vec<u32>; 3],
+        blocked_branches: Vec<BranchKey>,
+        refuted_branches: Vec<BranchKey>,
         bans: Vec<(Edge, Summary)>,
     },
     Pressure {
@@ -472,6 +485,7 @@ enum Update {
         u64,
         RuleOutcome<Refutation>,
         Option<geometry::CoverChoice>,
+        Option<SubspaceSplitState>,
         bool,
         Vec<Proposal>,
     ),
@@ -521,6 +535,8 @@ impl Work {
                 fresh,
                 excluded,
                 feasible,
+                blocked_branches,
+                refuted_branches,
                 bans,
             } => {
                 let result = if fresh {
@@ -548,10 +564,37 @@ impl Work {
                 } else {
                     None
                 };
+                let want_split = matches!(result, RuleOutcome::Open)
+                    && s.cap() >= 2
+                    && (cover.is_none()
+                        || (depth <= 2
+                            && match &cover {
+                                Some(geometry::CoverChoice::Plain(a, _)) => {
+                                    s.tensor().dims[*a] >= 8
+                                }
+                                Some(geometry::CoverChoice::Orbit(plan)) => {
+                                    plan.reps.len() > 8 && s.tensor().dims[plan.axis] >= 8
+                                }
+                                None => true,
+                            }));
+                let split = if want_split {
+                    geometry::choose_subspace_split(
+                        s.tensor(),
+                        s.cap(),
+                        depth,
+                        cover.is_none(),
+                        &feasible,
+                        &blocked_branches,
+                        &refuted_branches,
+                        &b,
+                    )
+                } else {
+                    None
+                };
                 // Canonicalize a small prefix in worker-local storage. Only
                 // the coordinator can admit it, after checking the revision.
                 let mut proposals = Vec::new();
-                if fresh {
+                if fresh && split.is_none() {
                     match &cover {
                         Some(geometry::CoverChoice::Plain(axis, h)) => {
                             let mut next = 1;
@@ -590,7 +633,7 @@ impl Work {
                         None => (),
                     }
                 }
-                Update::Local(revision, result, cover, b.expired(), proposals)
+                Update::Local(revision, result, cover, split, b.expired(), proposals)
             }
             Self::Pressure { leaf } => {
                 let result = if let Some(w) = slice_model(s.tensor(), s.cap(), &b) {
@@ -765,6 +808,14 @@ impl<'a> Scheduler<'a> {
                     }
                 }
             }
+            for b in node.branch_edges() {
+                if !node.closed() && !s.graph.nodes[b.to].refuted() {
+                    s.links[b.to].push_branch_parent(parent, b.key.clone());
+                }
+                if s.graph.nodes[b.to].refuted() {
+                    s.links[parent].cuts += 1;
+                }
+            }
         }
         s.graph.release_refuted_slots = true;
         s.update_order();
@@ -810,6 +861,9 @@ impl<'a> Scheduler<'a> {
         for i in 0..self.graph.nodes[id].edges.len() {
             self.attach(self.graph.nodes[id].edges[i].to);
         }
+        for i in 0..self.graph.nodes[id].branch_edges().len() {
+            self.attach(self.graph.nodes[id].branch_edges()[i].to);
+        }
     }
     fn cancel(&mut self, id: Id) {
         if let Some(cancel) = self.links[id].task.as_mut().and_then(|t| t.cancel.take()) {
@@ -818,6 +872,14 @@ impl<'a> Scheduler<'a> {
         self.remove(id);
         for i in 0..self.graph.nodes[id].edges.len() {
             let child = self.graph.nodes[id].edges[i].to;
+            self.links[child].live -= 1;
+            if self.links[child].live == 0 && !self.graph.nodes[child].closed() {
+                self.graph.metrics.live_open -= 1;
+                self.cancel(child);
+            }
+        }
+        for i in 0..self.graph.nodes[id].branch_edges().len() {
+            let child = self.graph.nodes[id].branch_edges()[i].to;
             self.links[child].live -= 1;
             if self.links[child].live == 0 && !self.graph.nodes[child].closed() {
                 self.graph.metrics.live_open -= 1;
@@ -844,7 +906,12 @@ impl<'a> Scheduler<'a> {
     fn queue_gap(root: &Node, node: &Node) -> usize {
         let dims = node.tensor.dims;
         let gap = node.cap.saturating_sub(dims.into_iter().max().unwrap());
-        if gap <= 5 || !matches!(node.phase, Phase::Generate { .. } | Phase::GenerateOrbit(_)) {
+        if gap <= 5
+            || !matches!(
+                node.phase,
+                Phase::Generate { .. } | Phase::GenerateOrbit(_) | Phase::GenerateSplit(_)
+            )
+        {
             return gap;
         }
         let depth = root.cap.saturating_sub(node.cap);
@@ -883,7 +950,9 @@ impl<'a> Scheduler<'a> {
             tier,
             remaining_cap: if self.depth_first { node.cap } else { 0 },
             gap: Self::queue_gap(&self.graph.nodes[0], node),
-            density: Reverse(1024 * cuts / node.edges.len().max(1)),
+            density: Reverse(
+                1024 * cuts / (node.edges.len() + node.branch_edges().len()).max(1),
+            ),
             // If quotienting lowered the flattening too, the gap did not
             // change. Run the smaller child before the parent generates
             // hundreds more siblings which a witness may then cancel.
@@ -1026,6 +1095,191 @@ impl<'a> Scheduler<'a> {
         Some(e)
     }
 
+    pub(super) fn connect_branch(&mut self, parent: Id, key_in: BranchKey) -> Option<Id> {
+        if let Some(existing) = self.graph.nodes[parent].branch(&key_in) {
+            return Some(existing.to);
+        }
+        let delta = match &key_in {
+            BranchKey::Subspace { delta, .. } => usize::from(*delta),
+        };
+        let node = &self.graph.nodes[parent];
+        let cap = node.cap.checked_sub(delta)?;
+        let (tensor, _) = geometry::branch_child(&node.tensor, &key_in);
+        let hash = key(&tensor, cap);
+        let old_parent_bytes = node.bytes();
+        let header = if node.branch_edges().is_empty() { 24 } else { 0 };
+        let edge_bytes = header + Node::branch_edge_bytes(&key_in);
+        let found = self.index[hash as usize % SHARDS]
+            .get(&hash)
+            .and_then(|bucket| {
+                bucket.ids().iter().find(|&&id| {
+                    self.graph.nodes[id].cap == cap && self.graph.nodes[id].tensor == tensor
+                })
+            })
+            .copied();
+        let reserve = self.proof_reserve();
+        let to = if let Some(id) = found {
+            let needed = edge_bytes + reserve;
+            if !self.room(needed) {
+                self.postpone(parent, needed);
+                return None;
+            }
+            self.graph.metrics.cache_hits += 1;
+            id
+        } else {
+            let child = Node::new(tensor, cap);
+            let charge = child.bytes() + edge_bytes;
+            if !self.room(charge + reserve) {
+                self.postpone(parent, charge + reserve);
+                return None;
+            }
+            let id = self.graph.nodes.len();
+            self.index[hash as usize % SHARDS]
+                .entry(hash)
+                .and_modify(|b| b.push(id))
+                .or_insert(Bucket::One(id));
+            self.graph.metrics.open += 1;
+            self.graph.metrics.bytes += child.bytes() as u64;
+            self.graph.metrics.max_depth = self
+                .graph
+                .metrics
+                .max_depth
+                .max((self.graph.nodes[0].cap - cap) as u64);
+            self.graph.nodes.push(child);
+            self.links.push(Links::default());
+            id
+        };
+        self.graph.nodes[parent].insert_branch(BranchEdge {
+            key: key_in.clone(),
+            to,
+        });
+        let new_parent_bytes = self.graph.nodes[parent].bytes();
+        debug_assert_eq!(new_parent_bytes - old_parent_bytes, edge_bytes);
+        self.graph.metrics.bytes += (new_parent_bytes - old_parent_bytes) as u64;
+        if !self.graph.nodes[to].refuted() {
+            self.links[to].push_branch_parent(parent, key_in.clone());
+        }
+        self.attach(to);
+        if self.graph.nodes[to].closed() {
+            self.propagate_branch(parent, key_in, to);
+        }
+        Some(to)
+    }
+
+    fn discard_open_branches(&mut self, parent: Id, stale: impl Fn(&BranchEdge) -> bool) {
+        self.graph.metrics.invalidated_covers += 1;
+        self.graph.nodes[parent].revision = self.graph.nodes[parent].revision.wrapping_add(1);
+        let old_bytes = self.graph.nodes[parent].bytes();
+        let mut dropped = 0usize;
+        if let Some(mut branches) = self.graph.nodes[parent].branches.take() {
+            branches.retain(|b| {
+                if !stale(b) || self.graph.nodes[b.to].closed() {
+                    return true;
+                }
+                if let Some(bp) = self.links[b.to].branch_parents.as_mut() {
+                    bp.retain(|(p, k)| *p != parent || k != &b.key);
+                    if bp.is_empty() {
+                        self.links[b.to].branch_parents = None;
+                    }
+                }
+                if self.links[parent].live > 0 {
+                    self.links[b.to].live -= 1;
+                    if self.links[b.to].live == 0 {
+                        self.graph.metrics.live_open -= 1;
+                        self.cancel(b.to);
+                    }
+                }
+                dropped += 1;
+                false
+            });
+            if !branches.is_empty() {
+                self.graph.nodes[parent].branches = Some(branches);
+            }
+        }
+        self.graph.nodes[parent].phase = Phase::Revisit;
+        let new_bytes = self.graph.nodes[parent].bytes();
+        if new_bytes > old_bytes {
+            self.graph.metrics.bytes += (new_bytes - old_bytes) as u64;
+        } else if old_bytes > new_bytes {
+            self.release(old_bytes - new_bytes);
+        }
+        if dropped != 0 {
+            self.obsolete_edges += dropped;
+        }
+    }
+
+    fn propagate_branch(&mut self, parent: Id, key_in: BranchKey, to: Id) {
+        let child_refuted = self.graph.nodes[to].refuted();
+        if child_refuted {
+            self.graph.metrics.cumulative_exclusions += 1;
+            self.links[parent].cuts += 1;
+            self.graph.metrics.exclusions += 1;
+            if self.graph.nodes[parent].closed() {
+                return;
+            }
+            if matches!(self.graph.nodes[parent].phase, Phase::GenerateSplit(_)) {
+                self.schedule(parent);
+                return;
+            }
+            self.graph.nodes[parent].revision = self.graph.nodes[parent].revision.wrapping_add(1);
+            self.set_phase(parent, Phase::Revisit);
+            self.schedule(parent);
+            return;
+        }
+        if self.graph.nodes[parent].closed() {
+            return;
+        }
+        if matches!(self.graph.nodes[to].phase, Phase::Witness(..)) {
+            let invalidate = match &self.graph.nodes[parent].phase {
+                Phase::GenerateSplit(d) if d.candidates.contains(&key_in) => {
+                    let keep = if let Some(ref phi) = d.phi {
+                        let node = &self.graph.nodes[parent];
+                        let remaining: Vec<_> = d
+                            .candidates
+                            .iter()
+                            .filter(|k| {
+                                *k != &key_in
+                                    && node
+                                        .branch(k)
+                                        .is_none_or(|b| !matches!(self.graph.nodes[b.to].phase, Phase::Witness(..)))
+                            })
+                            .filter_map(|k| k.rep_meta(node.cap).ok())
+                            .collect();
+                        rules::subspace_conflict::can_close_mode_b_optimistic(
+                            &node.tensor,
+                            node.cap,
+                            d.axis as usize,
+                            &d.actions,
+                            &phi.to_cert(),
+                            &remaining,
+                        )
+                    } else {
+                        false
+                    };
+                    if !keep {
+                        Some(d.candidates.clone())
+                    } else {
+                        None
+                    }
+                }
+                Phase::GenerateSplit(_) => None,
+                _ => {
+                    self.graph.nodes[parent].revision =
+                        self.graph.nodes[parent].revision.wrapping_add(1);
+                    self.set_phase(parent, Phase::Revisit);
+                    self.schedule(parent);
+                    None
+                }
+            };
+            if let Some(cands) = invalidate {
+                self.discard_open_branches(parent, |b| cands.contains(&b.key));
+                self.schedule(parent);
+            } else if matches!(self.graph.nodes[parent].phase, Phase::GenerateSplit(_)) {
+                self.schedule(parent);
+            }
+        }
+    }
+
     fn enqueue_lift(
         &mut self,
         parent: Id,
@@ -1144,9 +1398,15 @@ impl<'a> Scheduler<'a> {
             let (parent, e) = self.links[id].parents[i];
             self.propagate(parent, e);
         }
+        if let Some(bp) = self.links[id].branch_parents.clone() {
+            for (parent, key_in) in *bp {
+                self.propagate_branch(parent, key_in, id);
+            }
+        }
         if self.graph.nodes[id].refuted() {
             // A refutation can never issue alternate models.
             self.links[id].parents = Vec::new();
+            self.links[id].branch_parents = None;
         }
     }
 
@@ -1289,6 +1549,146 @@ impl<'a> Scheduler<'a> {
                 self.graph.metrics.proof_limits += 1;
             }
             self.set_phase(id, Phase::Waiting);
+        }
+    }
+
+    pub(super) fn try_close_split(&mut self, id: Id) -> bool {
+        let (axis, actions, phi, candidates) = {
+            let Phase::GenerateSplit(ref d) = self.graph.nodes[id].phase else {
+                return false;
+            };
+            (
+                d.axis,
+                d.actions.clone(),
+                d.phi.as_ref().map(BlockMapWire::to_cert),
+                d.candidates.clone(),
+            )
+        };
+        let node = &self.graph.nodes[id];
+        let mut refuted_keys: Vec<BranchKey> = Vec::new();
+        let mut refuted_metas = Vec::new();
+        for key_in in &candidates {
+            if let Some(b) = node.branch(key_in)
+                && self.graph.nodes[b.to].refuted()
+                && let Ok(meta) = key_in.rep_meta(node.cap)
+            {
+                refuted_keys.push(key_in.clone());
+                refuted_metas.push(meta);
+            }
+        }
+        if refuted_metas.is_empty() {
+            return false;
+        }
+        let close_b = Budget::new(100_000, Duration::from_millis(100));
+        let Some((chosen, conclusion_bytes)) = rules::subspace_conflict::try_close_split_meta(
+            &node.tensor,
+            node.cap,
+            axis as usize,
+            &actions,
+            phi.as_ref(),
+            &refuted_metas,
+            &close_b,
+        ) else {
+            return false;
+        };
+        let reps: Vec<BranchKey> = chosen.into_iter().map(|i| refuted_keys[i].clone()).collect();
+        let recipe = SubspaceConflictRecipe {
+            axis,
+            actions,
+            reps,
+            conclusion_bytes,
+        };
+        if self.graph.split_fits(id, &recipe) {
+            self.settle(id, Phase::Refuted(Recipe::Split(Box::new(recipe))));
+            true
+        } else {
+            self.graph.metrics.proof_limits += 1;
+            false
+        }
+    }
+
+    fn generate_split(&mut self, id: Id, exchange: &dyn Exchange) {
+        if self.try_close_split(id) {
+            return;
+        }
+        let mut next_key = None;
+        let mut finished = false;
+        {
+            let node = &self.graph.nodes[id];
+            let Phase::GenerateSplit(ref data) = node.phase else {
+                return;
+            };
+            let mut next = data.next;
+            for _ in 0..64 {
+                let Some(key_in) = data.candidates.get(next) else {
+                    finished = true;
+                    break;
+                };
+                if node.branch(key_in).is_some() {
+                    next += 1;
+                    continue;
+                }
+                next_key = Some((key_in.clone(), next));
+                break;
+            }
+            if next_key.is_none() && !finished {
+                if let Phase::GenerateSplit(ref mut data) = self.graph.nodes[id].phase {
+                    data.next = next;
+                }
+                self.schedule(id);
+                return;
+            }
+        }
+        if let Some((key_in, next)) = next_key {
+            if let Phase::GenerateSplit(ref mut data) = self.graph.nodes[id].phase {
+                data.next = next;
+            }
+            let Some(to) = self.connect_branch(id, key_in) else {
+                return;
+            };
+            self.inspect_branch_child(to, exchange);
+            if let Phase::GenerateSplit(ref mut data) = self.graph.nodes[id].phase {
+                data.next = next + 1;
+            }
+            if matches!(self.graph.nodes[id].phase, Phase::GenerateSplit(_)) {
+                self.schedule(id);
+            }
+            return;
+        }
+        if finished {
+            if self.try_close_split(id) {
+                return;
+            }
+            let any_open = {
+                let node = &self.graph.nodes[id];
+                let Phase::GenerateSplit(ref data) = node.phase else {
+                    return;
+                };
+                data.candidates.iter().any(|k| {
+                    node.branch(k)
+                        .is_some_and(|b| !self.graph.nodes[b.to].closed())
+                })
+            };
+            if !any_open {
+                self.set_phase(id, Phase::Waiting);
+            }
+        }
+    }
+
+    fn inspect_branch_child(&mut self, to: Id, exchange: &dyn Exchange) {
+        let child = &self.graph.nodes[to];
+        if matches!(child.phase, Phase::Fresh)
+            && !self.links[to].running
+            && child.cap >= child.tensor.bits.len()
+        {
+            let terms = child.tensor.terms();
+            if child.tensor.verified(&terms) {
+                self.settle(to, Phase::Witness(terms, Origin::Local));
+            }
+        } else if !child.closed()
+            && (self.graph.metrics.expanded < 16 || self.graph.metrics.expanded.is_multiple_of(16))
+        {
+            self.send(to, exchange)
         }
     }
 
@@ -1487,10 +1887,28 @@ impl<'a> Scheduler<'a> {
             self.generate_orbit(id, exchange);
             return Ok(None);
         }
+        if matches!(node.phase, Phase::GenerateSplit(_)) {
+            self.generate_split(id, exchange);
+            return Ok(None);
+        }
         debug_assert!(!node.closed());
         let fresh = matches!(node.phase, Phase::Fresh);
         let depth = self.graph.nodes[0].cap.saturating_sub(node.cap);
         let (excluded, feasible) = self.graph.masks(id);
+        let (blocked_branches, refuted_branches) = if let Some(branches) = &node.branches {
+            let mut blocked = Vec::new();
+            let mut refuted = Vec::new();
+            for b in branches.iter() {
+                match self.graph.nodes[b.to].direction() {
+                    Direction::Feasible => blocked.push(b.key.clone()),
+                    Direction::Excluded => refuted.push(b.key.clone()),
+                    Direction::Open => (),
+                }
+            }
+            (blocked, refuted)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         if id == 0 && exchange.enabled() {
             exchange.exclude(excluded.clone())
         }
@@ -1526,6 +1944,8 @@ impl<'a> Scheduler<'a> {
                 fresh,
                 excluded,
                 feasible,
+                blocked_branches,
+                refuted_branches,
                 bans,
             },
         )))
@@ -1644,7 +2064,7 @@ impl<'a> Scheduler<'a> {
                     self.candidate(id, model, origin)?
                 }
             }
-            Update::Local(revision, outcome, cover, timed_out, proposals) => {
+            Update::Local(revision, outcome, cover, split, timed_out, proposals) => {
                 self.links[id].running = false;
                 if skip {
                     return Ok(());
@@ -1666,9 +2086,26 @@ impl<'a> Scheduler<'a> {
                                 return Ok(());
                             }
                             self.links[id].retry = false;
-                            if timed_out && cover.is_none() {
+                            if timed_out && cover.is_none() && split.is_none() {
                                 // Keep Fresh/Revisit for the next invocation.
                                 // A new child result can also wake this node.
+                                return Ok(());
+                            }
+                            if let Some(split_state) = split {
+                                let old_charge = match &self.graph.nodes[id].phase {
+                                    Phase::GenerateSplit(d) => split_state_charge(d),
+                                    Phase::GenerateOrbit(d) => orbit_charge(&d.actions, &d.reps),
+                                    _ => 0,
+                                };
+                                let new_charge = split_state_charge(&split_state);
+                                let delta = new_charge.saturating_sub(old_charge);
+                                if !self.room(delta) {
+                                    self.postpone(id, delta);
+                                    return Ok(());
+                                }
+                                self.links[id].task_mut().cursor = None;
+                                self.set_phase(id, Phase::GenerateSplit(Box::new(split_state)));
+                                self.schedule(id);
                                 return Ok(());
                             }
                             let cursor = self.links[id].cursor();
@@ -1798,6 +2235,7 @@ impl<'a> Scheduler<'a> {
                 actions: d.actions.clone(),
                 reps: d.reps.clone(),
             })),
+            Phase::GenerateSplit(_) => return Ok(()),
             _ => geometry::choose_cover_or_orbit(&root.tensor, root.cap, 0, &cuts, &models, b),
         };
         let Some(cover) = cover else {
@@ -3318,7 +3756,7 @@ mod tests {
             s.finish(
                 Completion {
                     id,
-                    update: Update::Local(0, RuleOutcome::Open, None, true, vec![]),
+                    update: Update::Local(0, RuleOutcome::Open, None, None, true, vec![]),
                     stats: Arc::default(),
                 },
                 &Offline,

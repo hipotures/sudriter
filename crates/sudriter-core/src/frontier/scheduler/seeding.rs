@@ -319,7 +319,7 @@ impl Scheduler<'_> {
                 // A legacy Waiting or Revisit node may have lost its cursor.
                 // Keep a surviving cover's open prefix and all settled edges.
                 let unknown = self.links[id].cursor().is_none()
-                    && !matches!(node.phase, Phase::GenerateOrbit(_));
+                    && !matches!(node.phase, Phase::GenerateOrbit(_) | Phase::GenerateSplit(_));
                 let mut basis = [[0; 32]; 3];
                 let anchors: Vec<_> = node
                     .edges
