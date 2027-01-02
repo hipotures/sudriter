@@ -28,6 +28,7 @@ pub mod moving_skew;
 pub mod moving_products;
 pub mod anisotropic_krawtchouk;
 pub mod coupled_conductors;
+pub mod projection_moments;
 mod pair_packing;
 pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;

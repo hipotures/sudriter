@@ -219,6 +219,11 @@ impl<W: Write> Output<W> {
                     self.node(child, d + 1)?;
                 }
             }
+            Step::ProjectionMoments(w) => {
+                let pidx = crate::output_transfer::perm_index(w.perm)?;
+                self.put(&[45, pidx])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -645,6 +650,15 @@ impl<'a> Input<'a> {
                     groups: meta.groups,
                     children,
                 }))
+            }
+            45 => {
+                let pidx = self.byte()?;
+                let perm = crate::output_transfer::perm_from_index(pidx)?;
+                let len = self.int(crate::projection_moments::MAX_BYTES as u32)?;
+                Step::ProjectionMoments(crate::projection_moments::Witness::unpack(
+                    perm,
+                    self.take(len as usize)?,
+                )?)
             }
             16 => {
                 let a = self.byte()?;

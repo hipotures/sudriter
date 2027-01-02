@@ -100,6 +100,8 @@ pub mod moving_products;
 pub mod anisotropic_krawtchouk;
 #[path = "rules/coupled_conductors.rs"]
 pub mod coupled_conductors;
+#[path = "rules/projection_moments.rs"]
+pub mod projection_moments;
 
 // Ordered in three cost tiers while keeping RuleId discriminants 0..37 and
 // rule_slots untouched for checkpoint compatibility:
@@ -130,7 +132,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 39] = [
+const ROOTS: [&dyn Rule; 40] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -168,6 +170,7 @@ const ROOTS: [&dyn Rule; 39] = [
     &shared_products::SharedProducts,
     &output_transfer::OutputTransfer,
     &coupled_conductors::CoupledConductors,
+    &projection_moments::ProjectionMoments,
     &orbit_transport::OrbitTransport,
     &subspace_conflict::SubspaceConflict,
     &hyperedge_conflict::HyperedgeConflict,
@@ -221,7 +224,8 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::SubspaceConflict
         | RuleId::HyperedgeConflict
         | RuleId::OutputTransfer
-        | RuleId::CoupledConductors => RuleTier::One,
+        | RuleId::CoupledConductors
+        | RuleId::ProjectionMoments => RuleTier::One,
         RuleId::MixedGrid => RuleTier::Two,
         _ => RuleTier::One,
     }
@@ -284,6 +288,9 @@ fn root_slice(id: RuleId, b: &Budget) -> Budget {
         }
         RuleTier::One if id == RuleId::CoupledConductors => {
             (remaining / 4).min(Duration::from_millis(400))
+        }
+        RuleTier::One if id == RuleId::ProjectionMoments => {
+            (remaining / 4).min(Duration::from_millis(250))
         }
         RuleTier::One | RuleTier::Two => (remaining / 6).min(Duration::from_millis(500)),
     };
@@ -614,6 +621,27 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
             best = Some((lb, step));
             if best_lower > high {
                 return best;
+            }
+        }
+    }
+
+    // 1i. Certified ProjectionMoments (SDT v2 opcode 45, pure leaf, budgeted <= 250ms).
+    let pm_rem = b.until.saturating_duration_since(Instant::now());
+    let pm_slice = (pm_rem / 4).min(Duration::from_millis(250));
+    if best_lower <= high && !pm_slice.is_zero() {
+        let mut pmb = b.clone();
+        pmb.frontier = false;
+        pmb.skip_rules = 0;
+        pmb.stats = Arc::default();
+        pmb.until = pmb.until.min(Instant::now() + pm_slice);
+        if let Some((lb, step)) = projection_moments::probe_lower(t, best_lower, &pmb) {
+            let capped = lb.min(high + 1);
+            if capped > best_lower && sudriter_cert::verify(t, capped - 1, &step).is_ok() {
+                best_lower = capped;
+                best = Some((capped, step));
+                if best_lower > high {
+                    return best;
+                }
             }
         }
     }

@@ -60,6 +60,7 @@ pub enum Step {
     MovingProducts(Box<crate::moving_products::Witness>),
     AnisotropicKrawtchouk(u8, Box<crate::anisotropic_krawtchouk::Witness>),
     CoupledConductors(Box<crate::coupled_conductors::Witness>),
+    ProjectionMoments(Box<crate::projection_moments::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -118,6 +119,7 @@ impl Step {
             Self::MovingProducts(..) => "MovingProducts",
             Self::AnisotropicKrawtchouk(..) => "AnisotropicKrawtchouk",
             Self::CoupledConductors(..) => "CoupledConductors",
+            Self::ProjectionMoments(..) => "ProjectionMoments",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -247,6 +249,9 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         }
         Step::CoupledConductors(w) => {
             crate::coupled_conductors::verify(t, r, w, depth, check)?
+        }
+        Step::ProjectionMoments(w) => {
+            crate::projection_moments::verify(t, r, w)?
         }
         Step::Packing(a, k) => {
             let a = axis(a)?;

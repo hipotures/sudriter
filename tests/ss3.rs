@@ -246,6 +246,10 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
             w.a_masks[0] = 0;
             assert!(verify(t, 14, &Step::CoupledConductors(w)).is_err());
         }
+        Step::ProjectionMoments(mut w) => {
+            w.a_masks[0] = 0;
+            assert!(verify(t, 14, &Step::ProjectionMoments(w)).is_err());
+        }
         Step::AnisotropicKrawtchouk(a, mut w) => {
             match w.as_mut() {
                 sudriter_cert::anisotropic_krawtchouk::Witness::CutParity { score } => {
