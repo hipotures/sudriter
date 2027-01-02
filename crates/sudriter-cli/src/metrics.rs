@@ -87,6 +87,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         RuleId::OutputTransfer => format!(
             "No eligible output-transfer axis (dim 2…10) among {a}, {b}, {c} at target {cap}"
         ),
+        RuleId::SkewAugmentation => format!(
+            "No eligible skew-augmentation orientation (a in 3…10, b in 2…14, c in 3…32) among {a}, {b}, {c} at target {cap}"
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

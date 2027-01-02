@@ -55,6 +55,7 @@ pub enum Step {
     SimultaneousLifts(Box<crate::simultaneous_lifts::Witness>),
     HyperedgeConflict(u8, Box<crate::hyperedge_conflict::Witness>),
     OutputTransfer(Box<crate::output_transfer::Witness>),
+    SkewAugmentation(Box<crate::skew_augmentation::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -106,6 +107,7 @@ impl Step {
             Self::SimultaneousLifts(..) => "SimultaneousLifts",
             Self::HyperedgeConflict(..) => "HyperedgeConflict",
             Self::OutputTransfer(..) => "OutputTransfer",
+            Self::SkewAugmentation(..) => "SkewAugmentation",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -220,6 +222,9 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         }
         Step::OutputTransfer(w) => {
             crate::output_transfer::verify(t, r, w, depth, check)?
+        }
+        Step::SkewAugmentation(w) => {
+            crate::skew_augmentation::verify(t, r, w)?
         }
         Step::Packing(a, k) => {
             let a = axis(a)?;

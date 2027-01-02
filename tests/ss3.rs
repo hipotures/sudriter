@@ -230,6 +230,10 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
             w.masks[0][0] = 0;
             assert!(verify(t, 14, &Step::OutputTransfer(w)).is_err());
         }
+        Step::SkewAugmentation(mut w) => {
+            w.masks[0][0] = 0;
+            assert!(verify(t, 14, &Step::SkewAugmentation(w)).is_err());
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
 }

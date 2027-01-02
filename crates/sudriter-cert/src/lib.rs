@@ -23,6 +23,7 @@ pub mod subspace_conflict;
 pub mod simultaneous_lifts;
 pub mod hyperedge_conflict;
 pub mod output_transfer;
+pub mod skew_augmentation;
 mod pair_packing;
 pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;
