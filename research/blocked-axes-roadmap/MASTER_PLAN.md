@@ -335,6 +335,7 @@ All **45 SDT v2 opcodes (`1..=45`)** are now implemented in Rust with zero-trust
 - [`DESCENDANT_PROFILE.md`](reports/bench/DESCENDANT_PROFILE.md)
 - [`ROUND2_FINAL.md`](reports/bench/ROUND2_FINAL.md)
 - [`ROUND34_FINAL.md`](reports/bench/ROUND34_FINAL.md)
+- [`FINAL_CUDA_BENCH_OP45.md`](reports/bench/FINAL_CUDA_BENCH_OP45.md)
 
 ### Deep Research Notes (`reports/deep-research/`)
 - [`ds01.md`](reports/deep-research/ds01.md)
