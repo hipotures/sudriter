@@ -1,7 +1,17 @@
 //! Constructive seeds for the full input. These transformations use only
 //! coefficient words and do not constrain any subsequent walk or proof.
+mod blocks;
 use crate::rng::Rng;
 use sudriter_core::{TensorF2, Term, generate, ones, rank};
+
+/// A possible row-major layout only. Dimensions never certify a product.
+pub(crate) fn product_shape([a, b, c]: [usize; 3]) -> Option<[usize; 3]> {
+    let p = (b * c / a).isqrt();
+    if p == 0 || !b.is_multiple_of(p) || !c.is_multiple_of(p) || a * p * p != b * c {
+        return None;
+    }
+    Some([c / p, b / p, p])
+}
 
 // Exhaustive contraction ranking is cheap on short axes. On long axes retain
 // every unit and pair, plus a bounded sample of dense directions.
@@ -339,6 +349,17 @@ fn shared_blocks(t: &TensorF2, rng: &mut Rng) -> Option<Vec<Term>> {
 /// Construct once per full input. Keep the coordinate decomposition as a
 /// fallback and deduplicate independently of the ordering of its terms.
 pub(crate) fn portfolio(t: &TensorF2, salt: u64) -> Vec<Vec<Term>> {
+    build(t, salt, blocks::compose(t))
+}
+
+// A refresh only varies the randomized starts. Deterministic blocks were
+// already offered to the persistent anchor pool at initialization.
+#[cfg(feature = "cuda")]
+pub(crate) fn refresh(t: &TensorF2, salt: u64) -> Vec<Vec<Term>> {
+    build(t, salt, None)
+}
+
+fn build(t: &TensorF2, salt: u64, blocks: Option<Vec<Term>>) -> Vec<Vec<Term>> {
     let mut rng = Rng::new(salt);
     let mut seeds = Vec::new();
     let mut add = |axis: usize, mut terms: Vec<Term>| {
@@ -353,6 +374,9 @@ pub(crate) fn portfolio(t: &TensorF2, salt: u64) -> Vec<Vec<Term>> {
         }
     };
     add(0, t.terms());
+    if let Some(v) = blocks {
+        add(0, v);
+    }
     for axis in 0..3 {
         let u = t.permute([axis, (axis + 1) % 3, (axis + 2) % 3]);
         let mut ranked = contractions(&u, &mut rng);

@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use sudriter_core::Term;
+mod escape;
 mod large;
 mod persistence;
 mod recurrence;
@@ -131,16 +132,22 @@ fn initialize(
     starts: &mut [Vec<Term>],
     rng: &mut Rng,
 ) {
+    // Equal-length isolated variants share one sampling slot. Otherwise
+    // global exchanges take both preferred starts away from mobile walks.
+    // Cycle within the slot without consuming additional random draws.
+    let family = escape::leading_family(starts);
+    let slots = starts.len() - family + 1;
+    let mut variants = (0..family).cycle();
     for (row, record) in rows
         .chunks_exact_mut(width * 3)
         .zip(records.as_chunks_mut::<RECORD>().0)
     {
-        let count = if rng.coin() {
-            starts.len().min(2)
-        } else {
-            starts.len()
+        let count = if rng.coin() { slots.min(2) } else { slots };
+        let index = match rng.below(count) {
+            0 => variants.next().unwrap(),
+            i => i + family - 1,
         };
-        let v = &mut starts[rng.below(count)];
+        let v = &mut starts[index];
         for j in 1..v.len() {
             v.swap(j, rng.below(j + 1));
         }
@@ -339,6 +346,7 @@ fn scheme_weight(terms: &[Term]) -> u32 {
 struct Anchors {
     schemes: Vec<Vec<Term>>,
     excluded: [Vec<u32>; 3],
+    escapes: escape::Exchange,
 }
 
 impl Anchors {
@@ -363,8 +371,25 @@ impl Anchors {
         true
     }
 
-    fn starts(&mut self, req: &Request<'_>, best: &[Term]) -> Vec<Vec<Term>> {
+    fn starts(
+        &mut self,
+        req: &Request<'_>,
+        best: &[Term],
+        stagnant: bool,
+        checks: &mut verify::Queue<Term>,
+    ) -> Result<Vec<Vec<Term>>> {
         self.insert(best.to_owned());
+        // Probe only at population boundaries. Never expand an exchange
+        // recursively or make a device read just to look for one.
+        for v in self
+            .escapes
+            .probe(req.input, &self.schemes, best.len(), stagnant)
+        {
+            if v.len() < best.len() {
+                checks.submit(v.clone())?;
+            }
+            self.insert(v);
+        }
         // Proven support exclusions change restart priority only. A model
         // satisfying the original tensor is always checked on its merits.
         self.schemes.sort_by_cached_key(|v| {
@@ -375,11 +400,12 @@ impl Anchors {
             (conflict, v.len(), scheme_weight(v))
         });
         self.schemes.truncate(ELITES);
+        self.escapes.scanned = self.schemes.len();
         let mut starts = self.schemes.clone();
         if !starts.iter().any(|v| v.len() == best.len()) {
             starts.push(best.to_vec());
         }
-        starts
+        Ok(starts)
     }
 }
 
@@ -829,7 +855,8 @@ impl Cuda {
         if best.len() <= req.target || expired(last) {
             return Ok(());
         }
-        let mut root = Population::new(&stream, anchors.starts(req, best), &mut rng, WARPS)?;
+        let starts = anchors.starts(req, best, false, checks)?;
+        let mut root = Population::new(&stream, starts, &mut rng, WARPS)?;
         let mut auxiliary = None;
         let mut steps = [256_u32; 3];
         let mut local_population: Option<Population> = None;
@@ -953,7 +980,7 @@ impl Cuda {
                 && req.budget.until.saturating_duration_since(Instant::now())
                     >= Duration::from_millis(100)
             {
-                let mut fresh = crate::seeds::portfolio(req.input, rng.next_u64());
+                let mut fresh = crate::seeds::refresh(req.input, rng.next_u64());
                 fresh.retain(|v| v.len() <= root.width);
                 for v in &fresh {
                     ensure!(req.input.verified(v), "invalid restart decomposition");
@@ -1021,7 +1048,8 @@ impl Cuda {
                 let protected =
                     exploring == Some(group) && refresh.elapsed() < Duration::from_millis(160);
                 if reseed || (!protected && (lagging || since_migration >= 64)) {
-                    root.migrate(&stream, anchors.starts(req, best), group, &mut rng)?;
+                    let starts = anchors.starts(req, best, !reseed, checks)?;
+                    root.migrate(&stream, starts, group, &mut rng)?;
                     since_migration = 0;
                     rotate += 1;
                 }
