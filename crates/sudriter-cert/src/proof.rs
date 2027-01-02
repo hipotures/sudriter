@@ -56,6 +56,7 @@ pub enum Step {
     HyperedgeConflict(u8, Box<crate::hyperedge_conflict::Witness>),
     OutputTransfer(Box<crate::output_transfer::Witness>),
     SkewAugmentation(Box<crate::skew_augmentation::Witness>),
+    MovingSkew(Box<crate::moving_skew::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -108,6 +109,7 @@ impl Step {
             Self::HyperedgeConflict(..) => "HyperedgeConflict",
             Self::OutputTransfer(..) => "OutputTransfer",
             Self::SkewAugmentation(..) => "SkewAugmentation",
+            Self::MovingSkew(..) => "MovingSkew",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -225,6 +227,9 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         }
         Step::SkewAugmentation(w) => {
             crate::skew_augmentation::verify(t, r, w)?
+        }
+        Step::MovingSkew(w) => {
+            crate::moving_skew::verify(t, r, w)?
         }
         Step::Packing(a, k) => {
             let a = axis(a)?;

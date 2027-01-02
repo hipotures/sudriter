@@ -193,6 +193,11 @@ impl<W: Write> Output<W> {
                 self.put(&[40, pidx])?;
                 self.list(&w.pack()?)?;
             }
+            Step::MovingSkew(w) => {
+                let pidx = crate::output_transfer::perm_index(w.perm)?;
+                self.put(&[41, pidx])?;
+                self.list(&w.pack()?)?;
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -545,6 +550,15 @@ impl<'a> Input<'a> {
                 let perm = crate::output_transfer::perm_from_index(pidx)?;
                 let len = self.int(crate::skew_augmentation::MAX_BYTES as u32)?;
                 Step::SkewAugmentation(crate::skew_augmentation::Witness::unpack(
+                    perm,
+                    self.take(len as usize)?,
+                )?)
+            }
+            41 => {
+                let pidx = self.byte()?;
+                let perm = crate::output_transfer::perm_from_index(pidx)?;
+                let len = self.int(crate::moving_skew::MAX_BYTES as u32)?;
+                Step::MovingSkew(crate::moving_skew::Witness::unpack(
                     perm,
                     self.take(len as usize)?,
                 )?)

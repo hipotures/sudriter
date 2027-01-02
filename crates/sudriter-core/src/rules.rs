@@ -92,6 +92,8 @@ pub mod hyperedge_conflict;
 pub mod output_transfer;
 #[path = "rules/skew_augmentation.rs"]
 pub mod skew_augmentation;
+#[path = "rules/moving_skew.rs"]
+pub mod moving_skew;
 
 // Ordered in three cost tiers while keeping RuleId discriminants 0..37 and
 // rule_slots untouched for checkpoint compatibility:
@@ -122,7 +124,7 @@ const TIER0_ROOTS: [&dyn Rule; 21] = [
     &factor_rank_coverage::FactorRankCoverage,
 ];
 
-const ROOTS: [&dyn Rule; 35] = [
+const ROOTS: [&dyn Rule; 36] = [
     // Tier 0
     &concision::Concision,
     &contraction::Contraction,
@@ -148,6 +150,7 @@ const ROOTS: [&dyn Rule; 35] = [
     // Tier 1
     &simultaneous_lifts::SimultaneousLifts,
     &skew_augmentation::SkewAugmentation,
+    &moving_skew::MovingSkew,
     &multiplicity::Multiplicity,
     &tight_cover::TightCover,
     &q4::Q4,
@@ -193,7 +196,8 @@ fn rule_tier(id: RuleId) -> RuleTier {
         | RuleId::WeightDistribution
         | RuleId::IntegerCuts
         | RuleId::FactorRankCoverage
-        | RuleId::SkewAugmentation => RuleTier::Zero,
+        | RuleId::SkewAugmentation
+        | RuleId::MovingSkew => RuleTier::Zero,
         RuleId::Multiplicity
         | RuleId::SimultaneousLifts
         | RuleId::TightCover
@@ -244,7 +248,7 @@ fn root_slice(id: RuleId, b: &Budget) -> Budget {
     }
     let remaining = b.until.saturating_duration_since(Instant::now());
     let cap = match rule_tier(id) {
-        RuleTier::Zero if id == RuleId::SkewAugmentation => {
+        RuleTier::Zero if id == RuleId::SkewAugmentation || id == RuleId::MovingSkew => {
             (remaining / 4).min(Duration::from_millis(500))
         }
         RuleTier::Zero => return b.clone(),
@@ -494,6 +498,20 @@ pub fn probe_root_lower(t: &TensorF2, low: usize, high: usize, b: &Budget) -> Op
     if best_lower <= high
         && !pb.expired()
         && let Some((lb, step)) = skew_augmentation::probe_lower(t, best_lower, &pb)
+        && lb > best_lower
+        && sudriter_cert::verify(t, lb - 1, &step).is_ok()
+    {
+        best_lower = lb.min(high + 1);
+        best = Some((best_lower, step));
+        if best_lower > high {
+            return best;
+        }
+    }
+
+    // 1e. Certified MovingSkew (closes MM 2x4x4 = 26, MM 2x4x5 >= 31 in < 2 ms).
+    if best_lower <= high
+        && !pb.expired()
+        && let Some((lb, step)) = moving_skew::probe_lower(t, best_lower, &pb)
         && lb > best_lower
         && sudriter_cert::verify(t, lb - 1, &step).is_ok()
     {

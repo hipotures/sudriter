@@ -65,8 +65,9 @@ pub enum RuleId {
     HyperedgeConflict,
     OutputTransfer,
     SkewAugmentation,
+    MovingSkew,
 }
-pub const N: usize = 40;
+pub const N: usize = 41;
 pub const NAMES: [&str; N] = [
     "Concision",
     "Contraction",
@@ -108,6 +109,7 @@ pub const NAMES: [&str; N] = [
     "HyperedgeConflict",
     "OutputTransfer",
     "SkewAugmentation",
+    "MovingSkew",
 ];
 #[derive(Clone, Copy, Debug)]
 pub struct EventMask(pub u8);

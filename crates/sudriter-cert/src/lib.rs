@@ -24,6 +24,7 @@ pub mod simultaneous_lifts;
 pub mod hyperedge_conflict;
 pub mod output_transfer;
 pub mod skew_augmentation;
+pub mod moving_skew;
 mod pair_packing;
 pub use pair_packing::MAX_PAIR_PACKING_MASKS;
 mod proof;
