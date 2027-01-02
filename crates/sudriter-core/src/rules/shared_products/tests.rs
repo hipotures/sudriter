@@ -6,7 +6,9 @@ fn parent_proof_from_the_registered_rule() {
     let t = generate::mm(3, 3, 3).unwrap();
     let b = Budget::new(500_000, Duration::from_secs(60));
     let mut node = NodeState::new(t.clone(), 19);
-    let RuleOutcome::Excluded(p) = rules::solve(&mut node, &b) else {
+    // Dispatch directly because Tier-0 MovingProducts closes MM 3x3x3 cap=19 in ~2ms
+    // earlier in rules::solve.
+    let RuleOutcome::Excluded(p) = dispatch(&SharedProducts, &mut node, EventMask::ROOT, &b) else {
         panic!("no parent proof");
     };
     assert!(matches!(p, Step::SharedProducts(..)));

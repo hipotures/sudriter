@@ -238,6 +238,10 @@ fn tamper(t: &TensorF2, bytes: &[u8]) {
             w.a_polys[0][0] = 0;
             assert!(verify(t, 14, &Step::MovingSkew(w)).is_err());
         }
+        Step::MovingProducts(mut w) => {
+            w.a_polys[0][0] = 0;
+            assert!(verify(t, 14, &Step::MovingProducts(w)).is_err());
+        }
         other => panic!("unexpected proof {}", other.name()),
     }
 }

@@ -93,6 +93,9 @@ fn filter_reason(rule: RuleId, dims: [usize; 3], cap: usize) -> String {
         RuleId::MovingSkew => format!(
             "No eligible moving-skew orientation (a in 2…16, b in 2…16, c in 2…32) among {a}, {b}, {c} at target {cap}"
         ),
+        RuleId::MovingProducts => format!(
+            "No eligible moving-products orientation (a, b, c in 2…32) among {a}, {b}, {c} at target {cap}"
+        ),
         RuleId::TightCover | RuleId::Weights1C | RuleId::Q4 | RuleId::Labels2A
             if !sudriter_cert::valid_class_shape(dims) =>
         {

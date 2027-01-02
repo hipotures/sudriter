@@ -198,6 +198,14 @@ impl<W: Write> Output<W> {
                 self.put(&[41, pidx])?;
                 self.list(&w.pack()?)?;
             }
+            Step::MovingProducts(w) => {
+                let pidx = crate::output_transfer::perm_index(w.perm)?;
+                self.put(&[42, pidx])?;
+                self.list(&w.pack_meta()?)?;
+                for child in &w.children {
+                    self.node(child, d + 1)?;
+                }
+            }
             Step::SubspaceDual(axis, masks) => {
                 ensure!((1..=8).contains(&masks.len()), "mask family size");
                 self.put(&[16, *axis, masks.len() as u8])?;
@@ -562,6 +570,33 @@ impl<'a> Input<'a> {
                     perm,
                     self.take(len as usize)?,
                 )?)
+            }
+            42 => {
+                let pidx = self.byte()?;
+                let perm = crate::output_transfer::perm_from_index(pidx)?;
+                let len = self.int(crate::moving_products::MAX_BYTES as u32)?;
+                let buf = self.take(len as usize)?;
+                let (meta, num_children) =
+                    crate::moving_products::Witness::unpack_meta(perm, buf)?;
+                ensure!(
+                    num_children <= crate::moving_products::MAX_CHILDREN,
+                    "moving products child count exceeds limit"
+                );
+                let mut children = Vec::with_capacity(num_children);
+                for _ in 0..num_children {
+                    children.push(self.node(d + 1)?);
+                }
+                Step::MovingProducts(Box::new(crate::moving_products::Witness {
+                    perm: meta.perm,
+                    v: meta.v,
+                    powers: meta.powers,
+                    a_polys: meta.a_polys,
+                    b_polys: meta.b_polys,
+                    probes: meta.probes,
+                    transfers: meta.transfers,
+                    child: meta.child,
+                    children,
+                }))
             }
             16 => {
                 let a = self.byte()?;

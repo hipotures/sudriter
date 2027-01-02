@@ -57,6 +57,7 @@ pub enum Step {
     OutputTransfer(Box<crate::output_transfer::Witness>),
     SkewAugmentation(Box<crate::skew_augmentation::Witness>),
     MovingSkew(Box<crate::moving_skew::Witness>),
+    MovingProducts(Box<crate::moving_products::Witness>),
 }
 impl Step {
     /// Counts verified grid and cover premises, excluding transported copies.
@@ -67,6 +68,7 @@ impl Step {
             Self::SubspaceConflict(_, w) => w.reps.iter().map(|r| 1 + r.proof.cells()).sum(),
             Self::HyperedgeConflict(_, w) => w.reps.iter().map(|r| 1 + r.proof.cells()).sum(),
             Self::OutputTransfer(w) => w.children.iter().map(|c| 1 + c.cells()).sum(),
+            Self::MovingProducts(w) => w.children.iter().map(|c| 1 + c.cells()).sum(),
             Self::Swap(_, p) | Self::Project(_, _, p) => p.cells(),
             Self::Cover(_, _, v) => v.iter().map(|p| 1 + p.cells()).sum(),
             Self::Grid(g) => g.cells.iter().flatten().map(|p| 1 + p.cells()).sum(),
@@ -110,6 +112,7 @@ impl Step {
             Self::OutputTransfer(..) => "OutputTransfer",
             Self::SkewAugmentation(..) => "SkewAugmentation",
             Self::MovingSkew(..) => "MovingSkew",
+            Self::MovingProducts(..) => "MovingProducts",
             Self::Contract(..) => "Contraction",
             Self::Dual(..) | Self::SubspaceDual(..) => "Capacity",
             Self::Span(_) => "SpanCut",
@@ -230,6 +233,9 @@ fn check(t: &TensorF2, r: usize, p: &Step, depth: usize) -> Result<()> {
         }
         Step::MovingSkew(w) => {
             crate::moving_skew::verify(t, r, w)?
+        }
+        Step::MovingProducts(w) => {
+            crate::moving_products::verify(t, r, w, depth, check)?
         }
         Step::Packing(a, k) => {
             let a = axis(a)?;
